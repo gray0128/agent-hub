@@ -30,10 +30,12 @@ export type NotifyEvent = "done" | "failed" | "cancelled" | "needs_approval";
 export type NotifyStatus = "none" | "queued" | "sent" | "failed";
 export type NativeEventKind = "interaction_needed" | "turn_summary" | "progress";
 export type NativeEventNotifyStatus = "none" | "queued" | "sent" | "partial" | "failed" | "skipped";
-export type NotifyRouteMode = "key" | "node_default" | "web_push" | "global_legacy";
+export type NotifyRouteMode = "key" | "node_default" | "web_push" | "global_legacy" | "rule";
 export type AttentionState = "open" | "acked" | "superseded" | "stale";
 export type DeliverySourceKind = "run" | "native_event" | "board_message";
-export type DeliveryChannelKind = "bot_webhook" | "web_push" | "legacy_webhook";
+export type DeliveryChannelKind = "bot_webhook" | "web_push" | "legacy_webhook" | "bark" | "discord";
+export type ExternalNotifyChannelKind = "bark" | "discord";
+export type RouteChannelKind = "bark" | "discord" | "bot_webhook";
 export type DeliveryStatus = "queued" | "sent" | "failed" | "skipped";
 export type DeliveryTriggerEvent =
   | "needs_approval"
@@ -190,6 +192,75 @@ export interface PushConfigRecord {
   enabled: boolean;
   vapid_public_key: string | null;
   reason?: "VAPID_NOT_CONFIGURED";
+}
+
+export interface BarkChannelSecret {
+  kind: "bark";
+  server_url: string;
+  device_key: string;
+  group?: string;
+  sound?: string;
+  auth_header?: string;
+}
+
+export interface DiscordChannelSecret {
+  kind: "discord";
+  webhook_url: string;
+  username?: string;
+}
+
+export type ExternalNotifyChannelSecret = BarkChannelSecret | DiscordChannelSecret;
+
+export interface NotifyChannelBaseRecord {
+  id: string;
+  name: string;
+  target_host: string;
+  has_secret: boolean;
+  enabled: boolean;
+  failure_count: number;
+  last_sent_at: string | null;
+  last_error_code: string;
+  last_error_message: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BarkNotifyChannelRecord extends NotifyChannelBaseRecord {
+  kind: "bark";
+  bark_group: string;
+  bark_sound: string;
+  has_auth_header: boolean;
+}
+
+export interface DiscordNotifyChannelRecord extends NotifyChannelBaseRecord {
+  kind: "discord";
+  discord_username: string;
+}
+
+export type NotifyChannelRecord = BarkNotifyChannelRecord | DiscordNotifyChannelRecord;
+
+export interface NotifyRouteRecord {
+  id: string;
+  name: string;
+  node_id: string;
+  project_match: string;
+  channel_kind: RouteChannelKind;
+  channel_id: string;
+  channel_label: string;
+  channel_target_host: string;
+  channel_valid: boolean;
+  event_filter: PushEventFilterKey[];
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeliveryCandidate {
+  channelKind: DeliveryChannelKind;
+  channelId: string;
+  channelLabel: string;
+  targetHost: string;
+  routeMode: NotifyRouteMode;
 }
 
 export interface NativeEventRecord {

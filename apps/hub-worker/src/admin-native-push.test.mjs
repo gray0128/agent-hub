@@ -257,8 +257,8 @@ async function seedBaseFixtures(harness) {
 
   harness.db.sqlite
     .prepare(
-      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, created_at, updated_at)
-       VALUES (?1, ?2, 'darwin', 'arm64', '0.1.6', '{}', '[]', 'online', 4, 0, ?3, ?3)`
+      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, default_notify_events_json, created_at, updated_at)
+       VALUES (?1, ?2, 'darwin', 'arm64', '0.1.6', '{}', '[]', 'online', 4, 0, '["run_needs_approval","run_failed","run_done","run_cancelled"]', ?3, ?3)`
     )
     .run("macmini", "Mac mini", now);
 
@@ -838,6 +838,33 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
   assert.equal(createdKey.status, 201);
   const botKeyId = createdKey.json.key.id;
 
+  // Bind node with default 4-item controlled-run events -> native_interaction_needed skips Bot (NO_MATCHING_CHANNELS)
+  const bindDefaultOnly = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
+    default_notify_key_id: botKeyId
+  });
+  assert.equal(bindDefaultOnly.status, 200);
+  assert.deepEqual(bindDefaultOnly.json.node.default_notify_events, [
+    "run_needs_approval",
+    "run_failed",
+    "run_done",
+    "run_cancelled"
+  ]);
+
+  const skippedDefaultNative = await harness.callApi("POST", "/api/v1/nodes/macmini/native-events", nodeTok, {
+    event_id: "agy:sess_def:ask0",
+    agent: "agy",
+    event_kind: "interaction_needed",
+    native_session_id: "sess_def",
+    workdir: "/workspace/demo",
+    title: "Default stays in ahub",
+    summary: "Should not push to default Bot",
+    source: "agy-hook"
+  });
+  assert.equal(skippedDefaultNative.status, 200);
+  assert.equal(skippedDefaultNative.json.event.notify_status, "skipped");
+  assert.equal(skippedDefaultNative.json.event.notify_error, "NO_MATCHING_CHANNELS");
+  assert.equal(harness.queuedSendRecords.length, 0);
+
   const patchRes = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
     default_notify_key_id: botKeyId,
     default_notify_events: ["run_needs_approval", "run_failed", "native_interaction_needed"]
@@ -1007,7 +1034,16 @@ test("quiet window supersedes queued non-urgent turns, enforces 300s cooldown, k
   assert.equal(createdKey.status, 201);
 
   const patchRes = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
-    default_notify_key_id: createdKey.json.key.id
+    default_notify_key_id: createdKey.json.key.id,
+    default_notify_events: [
+      "run_needs_approval",
+      "run_failed",
+      "run_done",
+      "run_cancelled",
+      "native_interaction_needed",
+      "native_turn_summary",
+      "native_progress"
+    ]
   });
   assert.equal(patchRes.status, 200);
 

@@ -441,7 +441,7 @@ SET event_filter_json = '["run_needs_approval","run_failed","native_interaction_
 WHERE event_filter_json = '["run_needs_approval","run_failed","native_interaction_needed"]';
 ```
 
-> 注：SQLite 不支持通过 `ALTER TABLE` 原地修改既有列 `DEFAULT`；新注册浏览器订阅由应用层 `DEFAULT_PUSH_EVENT_FILTER` 统一注入上述 4 项默认值。全系统 `PushEventFilterKey` 共 `8` 项（含第 8 项 `board_question_opened`）；`nodes.default_notify_events_json` 继续保留 `0007` 对受控/原生事件的 `7` 项默认开启集合，并将 `board_question_opened` 作为第 `8` 项按需勾选开关暴露于控制台「节点控制」面板。
+> 注：SQLite 不支持通过 `ALTER TABLE` 原地修改既有列 `DEFAULT`；新注册浏览器订阅由应用层 `DEFAULT_PUSH_EVENT_FILTER` 统一注入上述 4 项默认值。全系统 `PushEventFilterKey` 共 `8` 项（含第 8 项 `board_question_opened`）；`0011` 迁移已进一步将 `nodes.default_notify_events_json` 的默认集合收敛为 4 项受控任务事件（详见 §1.6），原生活动与 `board_question_opened` 默认关闭并支持在控制台按需开启或通过路由规则精准投递。
 
 ### 1.4 增量迁移：`migrations/0009_waiting_dag_and_schedule.sql`（Slice 2）
 
@@ -611,6 +611,108 @@ ALTER TABLE runs ADD COLUMN result_schema_json TEXT;
 ALTER TABLE runs ADD COLUMN result_json TEXT;
 ```
 
+### 1.6 增量迁移：`migrations/0011_notify_channels_and_routes.sql`（节点默认事件收敛与外部通知渠道/路由规则）
+
+为使本地原生活动默认仅汇入 `agent-hub` 任务中心、减少对节点默认 Bot 的打断，并支持自建 Bark Server v2、Discord Incoming Webhook 及按「设备（`node_id`）+ 项目（`project_match`）」粒度配置的路由规则，`0011` 迁移按如下 DDL 演进：
+
+```sql
+PRAGMA foreign_keys = ON;
+
+-- 1. 收敛存量默认节点 Bot 触发事件：仅将仍持有 0007 精确 7 项默认值的行收敛为 4 项受控任务事件，保留管理员自定义配置
+UPDATE nodes
+SET default_notify_events_json = '["run_needs_approval","run_failed","run_done","run_cancelled"]'
+WHERE default_notify_events_json = '["run_needs_approval","run_failed","run_done","run_cancelled","native_interaction_needed","native_turn_summary","native_progress"]';
+
+-- 2. 外部通知渠道表（自建 Bark Server v2 / Discord Incoming Webhook，凭据经 AES-256-GCM 加密存储）
+CREATE TABLE IF NOT EXISTS notification_channels (
+  id TEXT PRIMARY KEY,                              -- chn_<ulid>
+  kind TEXT NOT NULL CHECK (kind IN ('bark', 'discord')),
+  name TEXT NOT NULL,
+  target_host TEXT NOT NULL,                        -- 脱敏展示主机名（URL.host）
+  config_ciphertext TEXT NOT NULL,                  -- v1:<iv>:<ct> 加密 JSON（Bark: server_url/device_key/group/sound/auth_header; Discord: webhook_url/username）
+  bark_group TEXT NOT NULL DEFAULT '',
+  bark_sound TEXT NOT NULL DEFAULT '',
+  has_auth_header INTEGER NOT NULL DEFAULT 0 CHECK (has_auth_header IN (0, 1)),
+  discord_username TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+  last_sent_at TEXT,
+  last_error_code TEXT NOT NULL DEFAULT '',
+  last_error_message TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 3. 按设备 + 项目粒度的通知路由规则表（目标可指向 Bark、Discord 或已配置的 Bot Webhook Key）
+CREATE TABLE IF NOT EXISTS notification_routes (
+  id TEXT PRIMARY KEY,                              -- nrt_<ulid>
+  name TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',                 -- 空字符串匹配任意节点
+  project_match TEXT NOT NULL DEFAULT '',           -- 空字符串匹配任意项目；支持项目短名、工作区 key、相对路径后缀、绝对路径前缀或协同板频道
+  channel_kind TEXT NOT NULL CHECK (channel_kind IN ('bark', 'discord', 'bot_webhook')),
+  channel_id TEXT NOT NULL,                         -- chn_<ulid> 或 key_<ulid>
+  event_filter_json TEXT NOT NULL,                  -- PushEventFilterKey[] JSON 数组
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notify_routes_enabled_node
+  ON notification_routes (enabled, node_id);
+
+-- 4. 重建 notification_deliveries（v3）：扩展 channel_kind 支持 'bark'/'discord' 与 route_mode 支持 'rule'，并重建全部 3 个索引
+CREATE TABLE notification_deliveries_v3 (
+  id TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('run', 'native_event', 'board_message')),
+  source_id TEXT NOT NULL,
+  trigger_event TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  channel_kind TEXT NOT NULL CHECK (channel_kind IN ('bot_webhook', 'web_push', 'legacy_webhook', 'bark', 'discord')),
+  channel_id TEXT NOT NULL,
+  channel_label TEXT NOT NULL,
+  target_host TEXT NOT NULL,
+  route_mode TEXT NOT NULL DEFAULT 'node_default'
+    CHECK (route_mode IN ('key', 'node_default', 'web_push', 'global_legacy', 'rule')),
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued', 'sent', 'failed', 'skipped')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  http_status INTEGER,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  sent_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (source_kind, source_id, trigger_event, channel_kind, channel_id)
+);
+
+INSERT INTO notification_deliveries_v3 (
+  id, source_kind, source_id, trigger_event, node_id, channel_kind, channel_id,
+  channel_label, target_host, route_mode, status, attempts, http_status,
+  error_code, error_message, sent_at, created_at, updated_at
+)
+SELECT
+  id, source_kind, source_id, trigger_event, node_id, channel_kind, channel_id,
+  channel_label, target_host, route_mode, status, attempts, http_status,
+  error_code, error_message, sent_at, created_at, updated_at
+FROM notification_deliveries;
+
+DROP TABLE notification_deliveries;
+ALTER TABLE notification_deliveries_v3 RENAME TO notification_deliveries;
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_source
+  ON notification_deliveries (source_kind, source_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_status_updated
+  ON notification_deliveries (status, updated_at DESC)
+  WHERE status IN ('queued', 'failed');
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_channel_sent
+  ON notification_deliveries (source_kind, channel_kind, channel_id, sent_at DESC)
+  WHERE status = 'sent';
+```
+
+> 注：由于 SQLite 不支持原地修改 `nodes.default_notify_events_json` 列默认表达式，新节点在 `upsertNodeHello` 与 `ensureNodePlaceholder` 插入时必须由应用层显式写入 `JSON.stringify(DEFAULT_NODE_NOTIFY_EVENTS)`（4 项受控任务事件 `["run_needs_approval","run_failed","run_done","run_cancelled"]`）。
+
 ### 字段语义与容量边界
 
 - 所有时间字段统一使用 RFC 3339 UTC 字符串（精度至毫秒，例如 `2026-11-13T04:15:30.123Z`），确保按字典序比较与索引扫描结果一致。
@@ -758,15 +860,15 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 | `native_progress` | `progress` | `native_event` | 否 |
 | `board_question_opened` | `question_opened` | `board_message` | 是 |
 
-全系统共有 `8` 项 `PushEventFilterKey`（`7` 项受控/原生事件键 + 第 `8` 项 `board_question_opened`）：新注册浏览器 Web Push 订阅默认启用 `["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`（`0008` 迁移同步升级仍持有 `0006` 默认 3 项的存量订阅，保留用户自定义过滤不变）；而 `nodes.default_notify_events_json` 保留 `0007` 的 `7` 项受控/原生事件默认开启集合，并将 `board_question_opened` 作为第 `8` 项按需勾选开关暴露于控制台。Bot Webhook 与 Web Push 双通道路由边界如下：
+全系统共有 `8` 项 `PushEventFilterKey`（`7` 项受控/原生事件键 + 第 `8` 项 `board_question_opened`）：新注册浏览器 Web Push 订阅默认启用 `["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`（`0008` 迁移同步升级仍持有 `0006` 默认 3 项的存量订阅，保留用户自定义过滤不变）；`nodes.default_notify_events_json` 自 `0011` 起默认仅开启 4 项受控任务事件 `["run_needs_approval", "run_failed", "run_done", "run_cancelled"]`（3 项原生事件 `native_*` 与第 8 项 `board_question_opened` 默认关闭，原生事件默认仅汇入任务中心，可按节点勾选开启或通过 `notification_routes` 按「设备 + 项目」定向路由至 Bark、Discord 或 Bot Webhook）。三类通道路由边界如下：
 
-| 事件来源 | Bot Webhook 路由规则 | 浏览器 Web Push 路由规则 |
-| --- | --- | --- |
-| `native_events` | 按 `nodes.default_notify_key_id` Fail-Closed，并过滤 `nodes.default_notify_events`（非 `admin` 作用域剥离，全集为 `8` 项 `PushEventFilterKey`，其中 `7` 项受控/原生默认启用 + 第 `8` 项 `board_question_opened` 按需开启）；未绑定或未命中事件时仅跳过 Bot 通道，**不阻断 Web Push 通道** | 匹配 `enabled = 1 AND revoked_at IS NULL`、`node_filter_json`（空数组为全部节点）及 `native_<event_kind>` |
-| `board_message`（**仅限 `kind = 'question'`**） | 若 `source_node` 非空且该节点已绑定有效 `default_notify_key_id` 且管理员已在 `nodes.default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认不勾选），可路由至 `node_default` Bot 通道；`note` / `handoff` / `artifact`（含受控 `Run` 终态自动回写的系统 `handoff`）不开放 `--notify`，绝不写入 `notification_deliveries` | 仅 `kind = 'question'` 匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`（新订阅及 `0008` 升级默认开启），且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）；`note` / `handoff` / `artifact`（含系统自动回写 `handoff`）零投递行 |
-| 人工 / `admin` 发起的 `runs`（`depth = 0`） | 按 `--notify` 或 `nodes.default_notify_key_id`（走 `node_default` 时同步受 `nodes.default_notify_events` 过滤，否则回退 `global_legacy`）路由 | 匹配 `node_filter_json` 与 `run_<status>` |
-| `client` Key 发起的 `runs`（`depth = 0`） | 仅当显式传 `--notify` 时锁定发起方 `client` Key 自身 Webhook（`target = 'none'` 时不发 Bot 回调） | 仅向匹配 `node_filter_json` 的管理员订阅推送 `needs_approval` 与 `failed`（`done` / `cancelled` 绝不触发） |
-| 衍生子任务 `runs`（`depth >= 1`） | 禁止落入 `node_default` | 静默（不向管理员推送 Web Push，防止子任务通知风暴） |
+| 事件来源 | Bot Webhook 路由规则 | 浏览器 Web Push 路由规则 | 外部渠道与路由规则（`notification_routes`，`route_mode = 'rule'`） |
+| --- | --- | --- | --- |
+| `native_events` | 按 `nodes.default_notify_key_id` Fail-Closed，并过滤 `nodes.default_notify_events`（非 `admin` 作用域剥离，全集 `8` 项，`0011` 默认仅开启 4 项受控事件，3 项原生事件默认关闭、按需开启）；未绑定或未命中事件时仅跳过 Bot 通道，**不阻断 Web Push 与路由规则通道** | 匹配 `enabled = 1 AND revoked_at IS NULL`、`node_filter_json`（空数组为全部节点）及 `native_<event_kind>` | 匹配 `enabled = 1`、目标渠道有效（`notification_channels.enabled = 1` 或有效且允许该节点的 `client` Bot Key）、`node_id`（空为任意节点）、`project_match`（匹配工作区 `projectKey`、目录基名或路径边界前缀）与 `native_<event_kind>`；同一 `(channel_kind, channel_id)` 按投递账本唯一键自动去重，并受静默防抖窗与冷却窗统一约束 |
+| `board_message`（**仅限 `kind = 'question'`**） | 若 `source_node` 非空且该节点已绑定有效 `default_notify_key_id` 且管理员已在 `nodes.default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认不勾选），可路由至 `node_default` Bot 通道；`note` / `handoff` / `artifact`（含受控 `Run` 终态自动回写的系统 `handoff`）不开放 `--notify`，绝不写入 `notification_deliveries` | 仅 `kind = 'question'` 匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`（新订阅及 `0008` 升级默认开启），且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）；`note` / `handoff` / `artifact`（含系统自动回写 `handoff`）零投递行 | 仅 `kind = 'question'` 匹配 `enabled = 1`、目标渠道有效、`event_filter_json` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel`（精确、前缀或末段名称）；`note` / `handoff` / `artifact` 零投递行 |
+| 人工 / `admin` 发起的 `runs`（`depth = 0`） | 按 `--notify` 或 `nodes.default_notify_key_id`（走 `node_default` 时同步受 `nodes.default_notify_events` 过滤，否则回退 `global_legacy`）路由 | 匹配 `node_filter_json` 与 `run_<status>` | 匹配 `enabled = 1`、目标渠道有效、`node_id`、`project_match`（工作区 `projectKey` 或 `run.workdir`）与 `run_<status>` |
+| `client` Key 发起的 `runs`（`depth = 0`） | 仅当显式传 `--notify` 时锁定发起方 `client` Key 自身 Webhook（`target = 'none'` 时不发 Bot 回调） | 仅向匹配 `node_filter_json` 的管理员订阅推送 `needs_approval` 与 `failed`（`done` / `cancelled` 绝不触发） | 匹配 `enabled = 1`、目标渠道有效、`node_id`、`project_match` 与 `run_<status>`（仅由管理员在控制面显式配置的规则触发，同一 `(channel_kind, channel_id)` 与发起方 Key Webhook 自动去重） |
+| 衍生子任务 `runs`（`depth >= 1`） | 禁止落入 `node_default` | 静默（不向管理员推送 Web Push，防止子任务通知风暴） | 静默（`depth >= 1` 子任务不触发 `notification_routes`，防止子任务通知风暴） |
 
 #### 非紧急原生通知的静默防抖与同会话冷却规则
 

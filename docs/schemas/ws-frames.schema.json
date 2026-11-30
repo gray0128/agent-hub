@@ -99,11 +99,11 @@
           ]
         },
         "node_id": { "type": "string", "minLength": 1 },
-        "channel_kind": { "type": "string", "enum": ["bot_webhook", "web_push", "legacy_webhook"] },
+        "channel_kind": { "type": "string", "enum": ["bot_webhook", "web_push", "legacy_webhook", "bark", "discord"] },
         "channel_id": { "type": "string", "minLength": 1 },
         "channel_label": { "type": "string" },
         "target_host": { "type": "string" },
-        "route_mode": { "type": "string", "enum": ["key", "node_default", "web_push", "global_legacy"] },
+        "route_mode": { "type": "string", "enum": ["key", "node_default", "web_push", "global_legacy", "rule"] },
         "status": { "type": "string", "enum": ["queued", "sent", "failed", "skipped"] },
         "attempts": { "type": "integer", "minimum": 0 },
         "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },

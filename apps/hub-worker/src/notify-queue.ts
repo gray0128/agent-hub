@@ -9,6 +9,16 @@ import {
   recomputeSourceNotifyStatus,
   type RunRow
 } from "./db";
+import {
+  decryptNotifyChannelSecret,
+  type ExternalNotifyEvent,
+  extractProjectBasename,
+  getNotifyChannelWithSecret,
+  recordNotifyChannelSendResult,
+  resolveWorkspaceProjectKey,
+  sendBarkNotification,
+  sendDiscordNotification
+} from "./notify-channels";
 import { buildPromptPreview, redactSecrets } from "./redact";
 import {
   type ApiScope,
@@ -16,10 +26,13 @@ import {
   type DeliveriesSummary,
   type DeliverySourceKind,
   type Env,
+  type ExternalNotifyChannelKind,
+  type ExternalNotifyChannelSecret,
   type NativeEventNotifyQueueMessage,
   type NotifyQueueMessage,
   type RunNotifyQueueMessage,
-  type WebPushSubscriptionSecret
+  type WebPushSubscriptionSecret,
+  type WorkspaceEntry
 } from "./types";
 import { nowIso } from "./ulid";
 import {
@@ -162,6 +175,63 @@ async function resolveNodeDefaultWebhook(
   } catch (err) {
     console.warn(
       `[notify] fail-closed decrypting node-bound webhook for ${label}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return null;
+  }
+}
+
+async function resolveRuleBotWebhook(
+  db: D1Database,
+  label: string,
+  keyId: string,
+  nodeId: string | null,
+  env: Env
+): Promise<ResolvedWebhookTarget | null> {
+  const keyRow = await db
+    .prepare(
+      `SELECT scope, revoked_at, allowed_nodes_json, notify_webhook_ciphertext
+       FROM api_keys
+       WHERE id = ?1
+       LIMIT 1`
+    )
+    .bind(keyId)
+    .first<{
+      scope: ApiScope;
+      revoked_at: string | null;
+      allowed_nodes_json: string;
+      notify_webhook_ciphertext: string;
+    }>();
+  if (!keyRow || keyRow.scope !== "client" || keyRow.revoked_at !== null) {
+    console.warn(
+      `[notify] fail-closed rule bot_webhook for ${label}: key=${keyId} missing, revoked, or non-client`
+    );
+    return null;
+  }
+  if (nodeId) {
+    if (!keyAllowsNode(keyRow.allowed_nodes_json, nodeId)) {
+      console.warn(
+        `[notify] fail-closed rule bot_webhook for ${label}: key=${keyId} does not allow node=${nodeId}`
+      );
+      return null;
+    }
+  } else if (parseStringArray(keyRow.allowed_nodes_json).length > 0) {
+    console.warn(
+      `[notify] fail-closed rule bot_webhook for ${label}: node-restricted key=${keyId} cannot receive node-less event`
+    );
+    return null;
+  }
+  const ciphertext = keyRow.notify_webhook_ciphertext?.trim() ?? "";
+  if (!ciphertext) {
+    console.warn(`[notify] fail-closed rule bot_webhook for ${label}: key=${keyId} has no webhook`);
+    return null;
+  }
+  try {
+    return await decryptWebhookConfig(env.WEBHOOK_ENCRYPTION_KEY ?? "", ciphertext);
+  } catch (err) {
+    console.warn(
+      `[notify] fail-closed decrypting rule bot_webhook for ${label}: ${
         err instanceof Error ? err.message : String(err)
       }`
     );
@@ -530,6 +600,14 @@ async function processDeliveryWebhook(
         row.node_key_webhook_ciphertext ?? null,
         env
       );
+    } else if (delivery.route_mode === "rule") {
+      resolved = await resolveRuleBotWebhook(
+        env.DB,
+        `run=${row.id}`,
+        delivery.channel_id,
+        row.node_id,
+        env
+      );
     } else if (delivery.route_mode === "global_legacy") {
       const policy = parseNotifyPolicy(row.notify_policy_json ?? "{}");
       const target = policy.target === "webhook" ? "webhook" : "grok";
@@ -542,7 +620,15 @@ async function processDeliveryWebhook(
       message.ack();
       return;
     }
-    if (row.source_node) {
+    if (delivery.route_mode === "rule") {
+      resolved = await resolveRuleBotWebhook(
+        env.DB,
+        `board_message=${row.id}`,
+        delivery.channel_id,
+        row.source_node || null,
+        env
+      );
+    } else if (row.source_node) {
       resolved = await resolveNodeDefaultWebhook(
         `board_message=${row.id}`,
         row.source_node,
@@ -562,17 +648,27 @@ async function processDeliveryWebhook(
       message.ack();
       return;
     }
-    resolved = await resolveNodeDefaultWebhook(
-      `native_event=${row.id}`,
-      row.node_id,
-      delivery.channel_id,
-      row.node_default_key_id ?? null,
-      row.node_key_scope ?? null,
-      row.node_key_revoked_at ?? null,
-      row.node_key_allowed_nodes_json ?? null,
-      row.node_key_webhook_ciphertext ?? null,
-      env
-    );
+    if (delivery.route_mode === "rule") {
+      resolved = await resolveRuleBotWebhook(
+        env.DB,
+        `native_event=${row.id}`,
+        delivery.channel_id,
+        row.node_id,
+        env
+      );
+    } else {
+      resolved = await resolveNodeDefaultWebhook(
+        `native_event=${row.id}`,
+        row.node_id,
+        delivery.channel_id,
+        row.node_default_key_id ?? null,
+        row.node_key_scope ?? null,
+        row.node_key_revoked_at ?? null,
+        row.node_key_allowed_nodes_json ?? null,
+        row.node_key_webhook_ciphertext ?? null,
+        env
+      );
+    }
     payload = buildNativeEventWebhookPayload(row, env);
   }
 
@@ -929,6 +1025,290 @@ async function processDeliveryWebPush(
   message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
 }
 
+function parseWorkspacesJson(raw: string | null | undefined): WorkspaceEntry[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is WorkspaceEntry =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as { key?: unknown }).key === "string" &&
+        typeof (item as { path?: unknown }).path === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function processDeliveryExternalChannel(
+  message: Message<NotifyQueueMessage>,
+  delivery: {
+    id: string;
+    source_kind: DeliverySourceKind;
+    source_id: string;
+    trigger_event: string;
+    channel_kind: ExternalNotifyChannelKind;
+    channel_id: string;
+    attempts: number;
+  },
+  env: Env
+): Promise<void> {
+  const nextAttempts = delivery.attempts + 1;
+  const found = await getNotifyChannelWithSecret(env.DB, delivery.channel_id);
+  if (!found || found.record.kind !== delivery.channel_kind || !found.record.enabled) {
+    await markDeliveryFailedAndAck(
+      message,
+      env,
+      delivery,
+      nextAttempts,
+      null,
+      "CHANNEL_UNBOUND_OR_REVOKED",
+      "External notification channel is missing or disabled."
+    );
+    return;
+  }
+
+  let secret: ExternalNotifyChannelSecret;
+  try {
+    secret = await decryptNotifyChannelSecret(
+      env.WEBHOOK_ENCRYPTION_KEY ?? "",
+      found.record.kind,
+      found.configCiphertext
+    );
+  } catch (err) {
+    await markDeliveryFailedAndAck(
+      message,
+      env,
+      delivery,
+      nextAttempts,
+      null,
+      "CHANNEL_UNBOUND_OR_REVOKED",
+      err instanceof Error ? err.message : "Failed to decrypt external notification channel."
+    );
+    return;
+  }
+
+  const now = nowIso();
+  let event: ExternalNotifyEvent;
+
+  if (delivery.source_kind === "native_event") {
+    const ev = await env.DB.prepare(
+      `SELECT e.id, e.node_id, e.agent, e.event_kind, e.native_session_id, e.workdir,
+              e.title, e.summary, e.created_at, n.workspaces_json
+       FROM native_events e
+       LEFT JOIN nodes n ON n.id = e.node_id
+       WHERE e.id = ?1
+       LIMIT 1`
+    )
+      .bind(delivery.source_id)
+      .first<{
+        id: string;
+        node_id: string;
+        agent: string;
+        event_kind: string;
+        native_session_id: string;
+        workdir: string;
+        title: string;
+        summary: string;
+        created_at: string;
+        workspaces_json: string | null;
+      }>();
+    if (!ev) {
+      message.ack();
+      return;
+    }
+    const urgent = ev.event_kind === "interaction_needed";
+    const fallbackTitle =
+      ev.event_kind === "interaction_needed"
+        ? "需要人工确认"
+        : ev.event_kind === "progress"
+          ? "阶段进展"
+          : "回合完成";
+    const cleanTitle = redactSecrets(ev.title).trim();
+    const cleanSummary = redactSecrets(ev.summary).trim();
+    const title = `[${ev.node_id} · ${ev.agent}] ${cleanTitle || fallbackTitle}`;
+    const bodyText = ev.workdir
+      ? `${ev.workdir}: ${cleanSummary || cleanTitle || fallbackTitle}`
+      : cleanSummary || title;
+    const sessionKey = ev.native_session_id
+      ? `${ev.node_id}:${ev.agent}:${ev.native_session_id}`
+      : `${ev.node_id}:${ev.agent}:${ev.workdir}`;
+    const projectLabel =
+      resolveWorkspaceProjectKey(parseWorkspacesJson(ev.workspaces_json), ev.workdir) ||
+      extractProjectBasename(ev.workdir) ||
+      ev.workdir;
+    event = {
+      sourceKind: "native_event",
+      sourceId: ev.id,
+      triggerEvent: ev.event_kind,
+      nodeId: ev.node_id,
+      projectLabel,
+      agentLabel: ev.agent,
+      title,
+      body: bodyText,
+      targetPath: `/?pane=native&session=${encodeURIComponent(sessionKey)}&event=${encodeURIComponent(ev.id)}`,
+      urgent,
+      color: urgent ? 0xf59e0b : ev.event_kind === "progress" ? 0x3b82f6 : 0x10b981,
+      ts: ev.created_at
+    };
+  } else if (delivery.source_kind === "board_message") {
+    const msg = await env.DB.prepare(
+      `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
+              t.title AS topic_title
+       FROM board_messages m
+       JOIN board_topics t ON t.id = m.topic_id
+       WHERE m.id = ?1
+       LIMIT 1`
+    )
+      .bind(delivery.source_id)
+      .first<{
+        id: string;
+        topic_id: string;
+        channel: string;
+        actor_profile: string;
+        source_node: string;
+        text_md: string;
+        created_at: string;
+        topic_title: string;
+      }>();
+    if (!msg) {
+      message.ack();
+      return;
+    }
+    const actorBase = msg.actor_profile || msg.source_node || "agent";
+    const actorDisplay =
+      msg.source_node && !actorBase.includes("@") ? `${actorBase}@${msg.source_node}` : actorBase;
+    event = {
+      sourceKind: "board_message",
+      sourceId: msg.id,
+      triggerEvent: "question_opened",
+      nodeId: msg.source_node || "board",
+      projectLabel: msg.channel,
+      agentLabel: msg.actor_profile || "agent",
+      title: `[${msg.channel}] ${actorDisplay} 请求确认`,
+      body: redactSecrets(msg.text_md).trim() || redactSecrets(msg.topic_title),
+      targetPath: `/?workspace=inbox&source=board&id=${encodeURIComponent(msg.id)}`,
+      urgent: true,
+      color: 0xf59e0b,
+      ts: msg.created_at
+    };
+  } else {
+    const run = await env.DB.prepare(
+      `SELECT r.*, t.project_key AS thread_project_key
+       FROM runs r
+       LEFT JOIN threads t ON t.id = r.thread_id
+       WHERE r.id = ?1
+       LIMIT 1`
+    )
+      .bind(delivery.source_id)
+      .first<RunRow & { thread_project_key?: string | null }>();
+    if (!run) {
+      message.ack();
+      return;
+    }
+    const trigger = delivery.trigger_event;
+    const urgent = trigger === "needs_approval" || trigger === "failed";
+    const labelMap: Record<string, string> = {
+      needs_approval: "需要人工审批",
+      failed: "任务执行失败",
+      done: "任务已完成",
+      cancelled: "任务已取消"
+    };
+    const statusLabel = labelMap[trigger] ?? run.status;
+    const rawBody =
+      run.summary.trim() ||
+      run.error_message.trim() ||
+      buildPromptPreview(run.prompt ?? "", 200).promptPreview ||
+      run.workdir;
+    const projectLabel =
+      (run.thread_project_key ?? "").trim() || extractProjectBasename(run.workdir) || run.workdir;
+    event = {
+      sourceKind: "run",
+      sourceId: run.id,
+      triggerEvent: trigger,
+      nodeId: run.node_id,
+      projectLabel,
+      agentLabel: run.agent,
+      title: `[${run.node_id} · ${run.agent}] ${statusLabel}`,
+      body: redactSecrets(rawBody),
+      targetPath: `/?run=${encodeURIComponent(run.id)}`,
+      urgent,
+      color:
+        trigger === "failed"
+          ? 0xef4444
+          : trigger === "needs_approval"
+            ? 0xf59e0b
+            : trigger === "done"
+              ? 0x10b981
+              : 0x6b7280,
+      ts: now
+    };
+  }
+
+  let sendResult;
+  switch (secret.kind) {
+    case "bark":
+      sendResult = await sendBarkNotification(secret, event, env.HUB_PUBLIC_URL);
+      break;
+    case "discord":
+      sendResult = await sendDiscordNotification(secret, event, env.HUB_PUBLIC_URL);
+      break;
+    default: {
+      const _exhaustive: never = secret;
+      throw new Error(`Unhandled channel kind: ${String(_exhaustive)}`);
+    }
+  }
+
+  const finishedNow = nowIso();
+  if (sendResult.outcome === "sent") {
+    await recordNotifyChannelSendResult(env.DB, found.record.id, sendResult);
+    await env.DB.prepare(
+      `UPDATE notification_deliveries
+       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
+       WHERE id = ?4`
+    )
+      .bind(nextAttempts, sendResult.httpStatus, finishedNow, delivery.id)
+      .run();
+    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+    await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+    message.ack();
+    return;
+  }
+
+  if (sendResult.outcome === "rejected" || message.attempts >= 5) {
+    await recordNotifyChannelSendResult(env.DB, found.record.id, sendResult);
+    await markDeliveryFailedAndAck(
+      message,
+      env,
+      delivery,
+      nextAttempts,
+      sendResult.httpStatus,
+      sendResult.errorCode,
+      sendResult.errorMessage
+    );
+    return;
+  }
+
+  await env.DB.prepare(
+    `UPDATE notification_deliveries
+     SET attempts = ?1, http_status = ?2, error_code = ?3, error_message = ?4, updated_at = ?5
+     WHERE id = ?6`
+  )
+    .bind(
+      nextAttempts,
+      sendResult.httpStatus,
+      sendResult.errorCode,
+      sendResult.errorMessage.slice(0, 300),
+      finishedNow,
+      delivery.id
+    )
+    .run();
+  await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id);
+  message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
+}
+
 async function markDeliverySkippedAndAck(
   message: Message<NotifyQueueMessage>,
   env: Env,
@@ -1021,6 +1401,18 @@ async function processDeliveryMessage(
 
   if (delivery.channel_kind === "web_push") {
     await processDeliveryWebPush(message, delivery, env);
+    return;
+  }
+
+  if (delivery.channel_kind === "bark" || delivery.channel_kind === "discord") {
+    await processDeliveryExternalChannel(
+      message,
+      {
+        ...delivery,
+        channel_kind: delivery.channel_kind
+      },
+      env
+    );
     return;
   }
 

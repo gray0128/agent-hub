@@ -554,6 +554,90 @@ const cases = [
     }
   },
   {
+    name: "ws-frames valid delivery.updated bark rule",
+    schema: "ws-frames.schema.json",
+    valid: true,
+    payload: {
+      type: "delivery.updated",
+      delivery: {
+        id: "dlv_01JABCDEF123456790",
+        source_kind: "native_event",
+        source_id: "evt_01JABCDEF123456789",
+        trigger_event: "interaction_needed",
+        node_id: "macmini",
+        channel_kind: "bark",
+        channel_id: "chn_01JABCDEF123456789",
+        channel_label: "iPhone Bark",
+        target_host: "bark.example.com",
+        route_mode: "rule",
+        status: "sent",
+        attempts: 1,
+        http_status: 200,
+        error_code: "",
+        error_message: "",
+        sent_at: "2026-11-18T05:00:01.000Z",
+        created_at: "2026-11-18T05:00:00.000Z",
+        updated_at: "2026-11-18T05:00:01.000Z"
+      }
+    }
+  },
+  {
+    name: "ws-frames valid delivery.updated discord rule",
+    schema: "ws-frames.schema.json",
+    valid: true,
+    payload: {
+      type: "delivery.updated",
+      delivery: {
+        id: "dlv_01JABCDEF123456791",
+        source_kind: "run",
+        source_id: "run_01JABCDEF123456789",
+        trigger_event: "failed",
+        node_id: "macmini",
+        channel_kind: "discord",
+        channel_id: "chn_01JABCDEF123456790",
+        channel_label: "Ops Discord",
+        target_host: "discord.com",
+        route_mode: "rule",
+        status: "sent",
+        attempts: 1,
+        http_status: 204,
+        error_code: "",
+        error_message: "",
+        sent_at: "2026-11-18T05:00:01.000Z",
+        created_at: "2026-11-18T05:00:00.000Z",
+        updated_at: "2026-11-18T05:00:01.000Z"
+      }
+    }
+  },
+  {
+    name: "ws-frames invalid delivery.updated unknown route_mode",
+    schema: "ws-frames.schema.json",
+    valid: false,
+    payload: {
+      type: "delivery.updated",
+      delivery: {
+        id: "dlv_01JABCDEF123456792",
+        source_kind: "run",
+        source_id: "run_01JABCDEF123456789",
+        trigger_event: "failed",
+        node_id: "macmini",
+        channel_kind: "bark",
+        channel_id: "chn_01JABCDEF123456789",
+        channel_label: "iPhone Bark",
+        target_host: "bark.example.com",
+        route_mode: "custom_unknown",
+        status: "queued",
+        attempts: 0,
+        http_status: null,
+        error_code: "",
+        error_message: "",
+        sent_at: null,
+        created_at: "2026-11-18T05:00:00.000Z",
+        updated_at: "2026-11-18T05:00:00.000Z"
+      }
+    }
+  },
+  {
     name: "ws-frames invalid delivery.updated unknown channel_kind",
     schema: "ws-frames.schema.json",
     valid: false,

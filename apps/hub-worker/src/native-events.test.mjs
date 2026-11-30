@@ -446,7 +446,7 @@ test("patchNode validates node-bound default Bot channel and supports clean unbi
   assert.equal(unbound.default_notify_valid, undefined);
 });
 
-test("createNativeEvent deduplicates by (node_id, event_id), redacts secrets, fans out deliveries, and fails closed when revoked", async () => {
+test("createNativeEvent skips default Bot on 4-item default, supports opt-in native Bot events, deduplicates, redacts, and fails closed when revoked", async () => {
   const queued = [];
   const env = {
     GROK_WEBHOOK_URL: "https://global.example.com/must-not-be-used",
@@ -458,7 +458,20 @@ test("createNativeEvent deduplicates by (node_id, event_id), redacts secrets, fa
   };
   const db = createControlPlaneMockDb({
     nodes: [
-      { id: "macmini", default_notify_key_id: "key_bot_1" },
+      { id: "macmini_default", default_notify_key_id: "key_bot_1" },
+      {
+        id: "macmini",
+        default_notify_key_id: "key_bot_1",
+        default_notify_events_json: JSON.stringify([
+          "run_needs_approval",
+          "run_failed",
+          "run_done",
+          "run_cancelled",
+          "native_interaction_needed",
+          "native_turn_summary",
+          "native_progress"
+        ])
+      },
       { id: "mbp", default_notify_key_id: null }
     ],
     keys: [
@@ -466,14 +479,31 @@ test("createNativeEvent deduplicates by (node_id, event_id), redacts secrets, fa
         id: "key_bot_1",
         name: "bot-1",
         scope: "client",
-        allowed_nodes_json: '["macmini"]',
+        allowed_nodes_json: '["macmini","macmini_default"]',
         notify_webhook_ciphertext: "v1:iv:ct",
         notify_webhook_host: "hooks.x.ai"
       }
     ]
   });
 
-  // 1. Valid bound node -> creates delivery & queues once, redacts summary, second call deduplicates
+  // 0. Default bound node (0011 4-item controlled-run default) does NOT push native_event to Bot
+  const defaultSkip = await createNativeEvent(db, env, "macmini_default", {
+    eventId: "claude:sess_def:Notification:00001111",
+    agent: "claude",
+    eventKind: "interaction_needed",
+    nativeSessionId: "sess_def",
+    workdir: "/workspace/demo",
+    title: "Default should stay in ahub only",
+    summary: "No Grok Bot push by default",
+    source: "claude-hook"
+  });
+  assert.equal(defaultSkip.deduplicated, false);
+  assert.equal(defaultSkip.event.notify_status, "skipped");
+  assert.equal(defaultSkip.event.notify_error, "NO_MATCHING_CHANNELS");
+  assert.equal(defaultSkip.event.attention_state, "open");
+  assert.equal(queued.length, 0);
+
+  // 1. Valid bound node with opt-in native_* -> creates delivery & queues once, redacts summary, second call deduplicates
   const first = await createNativeEvent(db, env, "macmini", {
     eventId: "claude:sess_1:Notification:abcdef",
     agent: "claude",

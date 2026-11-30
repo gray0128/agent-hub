@@ -380,7 +380,7 @@ test("migration 0010 preserves existing runs, FKs, and indexes while defaulting 
     .readdirSync(migrationsDir)
     .filter((f) => f.endsWith(".sql"))
     .sort();
-  const pre0010 = migrationFiles.filter((f) => !f.startsWith("0010_"));
+  const pre0010 = migrationFiles.filter((f) => f < "0010_");
   const m0010 = migrationFiles.find((f) => f.startsWith("0010_"));
   assert.ok(m0010, "0010 migration file must exist");
 

@@ -14,6 +14,7 @@ import {
   parseStringArray,
   recomputeSourceNotifyStatus
 } from "./db";
+import { listMatchingRouteDeliveryCandidates } from "./notify-channels";
 import { redactBoardData, redactSecrets } from "./redact";
 import {
   type AuthPrincipal,
@@ -28,6 +29,7 @@ import {
   type BoardTopic,
   type BoardTopicStatus,
   type DeliveriesSummary,
+  type DeliveryCandidate,
   type Env,
   HubError
 } from "./types";
@@ -774,13 +776,7 @@ async function enqueueBoardQuestionNotification(
   message: BoardMessage,
   topic: BoardTopic
 ): Promise<boolean> {
-  const candidates: Array<{
-    channelKind: "bot_webhook" | "web_push";
-    channelId: string;
-    channelLabel: string;
-    targetHost: string;
-    routeMode: "node_default" | "web_push";
-  }> = [];
+  const candidates: DeliveryCandidate[] = [];
 
   if (message.source_node !== "") {
     const node = await getNodeById(db, message.source_node);
@@ -813,6 +809,20 @@ async function enqueueBoardQuestionNotification(
       targetHost: sub.endpoint_host,
       routeMode: "web_push"
     });
+  }
+
+  const routeCandidates = await listMatchingRouteDeliveryCandidates(db, {
+    nodeId: message.source_node !== "" ? message.source_node : null,
+    boardChannel: topic.channel,
+    filterKey: "board_question_opened"
+  });
+  const seen = new Set(candidates.map((c) => `${c.channelKind}:${c.channelId}`));
+  for (const rc of routeCandidates) {
+    const key = `${rc.channelKind}:${rc.channelId}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(rc);
+    }
   }
 
   if (candidates.length === 0) {
@@ -854,8 +864,6 @@ async function enqueueBoardQuestionNotification(
     }
   }
 
-  // Verify topic reference isn't unused and deliveries_summary stays consistent
-  void topic;
   await recomputeSourceNotifyStatus(db, "board_message", message.id);
   return enqueuedAny;
 }

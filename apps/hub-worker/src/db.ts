@@ -6,6 +6,7 @@ import {
 } from "./auth";
 import { postSystemRunHandoffToBoard, type SystemRunHandoffResult } from "./board";
 import { deepEqualJson, isPlainJsonObject, validateValueAgainstSchema } from "./json-schema-subset";
+import { listMatchingRouteDeliveryCandidates, resolveWorkspaceProjectKey } from "./notify-channels";
 import { buildPromptPreview, redactJsonValue, redactSecrets } from "./redact";
 import {
   type AgentName,
@@ -15,6 +16,7 @@ import {
   type AuthPrincipal,
   type BlockedReason,
   type DeliveriesSummary,
+  type DeliveryCandidate,
   type DeliveryChannelKind,
   type DeliverySourceKind,
   type DeliveryStatus,
@@ -1335,8 +1337,8 @@ export async function upsertNodeHello(
   const displayName = existing?.display_name ?? nodeId;
   await db
     .prepare(
-      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?10, ?10)
+      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, default_notify_events_json, last_seen_at, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?11, ?11)
        ON CONFLICT(id) DO UPDATE SET
          os = excluded.os,
          arch = excluded.arch,
@@ -1358,6 +1360,7 @@ export async function upsertNodeHello(
       JSON.stringify(hello.workspaces),
       nextStatus,
       hello.max_concurrency,
+      JSON.stringify(DEFAULT_NODE_NOTIFY_EVENTS),
       now
     )
     .run();
@@ -2161,12 +2164,16 @@ export async function recomputeSourceNotifyStatus(
   return agg;
 }
 
-interface DeliveryCandidate {
-  channelKind: DeliveryChannelKind;
-  channelId: string;
-  channelLabel: string;
-  targetHost: string;
-  routeMode: NotifyRouteMode;
+function deduplicateCandidates(candidates: DeliveryCandidate[]): DeliveryCandidate[] {
+  const out: DeliveryCandidate[] = [];
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    const key = `${cand.channelKind}:${cand.channelId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cand);
+  }
+  return out;
 }
 
 export async function hasRecentNonUrgentSessionDelivery(
@@ -2293,7 +2300,21 @@ export async function enqueueRunNotificationIfNeeded(
     }
   }
 
-  if (candidates.length === 0) {
+  if (run.depth === 0) {
+    const projectKey = resolveWorkspaceProjectKey(node?.workspaces ?? [], run.workdir);
+    const routeCandidates = await listMatchingRouteDeliveryCandidates(db, {
+      nodeId: run.node_id,
+      workdir: run.workdir,
+      projectKey,
+      filterKey: runFilterKey
+    });
+    for (const rc of routeCandidates) {
+      candidates.push(rc);
+    }
+  }
+
+  const uniqueCandidates = deduplicateCandidates(candidates);
+  if (uniqueCandidates.length === 0) {
     if (botInvalidFailClosed) {
       await db
         .prepare(`UPDATE runs SET notify_status = 'failed', updated_at = ?1 WHERE id = ?2`)
@@ -2305,7 +2326,7 @@ export async function enqueueRunNotificationIfNeeded(
 
   const now = nowIso();
   let enqueuedAny = false;
-  for (const cand of candidates) {
+  for (const cand of uniqueCandidates) {
     const dlvId = newId("dlv");
     const res = await db
       .prepare(
@@ -2636,11 +2657,18 @@ export async function createNativeEvent(
     pushFilterKey
   );
   const pushSubs = await listMatchingWebPushSubscriptions(db, nodeId, pushFilterKey);
+  const projectKey = resolveWorkspaceProjectKey(node.workspaces, input.workdir);
+  const routeCandidates = await listMatchingRouteDeliveryCandidates(db, {
+    nodeId,
+    workdir: input.workdir,
+    projectKey,
+    filterKey: pushFilterKey
+  });
 
   let notifyStatus: NativeEventNotifyStatus = "skipped";
   let notifyError = "";
 
-  if ((hasValidBot && botAllowsEvent) || pushSubs.length > 0) {
+  if ((hasValidBot && botAllowsEvent) || pushSubs.length > 0 || routeCandidates.length > 0) {
     notifyStatus = "queued";
   } else if (botInvalid && botAllowsEvent) {
     notifyStatus = "failed";
@@ -2762,6 +2790,10 @@ export async function createNativeEvent(
       routeMode: "web_push"
     });
   }
+  for (const rc of routeCandidates) {
+    candidates.push(rc);
+  }
+  const uniqueCandidates = deduplicateCandidates(candidates);
 
   const isNonUrgentNative = input.eventKind === "turn_summary" || input.eventKind === "progress";
   const quietSec = getNativeNotifyQuietSec(env);
@@ -2772,7 +2804,7 @@ export async function createNativeEvent(
       : "";
   let skippedAny = false;
 
-  for (const cand of candidates) {
+  for (const cand of uniqueCandidates) {
     const dlvId = newId("dlv");
     const hitCooldown =
       isNonUrgentNative && input.nativeSessionId !== "" && cooldownSec > 0
@@ -4118,11 +4150,11 @@ async function ensureNodePlaceholder(db: D1Database, nodeId: string, now: string
   // Ensure node placeholder row exists so foreign key constraints never fail when binding a key before first connect
   await db
     .prepare(
-      `INSERT INTO nodes (id, display_name, status, max_concurrency, active_runs_count, created_at, updated_at)
-       VALUES (?1, ?1, 'offline', 4, 0, ?2, ?2)
+      `INSERT INTO nodes (id, display_name, status, max_concurrency, active_runs_count, default_notify_events_json, created_at, updated_at)
+       VALUES (?1, ?1, 'offline', 4, 0, ?2, ?3, ?3)
        ON CONFLICT(id) DO NOTHING`
     )
-    .bind(nodeId, now)
+    .bind(nodeId, JSON.stringify(DEFAULT_NODE_NOTIFY_EVENTS), now)
     .run();
 }
 

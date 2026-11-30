@@ -1,4 +1,13 @@
 import { validateResultSchemaDefinition } from "./json-schema-subset";
+import {
+  type CreateNotifyChannelInput,
+  type CreateNotifyRouteInput,
+  normalizeBarkConfig,
+  normalizeDiscordConfig,
+  normalizeWorkdirPath,
+  type PatchNotifyChannelInput,
+  type PatchNotifyRouteInput
+} from "./notify-channels";
 import { redactSecrets } from "./redact";
 import {
   type AgentName,
@@ -16,6 +25,7 @@ import {
   type NotifyPolicy,
   type NotifyTarget,
   type PushEventFilterKey,
+  type RouteChannelKind,
   type RunEventInput,
   type RunEventKind,
   type RunStatus,
@@ -69,10 +79,7 @@ export const DEFAULT_NODE_NOTIFY_EVENTS: readonly PushEventFilterKey[] = [
   "run_needs_approval",
   "run_failed",
   "run_done",
-  "run_cancelled",
-  "native_interaction_needed",
-  "native_turn_summary",
-  "native_progress"
+  "run_cancelled"
 ];
 export const VALID_PUSH_EVENT_FILTER_KEYS: ReadonlySet<PushEventFilterKey> = PUSH_EVENT_FILTER_KEYS;
 export const NODE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -98,6 +105,9 @@ const KEY_ID_RE = /^key_[A-Za-z0-9]{8,64}$/;
 const NATIVE_EVENT_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/;
 const NATIVE_EVENT_ROW_ID_RE = /^evt_[A-Za-z0-9]+$/;
 const DELIVERY_ID_RE = /^dlv_[A-Za-z0-9]+$/;
+export const CHANNEL_ID_RE = /^chn_[A-Za-z0-9]+$/;
+export const ROUTE_ID_RE = /^nrt_[A-Za-z0-9]+$/;
+const ROUTE_CHANNEL_KINDS = new Set<RouteChannelKind>(["bark", "discord", "bot_webhook"]);
 export const BOARD_CHANNEL_RE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 export const BOARD_PREFIX_RE = /^(\*|[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*)$/;
 export const ACTOR_PROFILE_RE = /^[a-z0-9][a-z0-9._@-]{0,39}$/;
@@ -2464,4 +2474,276 @@ export function parseListBoardEventsQuery(searchParams: URLSearchParams): {
   }
 
   return { channel, topicId, afterCursor, limit };
+}
+
+export function parseCreateNotifyChannelRequest(raw: unknown): CreateNotifyChannelInput {
+  const obj = asRecord(raw, "CreateNotifyChannelRequest");
+  const kind = asRequiredString(obj, "kind");
+  const name = asRequiredString(obj, "name", 1, 128).trim();
+  if (!name) {
+    throw new HubError(400, "BAD_REQUEST", "Field 'name' must not be empty.");
+  }
+  const enabled = asOptionalBoolean(obj, "enabled") ?? true;
+
+  if (kind === "bark") {
+    rejectUnknownKeys(
+      obj,
+      ["kind", "name", "server_url", "device_key", "group", "sound", "auth_header", "enabled"],
+      "CreateNotifyChannelRequest"
+    );
+    const serverUrl = asRequiredString(obj, "server_url", 1, 2048);
+    const deviceKey = asOptionalString(obj, "device_key", 256);
+    const group = asOptionalString(obj, "group", 64);
+    const sound = asOptionalString(obj, "sound", 64);
+    const authHeader = asOptionalString(obj, "auth_header", 512);
+    try {
+      const normalized = normalizeBarkConfig({
+        serverUrl,
+        deviceKey,
+        group,
+        sound,
+        authHeader
+      });
+      return { kind: "bark", name, enabled, normalized };
+    } catch (err) {
+      throw new HubError(
+        400,
+        "BAD_REQUEST",
+        err instanceof Error ? err.message : "Invalid Bark channel configuration."
+      );
+    }
+  }
+
+  if (kind === "discord") {
+    rejectUnknownKeys(
+      obj,
+      ["kind", "name", "webhook_url", "username", "enabled"],
+      "CreateNotifyChannelRequest"
+    );
+    const webhookUrl = asRequiredString(obj, "webhook_url", 1, 2048);
+    const username = asOptionalString(obj, "username", 80);
+    try {
+      const normalized = normalizeDiscordConfig({ webhookUrl, username });
+      return { kind: "discord", name, enabled, normalized };
+    } catch (err) {
+      throw new HubError(
+        400,
+        "BAD_REQUEST",
+        err instanceof Error ? err.message : "Invalid Discord channel configuration."
+      );
+    }
+  }
+
+  throw new HubError(400, "BAD_REQUEST", `Unsupported channel kind '${kind}'. Must be 'bark' or 'discord'.`);
+}
+
+export function parsePatchNotifyChannelRequest(raw: unknown): PatchNotifyChannelInput {
+  const obj = asRecord(raw, "PatchNotifyChannelRequest");
+  rejectUnknownKeys(
+    obj,
+    [
+      "name",
+      "enabled",
+      "server_url",
+      "device_key",
+      "group",
+      "sound",
+      "auth_header",
+      "clear_auth_header",
+      "webhook_url",
+      "username"
+    ],
+    "PatchNotifyChannelRequest"
+  );
+  if (Object.keys(obj).length === 0) {
+    throw new HubError(400, "BAD_REQUEST", "PatchNotifyChannelRequest must specify at least one field.");
+  }
+
+  const out: PatchNotifyChannelInput = {};
+  if (obj["name"] !== undefined) {
+    const name = asRequiredString(obj, "name", 1, 128).trim();
+    if (!name) {
+      throw new HubError(400, "BAD_REQUEST", "Field 'name' must not be empty.");
+    }
+    out.name = name;
+  }
+  const enabled = asOptionalBoolean(obj, "enabled");
+  if (enabled !== undefined) {
+    out.enabled = enabled;
+  }
+
+  const serverUrl = asOptionalString(obj, "server_url", 2048);
+  const deviceKey = asOptionalString(obj, "device_key", 256);
+  const group = asOptionalString(obj, "group", 64);
+  const sound = asOptionalString(obj, "sound", 64);
+  const authHeader = asOptionalString(obj, "auth_header", 512);
+  const clearAuthHeader = asOptionalBoolean(obj, "clear_auth_header");
+
+  const webhookUrl = asOptionalString(obj, "webhook_url", 2048);
+  const username = asOptionalString(obj, "username", 80);
+
+  const hasBark =
+    serverUrl !== undefined ||
+    deviceKey !== undefined ||
+    group !== undefined ||
+    sound !== undefined ||
+    authHeader !== undefined ||
+    clearAuthHeader !== undefined;
+  const hasDiscord = webhookUrl !== undefined || username !== undefined;
+
+  if (hasBark && hasDiscord) {
+    throw new HubError(
+      400,
+      "BAD_REQUEST",
+      "Cannot mix Bark fields and Discord fields in PatchNotifyChannelRequest."
+    );
+  }
+  if (clearAuthHeader === true && authHeader !== undefined && authHeader.trim() !== "") {
+    throw new HubError(400, "BAD_REQUEST", "Cannot combine clear_auth_header=true with auth_header.");
+  }
+
+  if (serverUrl !== undefined) {
+    if (!serverUrl.trim()) {
+      throw new HubError(400, "BAD_REQUEST", "Field 'server_url' must not be empty.");
+    }
+    out.serverUrl = serverUrl;
+  }
+  if (deviceKey !== undefined) {
+    if (!deviceKey.trim()) {
+      throw new HubError(400, "BAD_REQUEST", "Field 'device_key' must not be empty when provided.");
+    }
+    out.deviceKey = deviceKey;
+  }
+  if (group !== undefined) out.group = group;
+  if (sound !== undefined) out.sound = sound;
+  if (authHeader !== undefined) out.authHeader = authHeader;
+  if (clearAuthHeader !== undefined) out.clearAuthHeader = clearAuthHeader;
+  if (webhookUrl !== undefined) {
+    if (!webhookUrl.trim()) {
+      throw new HubError(400, "BAD_REQUEST", "Field 'webhook_url' must not be empty.");
+    }
+    out.webhookUrl = webhookUrl;
+  }
+  if (username !== undefined) out.username = username;
+
+  return out;
+}
+
+function parseRouteProjectMatch(raw: string): string {
+  const trimmed = raw.trim();
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new HubError(400, "BAD_REQUEST", "Field 'project_match' must not contain control characters.");
+  }
+  return normalizeWorkdirPath(trimmed);
+}
+
+export function parseCreateNotifyRouteRequest(raw: unknown): CreateNotifyRouteInput {
+  const obj = asRecord(raw, "CreateNotifyRouteRequest");
+  rejectUnknownKeys(
+    obj,
+    ["name", "node_id", "project_match", "channel_kind", "channel_id", "event_filter", "enabled"],
+    "CreateNotifyRouteRequest"
+  );
+
+  const name = (asOptionalString(obj, "name", 128) ?? "").trim();
+  const nodeId = (asOptionalString(obj, "node_id", 64) ?? "").trim();
+  if (nodeId !== "" && !NODE_ID_RE.test(nodeId)) {
+    throw new HubError(400, "BAD_REQUEST", "Invalid node_id format.");
+  }
+  const projectMatch = parseRouteProjectMatch(asOptionalString(obj, "project_match", 256) ?? "");
+  const channelKindRaw = asRequiredString(obj, "channel_kind");
+  if (!ROUTE_CHANNEL_KINDS.has(channelKindRaw as RouteChannelKind)) {
+    throw new HubError(
+      400,
+      "BAD_REQUEST",
+      `Invalid channel_kind '${channelKindRaw}'. Must be 'bark', 'discord', or 'bot_webhook'.`
+    );
+  }
+  const channelKind = channelKindRaw as RouteChannelKind;
+  const channelId = asRequiredString(obj, "channel_id", 1, 128).trim();
+  if (channelKind === "bot_webhook") {
+    if (!KEY_ID_RE.test(channelId)) {
+      throw new HubError(400, "BAD_REQUEST", "Invalid bot_webhook channel_id format (expected key_*).");
+    }
+  } else if (!CHANNEL_ID_RE.test(channelId)) {
+    throw new HubError(400, "BAD_REQUEST", "Invalid external channel_id format (expected chn_*).");
+  }
+
+  const eventFilter =
+    obj["event_filter"] !== undefined
+      ? parseEventFilter(obj["event_filter"])
+      : [...DEFAULT_PUSH_EVENT_FILTER];
+  const enabled = asOptionalBoolean(obj, "enabled") ?? true;
+
+  return {
+    name,
+    nodeId,
+    projectMatch,
+    channelKind,
+    channelId,
+    eventFilter,
+    enabled
+  };
+}
+
+export function parsePatchNotifyRouteRequest(raw: unknown): PatchNotifyRouteInput {
+  const obj = asRecord(raw, "PatchNotifyRouteRequest");
+  rejectUnknownKeys(
+    obj,
+    ["name", "node_id", "project_match", "channel_kind", "channel_id", "event_filter", "enabled"],
+    "PatchNotifyRouteRequest"
+  );
+  if (Object.keys(obj).length === 0) {
+    throw new HubError(400, "BAD_REQUEST", "PatchNotifyRouteRequest must specify at least one field.");
+  }
+
+  const out: PatchNotifyRouteInput = {};
+  if (obj["name"] !== undefined) {
+    out.name = (asOptionalString(obj, "name", 128) ?? "").trim();
+  }
+  if (obj["node_id"] !== undefined) {
+    const nodeId = (asOptionalString(obj, "node_id", 64) ?? "").trim();
+    if (nodeId !== "" && !NODE_ID_RE.test(nodeId)) {
+      throw new HubError(400, "BAD_REQUEST", "Invalid node_id format.");
+    }
+    out.nodeId = nodeId;
+  }
+  if (obj["project_match"] !== undefined) {
+    out.projectMatch = parseRouteProjectMatch(asOptionalString(obj, "project_match", 256) ?? "");
+  }
+  if (obj["channel_kind"] !== undefined) {
+    const kindRaw = asRequiredString(obj, "channel_kind");
+    if (!ROUTE_CHANNEL_KINDS.has(kindRaw as RouteChannelKind)) {
+      throw new HubError(
+        400,
+        "BAD_REQUEST",
+        `Invalid channel_kind '${kindRaw}'. Must be 'bark', 'discord', or 'bot_webhook'.`
+      );
+    }
+    out.channelKind = kindRaw as RouteChannelKind;
+  }
+  if (obj["channel_id"] !== undefined) {
+    const channelId = asRequiredString(obj, "channel_id", 1, 128).trim();
+    if (!KEY_ID_RE.test(channelId) && !CHANNEL_ID_RE.test(channelId)) {
+      throw new HubError(400, "BAD_REQUEST", "Invalid channel_id format.");
+    }
+    out.channelId = channelId;
+  }
+  if (out.channelKind !== undefined && out.channelId !== undefined) {
+    if (out.channelKind === "bot_webhook" && !KEY_ID_RE.test(out.channelId)) {
+      throw new HubError(400, "BAD_REQUEST", "Invalid bot_webhook channel_id format (expected key_*).");
+    }
+    if (out.channelKind !== "bot_webhook" && !CHANNEL_ID_RE.test(out.channelId)) {
+      throw new HubError(400, "BAD_REQUEST", "Invalid external channel_id format (expected chn_*).");
+    }
+  }
+  if (obj["event_filter"] !== undefined) {
+    out.eventFilter = parseEventFilter(obj["event_filter"]);
+  }
+  const enabled = asOptionalBoolean(obj, "enabled");
+  if (enabled !== undefined) {
+    out.enabled = enabled;
+  }
+
+  return out;
 }

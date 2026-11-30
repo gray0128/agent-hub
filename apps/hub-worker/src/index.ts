@@ -66,6 +66,21 @@ import {
   handleVersionJson
 } from "./downloads";
 import { NodeHub } from "./node-hub";
+import {
+  createNotifyChannel,
+  createNotifyRoute,
+  decryptNotifyChannelSecret,
+  deleteNotifyChannel,
+  deleteNotifyRoute,
+  getNotifyChannelWithSecret,
+  listNotifyChannels,
+  listNotifyRoutes,
+  patchNotifyChannel,
+  patchNotifyRoute,
+  recordNotifyChannelSendResult,
+  sendBarkNotification,
+  sendDiscordNotification
+} from "./notify-channels";
 import { processNotifyBatch } from "./notify-queue";
 import { createPlan, retryRun } from "./plans";
 import {
@@ -94,6 +109,8 @@ import {
   parseCreateBoardMessageRequest,
   parseCreateBoardTopicRequest,
   parseCreateKeyRequest,
+  parseCreateNotifyChannelRequest,
+  parseCreateNotifyRouteRequest,
   parseCreatePlanRequest,
   parseCreatePushSubscriptionRequest,
   parseCreateRunRequest,
@@ -109,6 +126,8 @@ import {
   parsePatchBoardTopicRequest,
   parsePatchKeyRequest,
   parsePatchNodeRequest,
+  parsePatchNotifyChannelRequest,
+  parsePatchNotifyRouteRequest,
   parsePatchPushSubscriptionRequest,
   parsePatchRunRequest,
   parsePatchThreadRequest,
@@ -1267,6 +1286,125 @@ export default {
           const subId = decodePathSegment(pushSubMatch[1]!);
           const res = await revokePushSubscription(env.DB, subId);
           return Response.json({ ok: true, revoked_at: res.revokedAt });
+        }
+
+        // 2.6b External Notification Channels (Bark / Discord) & Device+Project Routes (admin only)
+        if (request.method === "GET" && pathname === "/api/v1/notify-channels") {
+          requireScope(principal, ["admin"]);
+          const channels = await listNotifyChannels(env.DB);
+          return Response.json({ ok: true, channels });
+        }
+
+        if (request.method === "POST" && pathname === "/api/v1/notify-channels") {
+          requireScope(principal, ["admin"]);
+          const body = parseCreateNotifyChannelRequest(await readJsonBody(request));
+          const channel = await createNotifyChannel(env.DB, requireWebhookEncryptionKey(env), body);
+          return Response.json({ ok: true, channel }, { status: 201 });
+        }
+
+        const notifyChannelTestMatch = /^\/api\/v1\/notify-channels\/([^/]+)\/test$/.exec(pathname);
+        if (request.method === "POST" && notifyChannelTestMatch) {
+          requireScope(principal, ["admin"]);
+          const chId = decodePathSegment(notifyChannelTestMatch[1]!);
+          const found = await getNotifyChannelWithSecret(env.DB, chId);
+          if (!found) {
+            throw new HubError(404, "NOT_FOUND", `Notification channel '${chId}' not found.`);
+          }
+          const secret = await decryptNotifyChannelSecret(
+            requireWebhookEncryptionKey(env),
+            found.record.kind,
+            found.configCiphertext
+          );
+          const testEvent = {
+            sourceKind: "test" as const,
+            sourceId: chId,
+            triggerEvent: "test",
+            nodeId: "hub",
+            projectLabel: "agent-hub",
+            agentLabel: "test",
+            title: "agent-hub 测试通知",
+            body: `渠道 ${found.record.name} 连通测试正常`,
+            targetPath: "/?pane=native",
+            urgent: false,
+            color: 0x10b981,
+            ts: new Date().toISOString()
+          };
+          let sendResult;
+          switch (secret.kind) {
+            case "bark":
+              sendResult = await sendBarkNotification(secret, testEvent, env.HUB_PUBLIC_URL);
+              break;
+            case "discord":
+              sendResult = await sendDiscordNotification(secret, testEvent, env.HUB_PUBLIC_URL);
+              break;
+            default: {
+              const _exhaustive: never = secret;
+              throw new Error(`Unhandled channel kind: ${String(_exhaustive)}`);
+            }
+          }
+          const channel = await recordNotifyChannelSendResult(env.DB, chId, sendResult);
+          return Response.json({
+            ok: true,
+            delivered: sendResult.ok,
+            http_status: sendResult.httpStatus,
+            error_code: sendResult.errorCode,
+            error_message: sendResult.errorMessage,
+            channel
+          });
+        }
+
+        const notifyChannelMatch = /^\/api\/v1\/notify-channels\/([^/]+)$/.exec(pathname);
+        if (request.method === "PATCH" && notifyChannelMatch) {
+          requireScope(principal, ["admin"]);
+          const chId = decodePathSegment(notifyChannelMatch[1]!);
+          const body = parsePatchNotifyChannelRequest(await readJsonBody(request));
+          const channel = await patchNotifyChannel(
+            env.DB,
+            requireWebhookEncryptionKey(env),
+            chId,
+            body
+          );
+          return Response.json({ ok: true, channel });
+        }
+
+        if (request.method === "DELETE" && notifyChannelMatch) {
+          requireScope(principal, ["admin"]);
+          const chId = decodePathSegment(notifyChannelMatch[1]!);
+          const res = await deleteNotifyChannel(env.DB, chId);
+          return Response.json({
+            ok: true,
+            deleted_id: res.deletedId,
+            deleted_routes_count: res.deletedRoutesCount
+          });
+        }
+
+        if (request.method === "GET" && pathname === "/api/v1/notify-routes") {
+          requireScope(principal, ["admin"]);
+          const routes = await listNotifyRoutes(env.DB);
+          return Response.json({ ok: true, routes });
+        }
+
+        if (request.method === "POST" && pathname === "/api/v1/notify-routes") {
+          requireScope(principal, ["admin"]);
+          const body = parseCreateNotifyRouteRequest(await readJsonBody(request));
+          const route = await createNotifyRoute(env.DB, body);
+          return Response.json({ ok: true, route }, { status: 201 });
+        }
+
+        const notifyRouteMatch = /^\/api\/v1\/notify-routes\/([^/]+)$/.exec(pathname);
+        if (request.method === "PATCH" && notifyRouteMatch) {
+          requireScope(principal, ["admin"]);
+          const routeId = decodePathSegment(notifyRouteMatch[1]!);
+          const body = parsePatchNotifyRouteRequest(await readJsonBody(request));
+          const route = await patchNotifyRoute(env.DB, routeId, body);
+          return Response.json({ ok: true, route });
+        }
+
+        if (request.method === "DELETE" && notifyRouteMatch) {
+          requireScope(principal, ["admin"]);
+          const routeId = decodePathSegment(notifyRouteMatch[1]!);
+          const res = await deleteNotifyRoute(env.DB, routeId);
+          return Response.json({ ok: true, deleted_id: res.deletedId });
         }
 
         // 2.7 Cross-Machine Coordination Board & Bidirectional Q&A

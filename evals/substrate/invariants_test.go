@@ -1611,6 +1611,7 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 
 	wsRootMac := filepath.Join(h.tmpDir, "workspaces", "notify-mac-root")
 	wsMac := h.makeWorkspaceDir(filepath.Join("notify-mac-root", "proj-mac"))
+	wsMacOther := h.makeWorkspaceDir(filepath.Join("notify-mac-root", "other-proj"))
 	wsRootMbp := filepath.Join(h.tmpDir, "workspaces", "notify-mbp-root")
 	wsMbp := h.makeWorkspaceDir(filepath.Join("notify-mbp-root", "proj-mbp"))
 
@@ -1820,7 +1821,7 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		t.Fatalf("adminKey unbound run did not deliver to GROK_WEBHOOK_URL within 8s")
 	}
 
-	// 5. ahub native-emit ignores poisoned AHUB_TOKEN/AHUB_URL env vars and delivers redacted ahub_native_event via node.json (R1.3)
+	// 5. Native events default (0011 4-item controlled-run default) skips Bot A, routes to Bark/Discord by (node, project), and opt-in delivers to Bot A via node.json (R1.3)
 	nativeCfgPath := filepath.Join(h.tmpDir, "node-macmini-native.json")
 	nativeCfg := config.NodeConfig{
 		NodeID:       "macmini",
@@ -1836,6 +1837,210 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 	nativeCfgRaw, _ := json.MarshalIndent(nativeCfg, "", "  ")
 	if err := os.WriteFile(nativeCfgPath, nativeCfgRaw, 0o600); err != nil {
 		t.Fatal(err)
+	}
+
+	// 5a. Default bound node (4 controlled-run keys only) MUST NOT push native_event to Bot A
+	emitDefaultCmd := exec.Command(
+		h.ahubBin, "--json", "native-emit",
+		"--config", nativeCfgPath,
+		"--agent", "claude",
+		"--kind", "interaction_needed",
+		"--dir", wsMac,
+		"--title", "Default ahub only",
+		"--summary", "Must stay out of default Bot",
+		"--event-id", "sub_native_default_skip_1",
+	)
+	emitDefaultCmd.Env = append(os.Environ(), "AHUB_CONFIG_DIR="+h.configDir)
+	defaultOut, err := emitDefaultCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("native-emit default skip failed: %v\n%s", err, string(defaultOut))
+	}
+	var emitDefaultEnv api.NativeEventResponse
+	if err := json.Unmarshal(defaultOut, &emitDefaultEnv); err != nil {
+		t.Fatalf("decode native-emit default json: %v (%s)", err, string(defaultOut))
+	}
+	if emitDefaultEnv.Event.NotifyStatus != "skipped" || emitDefaultEnv.Event.NotifyError != "NO_MATCHING_CHANNELS" {
+		t.Fatalf("expected skipped/NO_MATCHING_CHANNELS for default 4-item node, got %+v", emitDefaultEnv.Event)
+	}
+	select {
+	case stray := <-botACh:
+		t.Fatalf("default 4-item node leaked native_event to Bot A: %+v", stray)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	// 5b. External channels (Bark + Discord) + (macmini, proj-mac) route rules deliver redacted payloads only for matching project
+	barkCh := make(chan map[string]interface{}, 8)
+	barkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		barkCh <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"message":"success"}`))
+	}))
+	defer barkSrv.Close()
+
+	discordCh := make(chan map[string]interface{}, 8)
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		discordCh <- payload
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer discordSrv.Close()
+
+	stBark, rawBark := doJSON(http.MethodPost, "/api/v1/notify-channels", h.adminToken, map[string]interface{}{
+		"kind":       "bark",
+		"name":       "Substrate Bark",
+		"server_url": barkSrv.URL + "/SUBSTRATE_BARK_DEVKEY",
+		"group":      "ahub-sub",
+	})
+	if stBark != http.StatusCreated {
+		t.Fatalf("POST bark channel failed (%d): %s", stBark, string(rawBark))
+	}
+	if strings.Contains(string(rawBark), "SUBSTRATE_BARK_DEVKEY") {
+		t.Fatalf("POST bark channel leaked device_key: %s", string(rawBark))
+	}
+	var barkCreateEnv struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	_ = json.Unmarshal(rawBark, &barkCreateEnv)
+
+	stDisc, rawDisc := doJSON(http.MethodPost, "/api/v1/notify-channels", h.adminToken, map[string]interface{}{
+		"kind":        "discord",
+		"name":        "Substrate Discord",
+		"webhook_url": discordSrv.URL + "/secret-discord-hook",
+		"username":    "ahub-sub",
+	})
+	if stDisc != http.StatusCreated {
+		t.Fatalf("POST discord channel failed (%d): %s", stDisc, string(rawDisc))
+	}
+	if strings.Contains(string(rawDisc), "secret-discord-hook") {
+		t.Fatalf("POST discord channel leaked webhook_url: %s", string(rawDisc))
+	}
+	var discCreateEnv struct {
+		Channel struct {
+			ID string `json:"id"`
+		} `json:"channel"`
+	}
+	_ = json.Unmarshal(rawDisc, &discCreateEnv)
+
+	for _, chSpec := range []struct {
+		kind string
+		id   string
+	}{
+		{"bark", barkCreateEnv.Channel.ID},
+		{"discord", discCreateEnv.Channel.ID},
+	} {
+		stRt, rawRt := doJSON(http.MethodPost, "/api/v1/notify-routes", h.adminToken, map[string]interface{}{
+			"name":          "macmini proj-mac " + chSpec.kind,
+			"node_id":       "macmini",
+			"project_match": "proj-mac",
+			"channel_kind":  chSpec.kind,
+			"channel_id":    chSpec.id,
+			"event_filter":  []string{"native_interaction_needed"},
+		})
+		if stRt != http.StatusCreated {
+			t.Fatalf("POST notify-route (%s) failed (%d): %s", chSpec.kind, stRt, string(rawRt))
+		}
+	}
+
+	emitRouteHitCmd := exec.Command(
+		h.ahubBin, "--json", "native-emit",
+		"--config", nativeCfgPath,
+		"--agent", "claude",
+		"--kind", "interaction_needed",
+		"--dir", wsMac,
+		"--title", "Route token=route_sec_1",
+		"--summary", "Route summary ahub_cli_routesecret999",
+		"--event-id", "sub_native_route_hit_1",
+	)
+	emitRouteHitCmd.Env = append(os.Environ(), "AHUB_CONFIG_DIR="+h.configDir)
+	if out, err := emitRouteHitCmd.CombinedOutput(); err != nil {
+		t.Fatalf("native-emit route hit failed: %v\n%s", err, string(out))
+	}
+	select {
+	case bHit := <-barkCh:
+		bRaw, _ := json.Marshal(bHit)
+		if strings.Contains(string(bRaw), "route_sec_1") || strings.Contains(string(bRaw), "routesecret999") || !strings.Contains(string(bRaw), "ahub_cli_[REDACTED]") {
+			t.Fatalf("Bark payload not properly redacted: %s", string(bRaw))
+		}
+		if bHit["device_key"] != "SUBSTRATE_BARK_DEVKEY" || bHit["level"] != "timeSensitive" {
+			t.Fatalf("unexpected Bark payload: %+v", bHit)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("expected Bark route delivery within 8s")
+	}
+	select {
+	case dHit := <-discordCh:
+		dRaw, _ := json.Marshal(dHit)
+		if strings.Contains(string(dRaw), "route_sec_1") || strings.Contains(string(dRaw), "routesecret999") || !strings.Contains(string(dRaw), "ahub_cli_[REDACTED]") {
+			t.Fatalf("Discord payload not properly redacted: %s", string(dRaw))
+		}
+		if dHit["username"] != "ahub-sub" {
+			t.Fatalf("unexpected Discord username: %+v", dHit)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("expected Discord route delivery within 8s")
+	}
+	select {
+	case stray := <-botACh:
+		t.Fatalf("default 4-item node leaked routed native_event to Bot A: %+v", stray)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Non-matching project on same node MUST NOT trigger Bark or Discord
+	emitRouteMissCmd := exec.Command(
+		h.ahubBin, "--json", "native-emit",
+		"--config", nativeCfgPath,
+		"--agent", "claude",
+		"--kind", "interaction_needed",
+		"--dir", wsMacOther,
+		"--title", "Other project",
+		"--summary", "Must not hit proj-mac routes",
+		"--event-id", "sub_native_route_miss_1",
+	)
+	emitRouteMissCmd.Env = append(os.Environ(), "AHUB_CONFIG_DIR="+h.configDir)
+	missOut, err := emitRouteMissCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("native-emit route miss failed: %v\n%s", err, string(missOut))
+	}
+	var missEnv api.NativeEventResponse
+	_ = json.Unmarshal(missOut, &missEnv)
+	if missEnv.Event.NotifyStatus != "skipped" {
+		t.Fatalf("expected skipped for non-matching project, got %+v", missEnv.Event)
+	}
+	select {
+	case stray := <-barkCh:
+		t.Fatalf("non-matching project triggered Bark: %+v", stray)
+	case stray := <-discordCh:
+		t.Fatalf("non-matching project triggered Discord: %+v", stray)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	// Delete channels (cascades routes) before testing opt-in Bot A + revoke fail-closed
+	for _, chID := range []string{barkCreateEnv.Channel.ID, discCreateEnv.Channel.ID} {
+		stDel, rawDel := doJSON(http.MethodDelete, "/api/v1/notify-channels/"+chID, h.adminToken, nil)
+		if stDel != http.StatusOK || !strings.Contains(string(rawDel), `"deleted_routes_count":1`) {
+			t.Fatalf("DELETE notify-channel %s failed (%d): %s", chID, stDel, string(rawDel))
+		}
+	}
+
+	// 5c. Opt-in native_* on macmini -> ahub native-emit ignores poisoned AHUB_TOKEN/AHUB_URL env vars and delivers redacted ahub_native_event to Bot A
+	stOptIn, rawOptIn := doJSON(http.MethodPatch, "/api/v1/nodes/macmini", h.adminToken, map[string]interface{}{
+		"default_notify_events": []string{
+			"run_needs_approval",
+			"run_failed",
+			"run_done",
+			"run_cancelled",
+			"native_interaction_needed",
+			"native_turn_summary",
+			"native_progress",
+		},
+	})
+	if stOptIn != http.StatusOK {
+		t.Fatalf("PATCH macmini opt-in native default_notify_events failed (%d): %s", stOptIn, string(rawOptIn))
 	}
 
 	emitCmd := exec.Command(
@@ -2029,6 +2234,15 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		{http.MethodPatch, "/api/v1/push-subscriptions/wps_missing", map[string]interface{}{"enabled": false}},
 		{http.MethodDelete, "/api/v1/push-subscriptions/wps_missing", nil},
 		{http.MethodPost, "/api/v1/push-subscriptions/wps_missing/test", map[string]interface{}{}},
+		{http.MethodGet, "/api/v1/notify-channels", nil},
+		{http.MethodPost, "/api/v1/notify-channels", map[string]interface{}{}},
+		{http.MethodPatch, "/api/v1/notify-channels/chn_missing", map[string]interface{}{"enabled": false}},
+		{http.MethodDelete, "/api/v1/notify-channels/chn_missing", nil},
+		{http.MethodPost, "/api/v1/notify-channels/chn_missing/test", map[string]interface{}{}},
+		{http.MethodGet, "/api/v1/notify-routes", nil},
+		{http.MethodPost, "/api/v1/notify-routes", map[string]interface{}{}},
+		{http.MethodPatch, "/api/v1/notify-routes/nrt_missing", map[string]interface{}{"enabled": false}},
+		{http.MethodDelete, "/api/v1/notify-routes/nrt_missing", nil},
 	}
 	for _, tok := range []string{botBTok, macTok} {
 		for _, p := range adminProbes {

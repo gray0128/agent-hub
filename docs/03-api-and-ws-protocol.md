@@ -49,7 +49,7 @@
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
 | `GET /api/v1/nodes` | `admin`, `client` | 列出所有已注册节点及其在线态、可用 Agent、模型简称及已上报工作区；仅 `admin` Scope 额外返回脱敏默认通知通道状态（`default_notify_key_id`、`default_notify_key_name`、`default_notify_webhook_host`、`default_notify_valid`、`default_notify_events`） | 响应 `nodes[]`（按 `client` Key 的 `bound_node_id` 与 `allowed_nodes_json` 自动过滤可见范围；`client` Scope 一律省略上述 `default_notify_*` 字段） |
-| `PATCH /api/v1/nodes/:id` | `admin` | 修改节点显示名、`status`（如设为 `draining` 停止派发新任务）、`max_concurrency`、节点默认通知通道 `default_notify_key_id` 或默认 Bot 触发事件白名单 `default_notify_events` | 请求体 `{display_name?, status?, max_concurrency?, default_notify_key_id?, default_notify_events?}`；绑定非空 `default_notify_key_id` 时强制校验目标为未吊销、已配置 Webhook 且允许访问该节点的 `client` Key，传 `null` 或 `""` 解绑；`default_notify_events` 接收去重后的 `PushEventFilterKey[]`（全集共 `8` 项，其中 `0007` 默认保留 `7` 项受控/原生事件，`board_question_opened` 作为第 `8` 项按需开启；允许 `[]` 静默默认 Bot） |
+| `PATCH /api/v1/nodes/:id` | `admin` | 修改节点显示名、`status`（如设为 `draining` 停止派发新任务）、`max_concurrency`、节点默认通知通道 `default_notify_key_id` 或默认 Bot 触发事件白名单 `default_notify_events` | 请求体 `{display_name?, status?, max_concurrency?, default_notify_key_id?, default_notify_events?}`；绑定非空 `default_notify_key_id` 时强制校验目标为未吊销、已配置 Webhook 且允许访问该节点的 `client` Key，传 `null` 或 `""` 解绑；`default_notify_events` 接收去重后的 `PushEventFilterKey[]`（全集共 `8` 项，自 `0011` 起默认仅保留 `4` 项受控任务事件 `["run_needs_approval","run_failed","run_done","run_cancelled"]`，3 项原生事件与 `board_question_opened` 默认关闭、按需开启；允许 `[]` 静默默认 Bot） |
 | `POST /api/v1/nodes/:id/native-events` | `node` | 节点上报脱离 `ahub` 运行的本地 Agent 官方 Hook / 扩展 / 阶段里程碑原生事件（`event_kind` 支持 `interaction_needed \| turn_summary \| progress`，`agent` 支持 `agy \| pi \| omp \| codex \| claude \| grok`） | 仅允许 `bound_node_id == :id` 的节点凭证调用；按 `(node_id, event_id)` 幂等去重，入库前二次脱敏；多渠道扇出写入 `notification_deliveries`（`bot_webhook` 按 `nodes.default_notify_key_id` Fail-Closed 校验，节点未绑定时仅跳过 Bot 通道且**不阻断 `web_push`**；若没有任何匹配渠道则保留 `skipped` `NODE_DEFAULT_CHANNEL_UNBOUND` 或 `failed` `DEFAULT_CHANNEL_INVALID_OR_REVOKED`）；当 `!deduplicated` 时经 `NodeHub` DO 向全局 `admin` `/ws/stream` 广播 `native_event.upserted`（含 `open_interaction_count`） |
 | `POST /api/v1/nodes/:id/claim` | `node` | 节点认领待执行任务（WS `hub.wake` 后及重连握手后必调） | 请求 `{conn_nonce, busy_workdirs?}`；返回 `claimed_runs[]`（含 `labels` 与 `result_schema`，且为**全系统唯一返回原始未脱敏 `prompt` 的接口**，供节点本地执行；伴随广播至 `/ws/stream` 的 `run.updated` 帧仍须对 `prompt` 脱敏并截断至 `<= 1200` 字符） |
 | `POST /api/v1/runs/:id/heartbeat` | `node` | 为运行中的任务续期 `90s` 租约，并检查是否已被取消 | 请求 `{lease_owner}`；返回 `{ok: true, status, should_abort: boolean, lease_expires_at}` |
@@ -124,6 +124,22 @@
 | `PATCH /api/v1/push-subscriptions/:id` | `admin` | 修改订阅设备显示名、启停开关、节点或事件过滤规则 | 请求 `{ label?, enabled?, node_filter?, event_filter? }`；不存在返回 `404 NOT_FOUND`，已吊销返回 `409 INVALID_STATE_TRANSITION`，成功返回 `200 { ok: true, subscription }` |
 | `DELETE /api/v1/push-subscriptions/:id` | `admin` | 解绑并吊销指定浏览器推送订阅 | 不存在返回 `404 NOT_FOUND`；写入 `revoked_at = now, enabled = 0`，返回 `200 { ok: true, revoked_at }` |
 | `POST /api/v1/push-subscriptions/:id/test` | `admin` | 同步发送一条测试 Web Push（`kind: "test"`）并立即回显上游网关结果 | 不存在返回 `404 NOT_FOUND`，已吊销返回 `409 INVALID_STATE_TRANSITION`，未配置 VAPID 返回 `400 BAD_REQUEST`；同步更新 `last_sent_at` / `failure_count` / `revoked_at`（遇 `404`/`410` 自动吊销），返回 `200 { ok: true, delivered: boolean, http_status: number \| null, error_code: string, error_message: string, subscription }` |
+
+### 2.6b 外部通知渠道（Bark / Discord）与设备+项目路由规则（`admin` Scope）
+
+> **强制作用域隔离与凭据脱敏**：以下 9 个接口全部执行 `requireScope(principal, ["admin"])`；`client` 与 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。所有 `notification_channels` 响应均仅返回脱敏元数据（`id`、`kind`、`name`、`target_host`、`has_secret`、`bark_group?`、`bark_sound?`、`has_auth_header?`、`discord_username?`、`enabled`、`failure_count`、`last_sent_at`、`last_error_code`、`last_error_message`、`created_at`、`updated_at`），**绝不回传 `device_key`、`auth_header`、`webhook_url` 或 `config_ciphertext`**。
+
+| 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
+| --- | --- | --- | --- |
+| `GET /api/v1/notify-channels` | `admin` | 列出全部已配置的外部通知渠道（Bark / Discord） | 返回 `200 { ok: true, channels: NotifyChannelRecord[] }`（严格脱敏） |
+| `POST /api/v1/notify-channels` | `admin` | 新建外部通知渠道（自建 Bark Server v2 或 Discord Incoming Webhook） | `kind = "bark"`：`{ kind: "bark", name, server_url, device_key?, group?, sound?, auth_header?, enabled? }`（`server_url` 校验 `https://` 或本地测试 `http://localhost` / `127.0.0.1`、禁止内嵌凭据；支持分填 `server_url` + `device_key` 或直接将完整 Bark App 推送 URL 贴入 `server_url` 自动拆分末段为 `device_key`）；`kind = "discord"`：`{ kind: "discord", name, webhook_url, username?, enabled? }`（官方 `discord.com` / `discordapp.com` 域名强制路径以 `/api/webhooks/<id>/<token>` 开头，同时放行自托管 HTTPS 代理）；敏感配置经 `WEBHOOK_ENCRYPTION_KEY` 加密后落库，返回 `201 { ok: true, channel }` |
+| `PATCH /api/v1/notify-channels/:id` | `admin` | 更新渠道名称、启停状态、展示参数或轮换加密凭据 | 至少 1 个字段；公共字段 `{ name?, enabled? }`；Bark 字段 `{ server_url?, device_key?, group?, sound?, auth_header?, clear_auth_header? }`；Discord 字段 `{ webhook_url?, username? }`；禁止传入跨类型字段（`400 BAD_REQUEST`）；未传入敏感字段时保留既有密文，不存在返回 `404 NOT_FOUND`，成功返回 `200 { ok: true, channel }` |
+| `DELETE /api/v1/notify-channels/:id` | `admin` | 删除外部通知渠道并级联清理引用该渠道的路由规则 | 不存在返回 `404 NOT_FOUND`；同步删除 `notification_routes` 中 `channel_kind IN ('bark','discord') AND channel_id = :id` 的规则，返回 `200 { ok: true, deleted_id, deleted_routes_count }` |
+| `POST /api/v1/notify-channels/:id/test` | `admin` | 同步向指定 Bark / Discord 渠道发送测试通知并回显上游结果 | 不存在返回 `404 NOT_FOUND`；同步更新 `last_sent_at` / `failure_count` / `last_error_code` / `last_error_message`，返回 `200 { ok: true, delivered: boolean, http_status: number \| null, error_code: string, error_message: string, channel }` |
+| `GET /api/v1/notify-routes` | `admin` | 列出全部「设备 + 项目 -> 渠道」路由规则及其目标渠道健康度 | 返回 `200 { ok: true, routes: NotifyRouteRecord[] }`（每条附带实时关联的 `channel_label`、`channel_target_host`、`channel_valid`） |
+| `POST /api/v1/notify-routes` | `admin` | 创建按设备（`node_id`）+ 项目（`project_match`）定向投递规则 | 请求 `{ name?, node_id?, project_match?, channel_kind, channel_id, event_filter?, enabled? }`；`node_id` 留空匹配任意节点，`project_match` 留空匹配任意项目；`channel_kind` 为 `"bark" \| "discord"` 时校验 `notification_channels` 存在且类型一致；为 `"bot_webhook"` 时校验 `api_keys` 存在、`scope === "client"`、未吊销、已配置 Webhook 且若 `node_id` 非空则允许该节点；`event_filter` 省略时默认 `DEFAULT_PUSH_EVENT_FILTER`；返回 `201 { ok: true, route }` |
+| `PATCH /api/v1/notify-routes/:id` | `admin` | 修改路由规则名称、匹配范围、目标渠道、事件过滤或启停开关 | 至少 1 个字段；变更 `node_id` / `channel_kind` / `channel_id` 或重新启用时复核目标渠道有效性，不存在返回 `404 NOT_FOUND`，返回 `200 { ok: true, route }` |
+| `DELETE /api/v1/notify-routes/:id` | `admin` | 删除指定路由规则 | 不存在返回 `404 NOT_FOUND`；返回 `200 { ok: true, deleted_id }` |
 
 ### 2.7 跨机协同板与双向问答（Board）
 
@@ -210,13 +226,15 @@
   - 处于 `waiting` 状态的任务不产生排队期通知；仅当进入 `done`、`failed`、`cancelled`（含 `waiting -> cancelled`）或首次进入 `needs_approval` 时按以下策略结算。
   - Bot Webhook：若 `runs.notify_policy_json` 显式指定有效目标（`target` 为 `"grok"` 或 `"webhook"` 且命中 `events` 过滤），任务进入 `done`、`failed`、`cancelled` 或首次进入 `needs_approval` 时生成对应 `bot_webhook` / `legacy_webhook` 投递行；若 `target == "none"`，**仅当**满足 `depth == 0` **且**发起方为人工控制面（`runs.created_by_key_id IS NULL`）或 `admin` API Key 时转入 `nodes.default_notify_key_id`（`route_mode = "node_default"`；失效则将 `runs.notify_status` 置为 `'failed'`）。凡走 `node_default` 路由均额外校验 `nodes.default_notify_events` 包含 `run_<status>`。`client` 静默任务与 `depth >= 1` 子任务绝不触发 `node_default`。
   - Web Push：仅当 `depth == 0` 时匹配 `enabled = 1 AND revoked_at IS NULL` 且 `node_filter_json` 覆盖目标节点的管理员订阅；其中人工/`admin` 任务按 `run_<status>` 过滤，**`client` Key 创建的 `depth == 0` 任务仅匹配 `needs_approval` 与 `failed`（绝不在 `done` / `cancelled` 弹窗）**，`depth >= 1` 子任务对 Web Push 完全静默。
+  - 路由规则（`notification_routes`，`route_mode = "rule"`）：仅当 `depth == 0` 时，按 `node_id`、工作区 `projectKey` / `run.workdir` 与 `run_<status>` 匹配启用的路由规则，扇出至 `bark`、`discord` 或 `bot_webhook`（同一 `(channel_kind, channel_id)` 按账本唯一键去重）。
 - **节点原生 Agent 事件通知（`native_events`）**：
-  - `POST /api/v1/nodes/:id/native-events` 在 `!deduplicated` 时：若节点存在有效的 `default_notify_key_id` 且 `nodes.default_notify_events` 包含 `native_<event_kind>`，生成 `bot_webhook`（`route_mode = "node_default"`）投递行（未绑定或未命中事件过滤时跳过 Bot 通道但**不阻断 Web Push**）；同时为所有匹配 `node_filter_json` 与 `native_<event_kind>`（`interaction_needed` / `turn_summary` / `progress`）的活跃 `web_push_subscriptions` 各自生成 `web_push` 投递行。若最终两者皆无匹配，按规则保留 `notify_status = 'skipped'`（`NODE_DEFAULT_CHANNEL_UNBOUND` 或 `NO_MATCHING_CHANNELS`）或 `'failed'`（`DEFAULT_CHANNEL_INVALID_OR_REVOKED`）。
+  - `POST /api/v1/nodes/:id/native-events` 在 `!deduplicated` 时：若节点存在有效的 `default_notify_key_id` 且 `nodes.default_notify_events` 包含 `native_<event_kind>`（自 `0011` 起默认不包含 `native_*`，需管理员在节点按需开启），生成 `bot_webhook`（`route_mode = "node_default"`）投递行（未绑定或未命中事件过滤时跳过 Bot 通道但**不阻断 Web Push 与路由规则**）；同时为所有匹配 `node_filter_json` 与 `native_<event_kind>` 的活跃 `web_push_subscriptions` 各自生成 `web_push` 投递行，并为所有匹配 `(node_id, workdir/projectKey, native_<event_kind>)` 的启用 `notification_routes` 生成 `bark` / `discord` / `bot_webhook`（`route_mode = "rule"`）投递行。若最终全部渠道皆无匹配，按规则保留 `notify_status = 'skipped'`（`NODE_DEFAULT_CHANNEL_UNBOUND` 或 `NO_MATCHING_CHANNELS`）或 `'failed'`（`DEFAULT_CHANNEL_INVALID_OR_REVOKED`）。
   - 对于非紧急事件（`turn_summary`、`progress`），入队阶段附带 `delaySeconds = NATIVE_NOTIFY_QUIET_SEC`（默认 `60`），并在 `native_session_id != ''` 时先将同会话在途旧队列行标为 `skipped`（`SUPERSEDED_BY_NEWER_TURN`）；同时在入库与消费双阶段校验同会话同通道 `NATIVE_NOTIFY_COOLDOWN_SEC`（默认 `300`）冷却窗（命中则置 `skipped` `SESSION_COOLDOWN_ACTIVE`）。`interaction_needed` 恒以 `delaySeconds = 0` 立即投递且不受冷却限制。
 - **跨机协同板提问通知（`board_message`，仅限 `kind = 'question'`）**：
   - `POST /api/v1/board/topics/:id/messages` 在 `kind = 'question'` 且未幂等去重时，向 `notification_deliveries` 写入 `source_kind = 'board_message'`、`source_id = <msg_id>`、`trigger_event = 'question_opened'`、`node_id = source_node || 'board'`（保持 `node_id` 非空约束），并以 `delaySeconds = 0` 入队高优推送：
     - Web Push：匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`，且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）的订阅；
-    - Bot Webhook：仅当 `source_node` 非空且对应节点已绑定有效 `default_notify_key_id` 且管理员已在 `default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认关闭、按需开启）时生成 `node_default` 投递行。
+    - Bot Webhook：仅当 `source_node` 非空且对应节点已绑定有效 `default_notify_key_id` 且管理员已在 `default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认关闭、按需开启）时生成 `node_default` 投递行；
+    - 路由规则（`notification_routes`，`route_mode = "rule"`）：匹配启用规则中 `event_filter` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel` 的渠道（`bark` / `discord` / `bot_webhook`）。
   - `note` / `handoff` / `artifact` 绝不写入 `notification_deliveries` 或向 `NOTIFY_QUEUE` 入队。
 
 ### 4.2 Bot Webhook 回调格式与 Fail-Closed 隔离
@@ -226,6 +244,7 @@ Queue Consumer 从 D1 实时校验目标路由与 Key 状态（任何失效、�
 1. **任务发起方专属 Bot Webhook（`route_mode = "key"`）**：**仅当**发起方凭证为 `client` Scope API Key 且显式携带 `--notify` 时锁定 `route_mode = "key"`，Fail-Closed 仅使用 `runs.created_by_key_id` 对应的加密 Webhook（已吊销、未配置或解密失败直接将投递行标 `failed` 并 `ack()`，绝不回退 `node_default` 或全局 Webhook）。
 2. **节点显式绑定的默认 Bot 通道（`route_mode = "node_default"` 及 `native_event` Bot 通道）**：投递瞬间从 `nodes.default_notify_key_id` 关联查询 `api_keys`，同时满足 `scope = 'client'`、`revoked_at IS NULL`、`notify_webhook_ciphertext != ''` 且 `allowed_nodes` 允许该 `node_id`；任一条件不满足或解绑，直接标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`，**严禁改用其他节点/其他 Bot 的通道或全局 `GROK_WEBHOOK_URL`**。
 3. **人工 / `admin` 显式请求的兼容兜底（`route_mode = "global_legacy"`）**：当人工控制面入口或 `admin` Key 显式指定 `--notify grok` / `webhook` 且目标节点未绑定 `default_notify_key_id` 时，使用环境变量 `GROK_WEBHOOK_URL` / `WEBHOOK_URL`。
+4. **管理员路由规则绑定的 Bot 通道（`route_mode = "rule"`）**：投递瞬间按 `delivery.channel_id` 实时复核 `api_keys` 满足 `scope = 'client'`、`revoked_at IS NULL`、`notify_webhook_ciphertext != ''` 且（若来源携带具体 `node_id`）`allowed_nodes` 允许该节点；任一条件失效直接 Fail-Closed 标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
 
 `ahub_native_event`（本地 Agent 原生会话互动、阶段里程碑或结束总结，`event_kind` 为 `interaction_needed | turn_summary | progress`）回调载荷如下（仅作只读用户通知，不代表自动放行或自动回复）：
 
@@ -324,6 +343,13 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 
 每次消费更新完成后（无论成功、确定性失败还是重试耗尽），`notify-queue.ts` 均重算 `runs` / `native_events` 的聚合 `notify_status` 与 `deliveries_summary`，并调用 `NodeHub` DO 内部接口向全局 `admin` `/ws/stream` 广播 `delivery.updated` 及最新的 `run.updated` / `native_event.upserted`。
 
+### 4.4 外部渠道出站格式（Bark Server v2 与 Discord Incoming Webhook）
+
+`bark` 与 `discord` 投递行由 `apps/hub-worker/src/notify-channels.ts` 解密渠道凭据并执行脱敏裁剪后直连上游服务：
+
+- **Bark Server v2（`POST <server_url>/push`）**：请求头含 `Content-Type: application/json; charset=utf-8`（若配置 `auth_header` 则附加 `Authorization: <auth_header>`）；请求体含 `device_key`、脱敏 `title`（`<= 120` 字符）、脱敏 `body`（`<= 1000` 字符）、`group`（默认 `"agent-hub"`）、`url`（`${HUB_PUBLIC_URL}${targetPath}`）、`icon`（`${HUB_PUBLIC_URL}/icons/icon-192.png`）、`level`（紧急事件 `"timeSensitive"`，其余 `"active"`）与可选 `sound`。HTTP `2xx` 且（无数字型 JSON `code` 或 `code === 200`）判为 `sent`；HTTP `429` / `5xx` / 网络超时按指数退避重试最多 `5` 次；HTTP `4xx`（非 `429`）或 JSON `code >= 400` 确定性失败并 `ack()`（`BARK_DELIVERY_FAILED`）。
+- **Discord Incoming Webhook（`POST <webhook_url>`）**：请求体 `{ username, embeds: [{ title (<= 256), description (<= 2000), url, color, fields (Node / Project / Event，单项 <= 256), footer, timestamp }] }`，全部文本字段发送前均经 `redactSecrets` 脱敏。HTTP `2xx`（含 `204`）判为 `sent`；HTTP `429` / `5xx` / 网络超时退避重试最多 `5` 次；HTTP `4xx`（非 `429`）确定性失败并 `ack()`（`DISCORD_DELIVERY_FAILED`）。
+
 ## 5. 标准错误码表
 
 | 错误码 | HTTP 状态 | 语义说明 | 调用方恢复建议 |
@@ -364,3 +390,5 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 | `NO_MATCHING_CHANNELS` | `native_events.notify_error` | 节点已绑定默认通道但未命中事件过滤规则且无匹配 Web Push 订阅，`notify_status` 记为 `skipped` |
 | `SUPERSEDED_BY_NEWER_TURN` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件在静默防抖窗内被同 `(node_id, agent, native_session_id)` 的更新事件覆盖消解，`status` 记为 `skipped` |
 | `SESSION_COOLDOWN_ACTIVE` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件命中同会话同通道冷却窗，已跳过外发（仍保留 Web 原生活动记录），`status` 记为 `skipped` |
+| `BARK_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Bark Server v2 投递被确定性拒绝（HTTP `4xx` 非 `429` 或 JSON `code >= 400`）或重试耗尽 |
+| `DISCORD_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Discord Webhook 投递被确定性拒绝（HTTP `4xx` 非 `429`）或重试耗尽 |

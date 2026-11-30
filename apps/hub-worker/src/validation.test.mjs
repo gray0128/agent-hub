@@ -24,8 +24,11 @@ registerHooks({
 });
 
 const {
+  DEFAULT_NODE_NOTIFY_EVENTS,
   parseAckNativeEventRequest,
   parseApprovalCheckpointRequest,
+  parseCreateNotifyChannelRequest,
+  parseCreateNotifyRouteRequest,
   parseCreatePushSubscriptionRequest,
   parseCreateRunRequest,
   parseIncludeRevokedQuery,
@@ -33,6 +36,8 @@ const {
   parseNativeEventCreateRequest,
   parseNodeWsFrame,
   parsePatchNodeRequest,
+  parsePatchNotifyChannelRequest,
+  parsePatchNotifyRouteRequest,
   parsePatchPushSubscriptionRequest,
   parsePatchRunRequest,
   parseRedeliverRequest,
@@ -369,4 +374,79 @@ test("parsePatchNodeRequest validates default_notify_events", () => {
     () => parsePatchNodeRequest({ default_notify_events: "native_turn_summary" }),
     /must be an array/
   );
+});
+
+test("DEFAULT_NODE_NOTIFY_EVENTS is tightened to 4 controlled-run keys and channel/route parsers validate boundaries", () => {
+  assert.deepEqual(DEFAULT_NODE_NOTIFY_EVENTS, [
+    "run_needs_approval",
+    "run_failed",
+    "run_done",
+    "run_cancelled"
+  ]);
+
+  const barkAuto = parseCreateNotifyChannelRequest({
+    kind: "bark",
+    name: "My iPhone",
+    server_url: "https://bark.example.com/sub/DEVKEY123/"
+  });
+  assert.equal(barkAuto.kind, "bark");
+  assert.equal(barkAuto.normalized.secret.server_url, "https://bark.example.com/sub");
+  assert.equal(barkAuto.normalized.secret.device_key, "DEVKEY123");
+  assert.equal(barkAuto.normalized.targetHost, "bark.example.com");
+
+  const discord = parseCreateNotifyChannelRequest({
+    kind: "discord",
+    name: "Ops Discord",
+    webhook_url: "https://discord.com/api/webhooks/12345/abcdef",
+    username: "ahub"
+  });
+  assert.equal(discord.kind, "discord");
+  assert.equal(discord.normalized.targetHost, "discord.com");
+  assert.equal(discord.normalized.discordUsername, "ahub");
+
+  assert.throws(
+    () =>
+      parseCreateNotifyChannelRequest({
+        kind: "discord",
+        name: "Bad Discord",
+        webhook_url: "https://discord.com/channels/123/456"
+      }),
+    /\/api\/webhooks\//
+  );
+
+  assert.throws(() => parsePatchNotifyChannelRequest({}), /at least one field/);
+  assert.throws(
+    () =>
+      parsePatchNotifyChannelRequest({
+        server_url: "https://bark.example.com",
+        webhook_url: "https://discord.com/api/webhooks/1/2"
+      }),
+    /Cannot mix Bark fields and Discord fields/
+  );
+
+  const route = parseCreateNotifyRouteRequest({
+    name: "macmini agent-hub",
+    node_id: "macmini",
+    project_match: "agent-hub/",
+    channel_kind: "bark",
+    channel_id: "chn_01ABCDEF"
+  });
+  assert.equal(route.projectMatch, "agent-hub");
+  assert.equal(route.enabled, true);
+  assert.deepEqual(route.eventFilter, [
+    "run_needs_approval",
+    "run_failed",
+    "native_interaction_needed",
+    "board_question_opened"
+  ]);
+
+  assert.throws(
+    () =>
+      parseCreateNotifyRouteRequest({
+        channel_kind: "bot_webhook",
+        channel_id: "chn_01WRONGPREFIX"
+      }),
+    /key_\*/
+  );
+  assert.throws(() => parsePatchNotifyRouteRequest({}), /at least one field/);
 });
