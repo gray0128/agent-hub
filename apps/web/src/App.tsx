@@ -41,7 +41,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { BoardWorkspace } from "@/components/workbench/BoardWorkspace";
-import { BrowserNotifyDialog } from "@/components/workbench/BrowserNotifyDialog";
+import {
+  BrowserNotifyDialog,
+  type NotifyDialogTab
+} from "@/components/workbench/BrowserNotifyDialog";
 import { BrandMark } from "@/components/workbench/BrandMark";
 import { ConversationPane } from "@/components/workbench/ConversationPane";
 import { FleetThreadsPane } from "@/components/workbench/FleetThreadsPane";
@@ -359,6 +362,8 @@ export function App() {
   const [dragLabel, setDragLabel] = useState<string | null>(null);
   const [isDraggingBoardTopic, setIsDraggingBoardTopic] = useState(false);
   const [botKeys, setBotKeys] = useState<import("@/types").ApiKeyRecord[]>([]);
+  const [notifyDialogInitialTab, setNotifyDialogInitialTab] =
+    useState<NotifyDialogTab>("webpush");
   const [localEndpointShaPrefix, setLocalEndpointShaPrefix] = useState<string | null>(null);
   const [inPageFallbackEnabled, setInPageFallbackEnabled] = useState<boolean>(() =>
     readInPageFallbackPref()
@@ -2715,6 +2720,14 @@ export function App() {
     onForkThread: handleForkThread
   };
 
+  const handleOpenNotifyChannels = useCallback(
+    (tab: NotifyDialogTab = "webpush") => {
+      setNotifyDialogInitialTab(tab);
+      setBrowserNotifyOpen(true);
+    },
+    [setBrowserNotifyOpen]
+  );
+
   const inspectorProps = {
     activeTab,
     onTabChange: setActiveTab,
@@ -2739,6 +2752,7 @@ export function App() {
     onUpdateNodeDefaultNotify: authScope === "admin" ? handleUpdateNodeDefaultNotify : undefined,
     onUpdateNodeDefaultNotifyEvents:
       authScope === "admin" ? handleUpdateNodeDefaultNotifyEvents : undefined,
+    onOpenNotifyChannels: authScope === "admin" ? handleOpenNotifyChannels : undefined,
     onPickWorkspace: handlePickWorkspace
   };
 
@@ -3005,7 +3019,7 @@ export function App() {
                   <Button
                     type="button"
                     variant="outline"
-                    onClick={() => setBrowserNotifyOpen(true)}
+                    onClick={() => handleOpenNotifyChannels("webpush")}
                     className="relative h-11 w-11 p-0 sm:w-auto sm:min-h-11 sm:min-w-11 sm:px-2.5 md:min-h-8 md:h-8 md:px-2.5"
                     aria-label="通知渠道"
                     data-testid="open-browser-notify-btn"
@@ -3308,6 +3322,7 @@ export function App() {
           <BrowserNotifyDialog
             open={browserNotifyOpen}
             onOpenChange={setBrowserNotifyOpen}
+            initialTab={notifyDialogInitialTab}
             token={token}
             nodes={nodes}
             pushConfig={pushConfig}

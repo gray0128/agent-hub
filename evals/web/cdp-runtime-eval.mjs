@@ -629,6 +629,59 @@ async function createMockPushGateway(vapidMaterial, uaMaterial) {
   return { server, baseUrl, port, requests, state };
 }
 
+async function createMockExternalNotifyServer() {
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const barkRequests = [];
+  const discordRequests = [];
+  const botWebhookRequests = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      let body = null;
+      try {
+        body = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        body = rawBody;
+      }
+      const reqPath = (req.url || "").split("?")[0];
+      const entry = {
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        body
+      };
+
+      if (req.method === "POST" && reqPath === "/push") {
+        barkRequests.push(entry);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: 200, message: "success" }));
+        return;
+      }
+      if (req.method === "POST" && (reqPath === "/discord" || reqPath.startsWith("/discord/"))) {
+        discordRequests.push(entry);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && reqPath === "/bot-webhook") {
+        botWebhookRequests.push(entry);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("not-found");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return { server, baseUrl, port, barkRequests, discordRequests, botWebhookRequests };
+}
+
 function buildEvalInitScript(mockPushEndpoint, p256dh, auth) {
   return `
     window.__AHUB_CLS__ = 0;
@@ -839,6 +892,7 @@ let cdpClient = null;
 let cdpTab2 = null;
 let jwksServer = null;
 let mockPushGateway = null;
+let mockExtNotifyServer = null;
 
 try {
   fs.mkdirSync(screenshotDir, { recursive: true });
@@ -880,6 +934,7 @@ try {
   const vapidMaterial = await createVapidMaterial();
   const uaMaterial = await createUaSubscriptionMaterial();
   mockPushGateway = await createMockPushGateway(vapidMaterial, uaMaterial);
+  mockExtNotifyServer = await createMockExternalNotifyServer();
   const mockPushEndpoint = `${mockPushGateway.baseUrl}/push/cdp-device-1`;
 
   const wranglerProc = spawn(
@@ -2757,6 +2812,494 @@ try {
 
   await cdpClient.clickSelector(`[data-testid="ack-native-event-${e4Id}"]`);
   await sleep(200);
+
+  // M4 Step E: External Channels (Bark / Discord), Device+Project Routes, Default 4-key Tightening & Zero Secret Leakage
+  const defaultBotKey = await apiJson(hubUrl, adminToken, "/api/v1/keys", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "cdp-default-bot-check",
+      scope: "client",
+      allowed_nodes: ["macmini"],
+      webhook_url: `${mockExtNotifyServer.baseUrl}/bot-webhook`,
+      webhook_key: "cdp_bot_secret_99"
+    })
+  });
+  await apiJson(hubUrl, adminToken, "/api/v1/nodes/macmini", {
+    method: "PATCH",
+    body: JSON.stringify({ default_notify_key_id: defaultBotKey.key.id })
+  });
+  const macBoundDefault = (await apiJson(hubUrl, adminToken, "/api/v1/nodes")).nodes.find(
+    (n) => n.id === "macmini"
+  );
+  const expectedDefaultEvents = ["run_needs_approval", "run_failed", "run_done", "run_cancelled"];
+  if (
+    JSON.stringify(macBoundDefault?.default_notify_events) !== JSON.stringify(expectedDefaultEvents)
+  ) {
+    throw new Error(
+      `Expected default_notify_events to be tightened 4 controlled-run keys, got ${JSON.stringify(macBoundDefault?.default_notify_events)}`
+    );
+  }
+
+  // Verify Inspector Tab 4 reflects tightened 4-key defaults & renders link to 通知渠道
+  await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
+  for (let i = 0; i < 25; i++) {
+    const tab4State = await cdpClient.evalJS(`({
+      runApproval: document.querySelector('[data-testid="node-notify-event-toggle-run_needs_approval"]')?.getAttribute("aria-pressed"),
+      nativeTurn: document.querySelector('[data-testid="node-notify-event-toggle-native_turn_summary"]')?.getAttribute("aria-pressed"),
+      hasRoutesLink: Boolean(document.querySelector('[data-testid="inspector-open-notify-routes-btn"]'))
+    })`);
+    if (
+      tab4State.runApproval === "true" &&
+      tab4State.nativeTurn === "false" &&
+      tab4State.hasRoutesLink
+    ) {
+      break;
+    }
+    if (i === 24) {
+      throw new Error(`Inspector Tab 4 tightened default check failed: ${JSON.stringify(tab4State)}`);
+    }
+    await sleep(150);
+  }
+
+  // Default bound node MUST NOT trigger Bot Webhook on native_event (turn_summary)
+  mockExtNotifyServer.botWebhookRequests.length = 0;
+  const eDefaultQuietRes = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
+    method: "POST",
+    body: JSON.stringify({
+      event_id: "cdp-native-default-quiet-1",
+      agent: "claude",
+      event_kind: "turn_summary",
+      native_session_id: "sess_cdp_quiet_1",
+      workdir: wsAlpha,
+      title: "原生回合总结默认不外发 Bot",
+      summary: "仅归集至任务中心，不主动外推至默认 Bot Webhook。",
+      source: "hook:Stop"
+    })
+  });
+  await sleep(400);
+  const eDefaultQuietDetail = await apiJson(
+    hubUrl,
+    adminToken,
+    `/api/v1/native-events/${eDefaultQuietRes.event.id}`
+  );
+  if (
+    eDefaultQuietDetail.event.notify_status !== "skipped" ||
+    eDefaultQuietDetail.deliveries.length !== 0 ||
+    mockExtNotifyServer.botWebhookRequests.length !== 0
+  ) {
+    throw new Error(
+      `Expected native turn_summary to skip default Bot Webhook, got status=${eDefaultQuietDetail.event.notify_status} deliveries=${eDefaultQuietDetail.deliveries.length} botReqs=${mockExtNotifyServer.botWebhookRequests.length}`
+    );
+  }
+  await apiJson(hubUrl, adminToken, "/api/v1/nodes/macmini", {
+    method: "PATCH",
+    body: JSON.stringify({ default_notify_key_id: null })
+  });
+  await apiJson(hubUrl, adminToken, `/api/v1/keys/${defaultBotKey.key.id}`, { method: "DELETE" });
+
+  // Open 通知渠道 dialog, verify default tab is 浏览器推送, then switch to 外部渠道
+  await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
+  for (let i = 0; i < 20; i++) {
+    const dlgReady = await cdpClient.evalJS(
+      `document.querySelector('[data-testid="notify-tab-webpush"]')?.getAttribute("data-state") === "active"`
+    );
+    if (dlgReady) break;
+    if (i === 19) throw new Error("Expected 通知渠道 dialog to open with 浏览器推送 active by default");
+    await sleep(100);
+  }
+
+  await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
+  for (let i = 0; i < 20; i++) {
+    if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="external-channels-panel"]'))`)) {
+      break;
+    }
+    if (i === 19) throw new Error("External channels tab panel did not mount");
+    await sleep(100);
+  }
+
+  // Create Bark channel using full URL auto-split (empty device_key)
+  const barkSecretKey = "bark_secret_key_eval";
+  const discordSecretTok = "discord_secret_tok_eval";
+  await cdpClient.fillInput('[data-testid="channel-name-input"]', "CDP Bark Alpha");
+  await cdpClient.fillInput(
+    '[data-testid="channel-bark-server-input"]',
+    `${mockExtNotifyServer.baseUrl}/${barkSecretKey}`
+  );
+  await cdpClient.fillInput('[data-testid="channel-bark-group-input"]', "cdp-eval");
+  await cdpClient.clickSelector('[data-testid="channel-submit-btn"]');
+
+  let barkCh = null;
+  for (let i = 0; i < 30; i++) {
+    const chList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
+    barkCh = chList.find((c) => c.kind === "bark" && c.name === "CDP Bark Alpha") ?? null;
+    if (
+      barkCh &&
+      (await cdpClient.evalJS(
+        `Boolean(document.querySelector('[data-testid="notify-channel-row-${barkCh.id}"]'))`
+      ))
+    ) {
+      break;
+    }
+    if (i === 29) throw new Error(`Created Bark channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
+    await sleep(150);
+  }
+
+  // Create Discord channel
+  await cdpClient.clickSelector('[data-testid="channel-kind-discord"]');
+  await sleep(100);
+  await cdpClient.fillInput('[data-testid="channel-name-input"]', "CDP Discord Alpha");
+  await cdpClient.fillInput(
+    '[data-testid="channel-discord-webhook-input"]',
+    `${mockExtNotifyServer.baseUrl}/discord/${discordSecretTok}`
+  );
+  await cdpClient.fillInput('[data-testid="channel-discord-username-input"]', "ahub-eval");
+  await cdpClient.clickSelector('[data-testid="channel-submit-btn"]');
+
+  let discordCh = null;
+  for (let i = 0; i < 30; i++) {
+    const chList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
+    discordCh = chList.find((c) => c.kind === "discord" && c.name === "CDP Discord Alpha") ?? null;
+    if (
+      discordCh &&
+      (await cdpClient.evalJS(
+        `Boolean(document.querySelector('[data-testid="notify-channel-row-${discordCh.id}"]'))`
+      ))
+    ) {
+      break;
+    }
+    if (i === 29) throw new Error(`Created Discord channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
+    await sleep(150);
+  }
+
+  // Assert zero secret leakage in REST JSON and browser DOM (including input values)
+  const channelsApiRaw = JSON.stringify(await apiJson(hubUrl, adminToken, "/api/v1/notify-channels"));
+  if (channelsApiRaw.includes(barkSecretKey) || channelsApiRaw.includes(discordSecretTok)) {
+    throw new Error("GET /api/v1/notify-channels leaked plaintext secret!");
+  }
+  const domSecretLeak = await cdpClient.evalJS(`
+    (() => {
+      const secrets = [${JSON.stringify(barkSecretKey)}, ${JSON.stringify(discordSecretTok)}];
+      const html = document.body.innerHTML;
+      const inputVals = Array.from(document.querySelectorAll("input, textarea")).map((el) => el.value || "").join("\\n");
+      return secrets.filter((s) => html.includes(s) || inputVals.includes(s));
+    })()
+  `);
+  if (domSecretLeak.length > 0) {
+    throw new Error(`Browser DOM leaked plaintext external channel secrets: ${JSON.stringify(domSecretLeak)}`);
+  }
+
+  // Test Bark & Discord channels synchronously via UI 测试通知
+  mockExtNotifyServer.barkRequests.length = 0;
+  mockExtNotifyServer.discordRequests.length = 0;
+  await cdpClient.clickSelector(`[data-testid="test-channel-${barkCh.id}"]`);
+  for (let i = 0; i < 25; i++) {
+    const resText = await cdpClient.evalJS(
+      `document.querySelector('[data-testid="test-channel-result-${barkCh.id}"]')?.textContent ?? ""`
+    );
+    if (resText.includes("送达成功") && resText.includes("200") && mockExtNotifyServer.barkRequests.length === 1) {
+      break;
+    }
+    if (i === 24) {
+      throw new Error(
+        `Bark channel test failed: text=${resText} reqs=${JSON.stringify(mockExtNotifyServer.barkRequests)}`
+      );
+    }
+    await sleep(150);
+  }
+  if (
+    mockExtNotifyServer.barkRequests[0].body?.device_key !== barkSecretKey ||
+    mockExtNotifyServer.barkRequests[0].body?.group !== "cdp-eval"
+  ) {
+    throw new Error(`Unexpected Bark test payload: ${JSON.stringify(mockExtNotifyServer.barkRequests[0])}`);
+  }
+
+  await cdpClient.clickSelector(`[data-testid="test-channel-${discordCh.id}"]`);
+  for (let i = 0; i < 25; i++) {
+    const resText = await cdpClient.evalJS(
+      `document.querySelector('[data-testid="test-channel-result-${discordCh.id}"]')?.textContent ?? ""`
+    );
+    if (resText.includes("送达成功") && resText.includes("204") && mockExtNotifyServer.discordRequests.length === 1) {
+      break;
+    }
+    if (i === 24) {
+      throw new Error(
+        `Discord channel test failed: text=${resText} reqs=${JSON.stringify(mockExtNotifyServer.discordRequests)}`
+      );
+    }
+    await sleep(150);
+  }
+  if (
+    mockExtNotifyServer.discordRequests[0].body?.username !== "ahub-eval" ||
+    !Array.isArray(mockExtNotifyServer.discordRequests[0].body?.embeds)
+  ) {
+    throw new Error(
+      `Unexpected Discord test payload: ${JSON.stringify(mockExtNotifyServer.discordRequests[0])}`
+    );
+  }
+
+  // Switch to 路由规则 and create (macmini, repo-alpha) -> Bark & Discord rules
+  await cdpClient.clickSelector('[data-testid="notify-tab-routes"]');
+  for (let i = 0; i < 20; i++) {
+    if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="notify-routes-panel"]'))`)) {
+      break;
+    }
+    if (i === 19) throw new Error("Notify routes tab panel did not mount");
+    await sleep(100);
+  }
+
+  await cdpClient.clickSelector('[data-testid="route-node-select"]');
+  await sleep(150);
+  await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
+  await sleep(120);
+  await cdpClient.clickSelector('[data-testid="route-project-chip-repo-alpha"]');
+  await sleep(100);
+  await cdpClient.clickSelector('[data-testid="route-target-select"]');
+  await sleep(150);
+  await cdpClient.clickSelector(`[data-testid="route-target-option-bark-${barkCh.id}"]`);
+  await sleep(120);
+  await cdpClient.clickSelector('[data-testid="route-event-toggle-native_turn_summary"]');
+  await sleep(100);
+  await cdpClient.fillInput('[data-testid="route-name-input"]', "Alpha Bark Rule");
+  await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
+
+  let barkRoute = null;
+  for (let i = 0; i < 30; i++) {
+    const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
+    barkRoute = rList.find((r) => r.channel_id === barkCh.id && r.project_match === "repo-alpha") ?? null;
+    if (
+      barkRoute &&
+      (await cdpClient.evalJS(
+        `Boolean(document.querySelector('[data-testid="notify-route-row-${barkRoute.id}"]'))`
+      ))
+    ) {
+      break;
+    }
+    if (i === 29) throw new Error(`Created Bark route did not render: ${JSON.stringify(rList)}`);
+    await sleep(150);
+  }
+
+  await cdpClient.clickSelector('[data-testid="route-node-select"]');
+  await sleep(150);
+  await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
+  await sleep(120);
+  await cdpClient.clickSelector('[data-testid="route-project-chip-repo-alpha"]');
+  await sleep(100);
+  await cdpClient.clickSelector('[data-testid="route-target-select"]');
+  await sleep(150);
+  await cdpClient.clickSelector(`[data-testid="route-target-option-discord-${discordCh.id}"]`);
+  await sleep(120);
+  await cdpClient.fillInput('[data-testid="route-name-input"]', "Alpha Discord Rule");
+  await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
+
+  let discordRoute = null;
+  for (let i = 0; i < 30; i++) {
+    const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
+    discordRoute =
+      rList.find((r) => r.channel_id === discordCh.id && r.project_match === "repo-alpha") ?? null;
+    if (
+      discordRoute &&
+      (await cdpClient.evalJS(
+        `Boolean(document.querySelector('[data-testid="notify-route-row-${discordRoute.id}"]'))`
+      ))
+    ) {
+      break;
+    }
+    if (i === 29) throw new Error(`Created Discord route did not render: ${JSON.stringify(rList)}`);
+    await sleep(150);
+  }
+
+  const routeRowCheck = await cdpClient.evalJS(`({
+    barkText: document.querySelector('[data-testid="notify-route-row-${barkRoute.id}"]')?.textContent ?? "",
+    barkValid: document.querySelector('[data-testid="notify-route-row-${barkRoute.id}"]')?.getAttribute("data-channel-valid"),
+    discordText: document.querySelector('[data-testid="notify-route-row-${discordRoute.id}"]')?.textContent ?? "",
+    discordValid: document.querySelector('[data-testid="notify-route-row-${discordRoute.id}"]')?.getAttribute("data-channel-valid")
+  })`);
+  if (
+    routeRowCheck.barkValid !== "true" ||
+    !routeRowCheck.barkText.includes("macmini") ||
+    !routeRowCheck.barkText.includes("repo-alpha") ||
+    !routeRowCheck.barkText.includes("CDP Bark Alpha") ||
+    routeRowCheck.discordValid !== "true" ||
+    !routeRowCheck.discordText.includes("CDP Discord Alpha")
+  ) {
+    throw new Error(`Route row UI verification failed: ${JSON.stringify(routeRowCheck)}`);
+  }
+
+  await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
+  await sleep(200);
+
+  // Fire non-matching (wsBeta) vs matching (wsAlpha) interaction_needed events for immediate 0s delivery
+  mockExtNotifyServer.barkRequests.length = 0;
+  mockExtNotifyServer.discordRequests.length = 0;
+  const eBetaRes = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
+    method: "POST",
+    body: JSON.stringify({
+      event_id: "cdp-native-route-beta",
+      agent: "claude",
+      event_kind: "interaction_needed",
+      native_session_id: "sess_cdp_route_beta",
+      workdir: wsBeta,
+      title: "Beta 仓库待确认",
+      summary: "不匹配 repo-alpha 规则，不应命中 Bark 或 Discord。",
+      source: "hook:Notification"
+    })
+  });
+  await sleep(500);
+  const eBetaDetail = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eBetaRes.event.id}`);
+  if (
+    eBetaDetail.deliveries.some((d) => d.channel_kind === "bark" || d.channel_kind === "discord") ||
+    mockExtNotifyServer.barkRequests.length !== 0 ||
+    mockExtNotifyServer.discordRequests.length !== 0
+  ) {
+    throw new Error(
+      `Non-matching wsBeta event unexpectedly hit Bark/Discord: deliveries=${JSON.stringify(eBetaDetail.deliveries)} bark=${mockExtNotifyServer.barkRequests.length} discord=${mockExtNotifyServer.discordRequests.length}`
+    );
+  }
+
+  const eAlphaRes = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
+    method: "POST",
+    body: JSON.stringify({
+      event_id: "cdp-native-route-alpha",
+      agent: "claude",
+      event_kind: "interaction_needed",
+      native_session_id: "sess_cdp_route_alpha",
+      workdir: wsAlpha,
+      title: "Alpha 仓库待确认",
+      summary: "命中 (macmini, repo-alpha) 规则并直推 Bark 与 Discord。",
+      source: "hook:Notification"
+    })
+  });
+  const eAlphaId = eAlphaRes.event.id;
+
+  let alphaBarkDlv = null;
+  let alphaDiscordDlv = null;
+  for (let i = 0; i < 60; i++) {
+    const detail = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eAlphaId}`);
+    alphaBarkDlv = detail.deliveries.find((d) => d.channel_kind === "bark" && d.status === "sent");
+    alphaDiscordDlv = detail.deliveries.find(
+      (d) => d.channel_kind === "discord" && d.status === "sent"
+    );
+    if (
+      alphaBarkDlv &&
+      alphaDiscordDlv &&
+      mockExtNotifyServer.barkRequests.length === 1 &&
+      mockExtNotifyServer.discordRequests.length === 1
+    ) {
+      break;
+    }
+    if (i === 59) {
+      throw new Error(
+        `Matching wsAlpha event did not deliver to Bark & Discord: deliveries=${JSON.stringify(detail.deliveries)} bark=${mockExtNotifyServer.barkRequests.length} discord=${mockExtNotifyServer.discordRequests.length}`
+      );
+    }
+    await sleep(200);
+  }
+  if (
+    alphaBarkDlv.http_status !== 200 ||
+    alphaBarkDlv.route_mode !== "rule" ||
+    alphaDiscordDlv.http_status !== 204 ||
+    alphaDiscordDlv.route_mode !== "rule"
+  ) {
+    throw new Error(
+      `Unexpected Bark/Discord delivery ledger metadata: bark=${JSON.stringify(alphaBarkDlv)} discord=${JSON.stringify(alphaDiscordDlv)}`
+    );
+  }
+
+  // Verify Inspector Tab 5 renders bark (sent / HTTP 200 / 规则路由) & discord (sent / HTTP 204 / 规则路由)
+  await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
+  await sleep(200);
+  for (let i = 0; i < 25; i++) {
+    if (
+      await cdpClient.evalJS(
+        `Boolean(document.querySelector('[data-testid="native-session-item-macmini:claude:sess_cdp_route_alpha"]'))`
+      )
+    ) {
+      break;
+    }
+    if (i === 24) throw new Error("sess_cdp_route_alpha did not appear in NativeActivityPane");
+    await sleep(150);
+  }
+  await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_route_alpha"]');
+  await sleep(200);
+  await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(5)');
+  for (let i = 0; i < 30; i++) {
+    const extDlvDom = await cdpClient.evalJS(`({
+      barkStatus: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-delivery-status"),
+      barkKind: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-channel-kind"),
+      barkMode: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-route-mode"),
+      barkText: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.textContent ?? "",
+      discordStatus: document.querySelector('[data-testid="delivery-row-${alphaDiscordDlv.id}"]')?.getAttribute("data-delivery-status"),
+      discordKind: document.querySelector('[data-testid="delivery-row-${alphaDiscordDlv.id}"]')?.getAttribute("data-channel-kind"),
+      discordMode: document.querySelector('[data-testid="delivery-row-${alphaDiscordDlv.id}"]')?.getAttribute("data-route-mode"),
+      discordText: document.querySelector('[data-testid="delivery-row-${alphaDiscordDlv.id}"]')?.textContent ?? ""
+    })`);
+    if (
+      extDlvDom.barkStatus === "sent" &&
+      extDlvDom.barkKind === "bark" &&
+      extDlvDom.barkMode === "rule" &&
+      extDlvDom.barkText.includes("Bark") &&
+      extDlvDom.barkText.includes("规则路由") &&
+      extDlvDom.barkText.includes("200") &&
+      extDlvDom.discordStatus === "sent" &&
+      extDlvDom.discordKind === "discord" &&
+      extDlvDom.discordMode === "rule" &&
+      extDlvDom.discordText.includes("Discord") &&
+      extDlvDom.discordText.includes("规则路由") &&
+      extDlvDom.discordText.includes("204")
+    ) {
+      break;
+    }
+    if (i === 29) {
+      throw new Error(`Inspector Tab 5 Bark/Discord ledger parity failed: ${JSON.stringify(extDlvDom)}`);
+    }
+    await sleep(150);
+  }
+
+  // Clean up test native events, routes, and external channels via UI so downstream phases start clean
+  await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eAlphaId}/ack`, {
+    method: "POST",
+    body: JSON.stringify({ scope: "single" })
+  });
+  await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eBetaRes.event.id}/ack`, {
+    method: "POST",
+    body: JSON.stringify({ scope: "single" })
+  });
+
+  await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
+  await sleep(200);
+  await cdpClient.clickSelector('[data-testid="notify-tab-routes"]');
+  await sleep(200);
+  await cdpClient.clickSelector(`[data-testid="delete-route-${barkRoute.id}"]`);
+  for (let i = 0; i < 20; i++) {
+    if (
+      await cdpClient.evalJS(
+        `!document.querySelector('[data-testid="notify-route-row-${barkRoute.id}"]')`
+      )
+    ) {
+      break;
+    }
+    if (i === 19) throw new Error("Failed to delete Bark route via UI");
+    await sleep(150);
+  }
+  await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
+  await sleep(200);
+  await cdpClient.clickSelector(`[data-testid="delete-channel-${barkCh.id}"]`);
+  await sleep(200);
+  await cdpClient.clickSelector(`[data-testid="delete-channel-${discordCh.id}"]`);
+  for (let i = 0; i < 25; i++) {
+    const chAfter = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
+    const rtAfter = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
+    if (chAfter.length === 0 && rtAfter.length === 0) break;
+    if (i === 24) {
+      throw new Error(
+        `Expected clean channel/route cleanup (including cascade delete), got channels=${chAfter.length} routes=${rtAfter.length}`
+      );
+    }
+    await sleep(150);
+  }
+  await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
+  await sleep(200);
+
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
   await sleep(150);
   await cdpClient.clickSelector(`[data-testid="thread-item-${doneRunRes.run.thread_id}"] button:nth-of-type(2)`);
@@ -6049,6 +6592,7 @@ try {
   await sleep(200);
   const clientBoardInspectorCheck = await cdpClient.evalJS(`({
     hasNotifySelect: Boolean(document.querySelector('[data-testid="node-default-notify-select"]')),
+    hasInspectorNotifyLink: Boolean(document.querySelector('[data-testid="inspector-open-notify-routes-btn"]')),
     hasFleetNativeTab: Boolean(document.querySelector('[data-testid="fleet-tab-native"]')),
     hasBrowserNotifyBtn: Boolean(document.querySelector('[data-testid="open-browser-notify-btn"]')),
     hasInteractionsPill: Boolean(document.querySelector('[data-testid="open-interactions-pill"]')),
@@ -6056,6 +6600,7 @@ try {
   })`);
   if (
     clientBoardInspectorCheck.hasNotifySelect ||
+    clientBoardInspectorCheck.hasInspectorNotifyLink ||
     clientBoardInspectorCheck.hasFleetNativeTab ||
     clientBoardInspectorCheck.hasBrowserNotifyBtn ||
     clientBoardInspectorCheck.hasInteractionsPill ||
@@ -6183,6 +6728,7 @@ try {
   await sleep(200);
   const clientInspectorCheck = await cdpClient.evalJS(`({
     hasNotifySelect: Boolean(document.querySelector('[data-testid="node-default-notify-select"]')),
+    hasInspectorNotifyLink: Boolean(document.querySelector('[data-testid="inspector-open-notify-routes-btn"]')),
     hasNotifyBadge: Boolean(document.querySelector('[data-testid="node-notify-valid-badge"]') || document.querySelector('[data-testid="node-notify-invalid-badge"]')),
     hasFleetNativeTab: Boolean(document.querySelector('[data-testid="fleet-tab-native"]')),
     hasBrowserNotifyBtn: Boolean(document.querySelector('[data-testid="open-browser-notify-btn"]')),
@@ -6191,6 +6737,7 @@ try {
   })`);
   if (
     clientInspectorCheck.hasNotifySelect ||
+    clientInspectorCheck.hasInspectorNotifyLink ||
     clientInspectorCheck.hasNotifyBadge ||
     clientInspectorCheck.hasFleetNativeTab ||
     clientInspectorCheck.hasBrowserNotifyBtn ||
@@ -6272,6 +6819,9 @@ try {
 } finally {
   if (cdpTab2) cdpTab2.close();
   if (cdpClient) cdpClient.close();
+  if (mockExtNotifyServer) {
+    await new Promise((resolve) => mockExtNotifyServer.server.close(() => resolve()));
+  }
   if (mockPushGateway) {
     await new Promise((resolve) => mockPushGateway.server.close(() => resolve()));
   }

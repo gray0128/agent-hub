@@ -39,16 +39,57 @@ import {
 import type { InspectorTab } from "@/stores/workbench-store";
 import type {
   ApiKeyRecord,
+  DeliveryChannelKind,
   DeliverySourceKind,
   NativeEventView,
   NodeRecord,
   NotificationDeliveryRecord,
+  NotifyRouteMode,
   PushEventFilterKey,
   RunEventItem,
   RunRecord
 } from "@/types";
+import type { NotifyDialogTab } from "./BrowserNotifyDialog";
 import { CopyButton } from "./CopyButton";
 import { NodeStatusDot, RunStatusBadge } from "./StatusBadge";
+
+function formatDeliveryChannelKind(kind: DeliveryChannelKind): string {
+  switch (kind) {
+    case "bark":
+      return "Bark";
+    case "discord":
+      return "Discord";
+    case "bot_webhook":
+      return "Bot Webhook";
+    case "web_push":
+      return "Web Push";
+    case "legacy_webhook":
+      return "全局 Webhook";
+    default: {
+      const _exhaustive: never = kind;
+      return _exhaustive;
+    }
+  }
+}
+
+function formatNotifyRouteMode(mode: NotifyRouteMode): string {
+  switch (mode) {
+    case "rule":
+      return "规则路由";
+    case "node_default":
+      return "节点默认";
+    case "key":
+      return "凭证专属";
+    case "web_push":
+      return "浏览器推送";
+    case "global_legacy":
+      return "全局兜底";
+    default: {
+      const _exhaustive: never = mode;
+      return _exhaustive;
+    }
+  }
+}
 
 function toneBadgeClass(tone: EventTone): string {
   switch (tone) {
@@ -153,6 +194,7 @@ export interface InspectorPaneProps {
   onUpdateNodeConcurrency: (nodeId: string, maxConcurrency: number) => void;
   onUpdateNodeDefaultNotify?: (nodeId: string, keyId: string | null) => void;
   onUpdateNodeDefaultNotifyEvents?: (nodeId: string, events: PushEventFilterKey[]) => void;
+  onOpenNotifyChannels?: (tab?: NotifyDialogTab) => void;
   onPickWorkspace: (nodeId: string, workdir: string) => void;
 }
 
@@ -182,6 +224,7 @@ export function InspectorPane({
   onUpdateNodeConcurrency,
   onUpdateNodeDefaultNotify,
   onUpdateNodeDefaultNotifyEvents,
+  onOpenNotifyChannels,
   onPickWorkspace
 }: InspectorPaneProps) {
   const [expandedEvents, setExpandedEvents] = useState<Record<string, boolean>>({});
@@ -1034,6 +1077,25 @@ export function InspectorPane({
                       </div>
                     </div>
                   ) : null}
+
+                  <div className="pt-1 text-[11px] leading-relaxed text-muted-foreground">
+                    <span>
+                      原生终端活动默认仅归集至任务中心；按「设备 + 项目」分流至 Bark / Discord 请前往
+                    </span>
+                    {onOpenNotifyChannels ? (
+                      <button
+                        type="button"
+                        data-testid="inspector-open-notify-routes-btn"
+                        onClick={() => onOpenNotifyChannels("routes")}
+                        className="ml-1 inline-flex min-h-11 md:min-h-0 items-center font-medium text-[var(--status-running)] hover:underline cursor-pointer"
+                      >
+                        通知渠道
+                      </button>
+                    ) : (
+                      <span className="ml-1 font-medium text-foreground">通知渠道</span>
+                    )}
+                    <span>配置。</span>
+                  </div>
                 </div>
               ) : null}
 
@@ -1213,13 +1275,18 @@ export function InspectorPane({
                       key={d.id}
                       data-testid={`delivery-row-${d.id}`}
                       data-delivery-status={d.status}
+                      data-channel-kind={d.channel_kind}
+                      data-route-mode={d.route_mode}
                       className="space-y-1.5 px-3 py-2.5 text-xs"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <Badge variant={statusVariant}>{d.status}</Badge>
+                          <Badge variant="secondary" className="text-[10px]">
+                            {formatDeliveryChannelKind(d.channel_kind)}
+                          </Badge>
                           <span className="truncate font-medium text-foreground">
-                            {d.channel_label || d.channel_id || d.channel_kind}
+                            {d.channel_label || d.channel_id || formatDeliveryChannelKind(d.channel_kind)}
                           </span>
                         </div>
                         <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
@@ -1228,8 +1295,7 @@ export function InspectorPane({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-                        <span>{d.channel_kind}</span>
-                        <span>{d.route_mode}</span>
+                        <span className="font-sans">{formatNotifyRouteMode(d.route_mode)}</span>
                         {d.target_host ? <span>{d.target_host}</span> : null}
                         <span>触发：{d.trigger_event}</span>
                         <span>HTTP {d.http_status ?? "--"}</span>

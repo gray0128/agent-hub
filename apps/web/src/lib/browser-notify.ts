@@ -18,10 +18,7 @@ export const DEFAULT_NODE_NOTIFY_EVENTS: PushEventFilterKey[] = [
   "run_needs_approval",
   "run_failed",
   "run_done",
-  "run_cancelled",
-  "native_interaction_needed",
-  "native_turn_summary",
-  "native_progress"
+  "run_cancelled"
 ];
 
 export const PUSH_EVENT_FILTER_OPTIONS: Array<{

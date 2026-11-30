@@ -9,6 +9,8 @@ import type {
   BoardTopicStatus,
   CreateBoardMessagePayload,
   CreateBoardTopicPayload,
+  CreateNotifyChannelPayload,
+  CreateNotifyRoutePayload,
   CreatePlanPayload,
   CreatePlanResponse,
   CreateRunPayload,
@@ -19,7 +21,12 @@ import type {
   NodeRecord,
   NodeStatus,
   NotificationDeliveryRecord,
+  NotifyChannelRecord,
+  NotifyChannelTestResponse,
+  NotifyRouteRecord,
   PatchBoardTopicPayload,
+  PatchNotifyChannelPayload,
+  PatchNotifyRoutePayload,
   PushConfigRecord,
   PushEventFilterKey,
   PushSubscriptionTestResponse,
@@ -482,6 +489,91 @@ export const apiClient = {
         method: "POST",
         body: JSON.stringify({})
       }
+    );
+  },
+
+  fetchNotifyChannels(token: string) {
+    return requestJson<{ ok: true; channels: NotifyChannelRecord[] }>(
+      "/api/v1/notify-channels",
+      token
+    );
+  },
+
+  createNotifyChannel(token: string, body: CreateNotifyChannelPayload) {
+    return requestJson<{ ok: true; channel: NotifyChannelRecord }>(
+      "/api/v1/notify-channels",
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify(body)
+      }
+    );
+  },
+
+  patchNotifyChannel(token: string, channelId: string, patch: PatchNotifyChannelPayload) {
+    return requestJson<{ ok: true; channel: NotifyChannelRecord }>(
+      `/api/v1/notify-channels/${encodeURIComponent(channelId)}`,
+      token,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch)
+      }
+    );
+  },
+
+  deleteNotifyChannel(token: string, channelId: string) {
+    return requestJson<{ ok: true; deleted_id: string; deleted_routes_count: number }>(
+      `/api/v1/notify-channels/${encodeURIComponent(channelId)}`,
+      token,
+      { method: "DELETE" }
+    );
+  },
+
+  testNotifyChannel(token: string, channelId: string) {
+    return requestJson<NotifyChannelTestResponse>(
+      `/api/v1/notify-channels/${encodeURIComponent(channelId)}/test`,
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
+    );
+  },
+
+  fetchNotifyRoutes(token: string) {
+    return requestJson<{ ok: true; routes: NotifyRouteRecord[] }>(
+      "/api/v1/notify-routes",
+      token
+    );
+  },
+
+  createNotifyRoute(token: string, body: CreateNotifyRoutePayload) {
+    return requestJson<{ ok: true; route: NotifyRouteRecord }>(
+      "/api/v1/notify-routes",
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify(body)
+      }
+    );
+  },
+
+  patchNotifyRoute(token: string, routeId: string, patch: PatchNotifyRoutePayload) {
+    return requestJson<{ ok: true; route: NotifyRouteRecord }>(
+      `/api/v1/notify-routes/${encodeURIComponent(routeId)}`,
+      token,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch)
+      }
+    );
+  },
+
+  deleteNotifyRoute(token: string, routeId: string) {
+    return requestJson<{ ok: true; deleted_id: string }>(
+      `/api/v1/notify-routes/${encodeURIComponent(routeId)}`,
+      token,
+      { method: "DELETE" }
     );
   },
 
