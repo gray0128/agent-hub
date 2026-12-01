@@ -1,6 +1,6 @@
 # 03 HTTP API、WebSocket 协议与通知队列契约
 
-本文档定义 `agent-hub` 控制面（默认入口 `https://ahub.bobocai.win`）对外暴露的全部 REST 接口、Durable Object `NodeHub` 的双向 WebSocket 帧格式、Cloudflare Queues 通知载荷以及标准错误码。机器可读 Schema 见 [plan-create.schema.json](schemas/plan-create.schema.json)、[run-create.schema.json](schemas/run-create.schema.json)、[run-record.schema.json](schemas/run-record.schema.json)、[native-event.schema.json](schemas/native-event.schema.json)、[board.schema.json](schemas/board.schema.json) 与 [ws-frames.schema.json](schemas/ws-frames.schema.json)。
+本文档定义 `agent-hub` 控制面（默认入口 `https://ahub.bobocai.win`）对外暴露的全部 REST 接口、Durable Object `NodeHub` 的双向 WebSocket 帧格式、Cloudflare Queues 通知载荷以及标准错误码。机器可读 Schema 见 [plan-create.schema.json](schemas/plan-create.schema.json)、[run-create.schema.json](schemas/run-create.schema.json)、[run-record.schema.json](schemas/run-record.schema.json)、[native-event.schema.json](schemas/native-event.schema.json)、[board.schema.json](schemas/board.schema.json)、[discord.schema.json](schemas/discord.schema.json) 与 [ws-frames.schema.json](schemas/ws-frames.schema.json)。
 
 ## 1. 通用协议约定
 
@@ -11,6 +11,7 @@
 | Web 浏览器控制台与管理接口 | `Cf-Access-Jwt-Assertion` 请求头、同源 `Cookie: CF_Authorization` 或 `Authorization: Bearer ahub_adm_<secret>` | 生产环境由 Cloudflare Access 拦截验证并注入 JWT；单域名部署下 `/api/*` 与 `/ws/*` 对机器路径配置 `Bypass` 后，浏览器同源携 `CF_Authorization` Cookie 发起请求，Worker 强制校验同源 `Origin` / `Sec-Fetch-Site` 并对 JWT 执行 RS256 JWKS、`exp` 与 `CF_ACCESS_AUD` 验签；本地联调可开启 `admin` Token 回退 |
 | 调用端 CLI（`client` / `admin`） | `Authorization: Bearer ahub_cli_<secret>` | `client` Key 受 `bound_node_id` 与 `allowed_nodes_json` 交集节点范围（覆盖受控执行 REST 接口与 `/ws/stream?run_id=` 帧过滤）、创建者归属（`created_by_key_id`）、`allow_unsandboxed`、`max_depth_limit` 约束；在协同板域受 `allowed_board_prefixes_json` 段边界前缀 Fail-Closed 授权（默认 `[]` 拒绝），且严禁代答提问（`403 FORBIDDEN_SCOPE`） |
 | 节点守护端（`node`） | `Authorization: Bearer ahub_nod_<secret>` | 仅可操作 `bound_node_id` 对应的连接、认领与上报接口 |
+| Discord 交互入站（`POST /api/v1/discord/interactions/:application_id`） | `X-Signature-Ed25519` + `X-Signature-Timestamp`（Discord Ed25519 签名） | 唯一入站凭据是 Discord 签名；该路由在 `authenticateRequest` 之前单独分派，忽略 `Authorization`、`CF_Authorization` 与 `Cf-Access-Jwt-Assertion`；验签与白名单通过后以 `AuthPrincipal.kind = "discord_app"` 和所登记 Bot 的绑定 Key 执行动作（见 §2.8） |
 
 ### 1.2 幂等与血统透传请求头
 
@@ -101,7 +102,7 @@
 
 ### 2.5 原生活动与投递明细（`admin` Scope）
 
-> **强制作用域隔离**：以下全部接口均执行 `requireScope(principal, ["admin"])`；任意 `client` 或 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。`NotificationDeliveryRecord` 结构字段固定为：`id`、`source_kind`（`'run' | 'native_event' | 'board_message'`）、`source_id`（`run_...` / `evt_...` / `msg_...`）、`trigger_event`（含 `'question_opened'`）、`node_id`（`board_message` 无节点时记 `'board'`，保持非空 `minLength: 1`）、`channel_kind`、`channel_id`、`channel_label`、`target_host`、`route_mode`、`status`、`attempts`、`http_status`、`error_code`、`error_message`、`sent_at`、`created_at`、`updated_at`（详见 [ws-frames.schema.json](schemas/ws-frames.schema.json)）。
+> **强制作用域隔离**：以下全部接口均执行 `requireScope(principal, ["admin"])`；任意 `client` 或 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。`NotificationDeliveryRecord` 结构字段固定为：`id`、`source_kind`（`'run' | 'native_event' | 'board_message'`）、`source_id`（`run_...` / `evt_...` / `msg_...`）、`trigger_event`（含 `'question_opened'`）、`node_id`（`board_message` 无节点时记 `'board'`，保持非空 `minLength: 1`）、`channel_kind`、`channel_id`、`channel_label`、`target_host`、`route_mode`、`status`、`attempts`、`http_status`、`error_code`、`error_message`、`sent_at`、`created_at`、`updated_at`（详见 [ws-frames.schema.json](schemas/ws-frames.schema.json)）。`0012` 新增的内部列 `notification_deliveries.external_message_id` **不属于**该结构，任何 REST 响应与 WebSocket 帧都不输出它。
 
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
@@ -127,13 +128,20 @@
 
 ### 2.6b 外部通知渠道（Bark / Discord）与设备+项目路由规则（`admin` Scope）
 
-> **强制作用域隔离与凭据脱敏**：以下 9 个接口全部执行 `requireScope(principal, ["admin"])`；`client` 与 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。所有 `notification_channels` 响应均仅返回脱敏元数据（`id`、`kind`、`name`、`target_host`、`has_secret`、`bark_group?`、`bark_sound?`、`has_auth_header?`、`discord_username?`、`enabled`、`failure_count`、`last_sent_at`、`last_error_code`、`last_error_message`、`created_at`、`updated_at`），**绝不回传 `device_key`、`auth_header`、`webhook_url` 或 `config_ciphertext`**。
+> **强制作用域隔离与凭据脱敏**：以下 9 个接口全部执行 `requireScope(principal, ["admin"])`；`client` 与 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。所有 `notification_channels` 响应均仅返回脱敏元数据（`id`、`kind`、`name`、`target_host`、`has_secret`、`bark_group?`、`bark_sound?`、`has_auth_header?`、`discord_username?`、`discord_transport?`、`discord_app_id?`、`discord_app_name?`、`enabled`、`failure_count`、`last_sent_at`、`last_error_code`、`last_error_message`、`created_at`、`updated_at`），**绝不回传 `device_key`、`auth_header`、`webhook_url`、`channel_id` 或 `config_ciphertext`**。`kind = "discord"` 时恒返回 `discord_transport`（`"webhook" | "bot"`）；`discord_transport = "bot"` 时额外返回 `discord_app_id`（可为 `null`，表示所引用 Bot 已删除）与 `discord_app_name`。
+>
+> **Discord 发送方式字段（`0012`）**：`kind = "discord"` 的创建与更新请求按 `discord_transport` 二选一：
+> - `discord_transport = "webhook"`（省略时的默认值）：沿用 `{ webhook_url, username? }`；禁止出现 `discord_app_id` 与 `channel_id`。
+> - `discord_transport = "bot"`：`{ discord_app_id, channel_id }` 必填且均须匹配 Snowflake `^[0-9]{17,20}$`，`discord_app_id` 必须指向已登记的 `discord_apps` 行；禁止出现 `webhook_url` 与 `username`。`channel_id` 加密存入 `config_ciphertext`，不回显。
+> - `discord_transport` 创建后不可修改；`PATCH` 携带与现有值不同的 `discord_transport`，或携带另一种发送方式的字段，均返回 `400 BAD_REQUEST`。`bot` 渠道的 `PATCH` 允许 `{ name?, enabled?, discord_app_id?, channel_id? }`；省略 `channel_id` 时保留原密文。
+> - 机器可读约束见 [discord.schema.json](schemas/discord.schema.json) `#/$defs/DiscordChannelCreateRequest`。
+> - 路由列表的 `channel_valid` 对 `bot` 渠道按 [02-data-and-state-contracts.md](02-data-and-state-contracts.md) §5.3 判定：渠道启用、`discord_app_id` 非空且所引用 Bot 有效。`bot` 渠道的 `POST /api/v1/notify-channels/:id/test` 以该 Bot 发送一张只含 Link Button 的测试卡片。
 
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
 | `GET /api/v1/notify-channels` | `admin` | 列出全部已配置的外部通知渠道（Bark / Discord） | 返回 `200 { ok: true, channels: NotifyChannelRecord[] }`（严格脱敏） |
-| `POST /api/v1/notify-channels` | `admin` | 新建外部通知渠道（自建 Bark Server v2 或 Discord Incoming Webhook） | `kind = "bark"`：`{ kind: "bark", name, server_url, device_key?, group?, sound?, auth_header?, enabled? }`（`server_url` 校验 `https://` 或本地测试 `http://localhost` / `127.0.0.1`、禁止内嵌凭据；支持分填 `server_url` + `device_key` 或直接将完整 Bark App 推送 URL 贴入 `server_url` 自动拆分末段为 `device_key`）；`kind = "discord"`：`{ kind: "discord", name, webhook_url, username?, enabled? }`（官方 `discord.com` / `discordapp.com` 域名强制路径以 `/api/webhooks/<id>/<token>` 开头，同时放行自托管 HTTPS 代理）；敏感配置经 `WEBHOOK_ENCRYPTION_KEY` 加密后落库，返回 `201 { ok: true, channel }` |
-| `PATCH /api/v1/notify-channels/:id` | `admin` | 更新渠道名称、启停状态、展示参数或轮换加密凭据 | 至少 1 个字段；公共字段 `{ name?, enabled? }`；Bark 字段 `{ server_url?, device_key?, group?, sound?, auth_header?, clear_auth_header? }`；Discord 字段 `{ webhook_url?, username? }`；禁止传入跨类型字段（`400 BAD_REQUEST`）；未传入敏感字段时保留既有密文，不存在返回 `404 NOT_FOUND`，成功返回 `200 { ok: true, channel }` |
+| `POST /api/v1/notify-channels` | `admin` | 新建外部通知渠道（自建 Bark Server v2 或 Discord Incoming Webhook） | `kind = "bark"`：`{ kind: "bark", name, server_url, device_key?, group?, sound?, auth_header?, enabled? }`（`server_url` 校验 `https://` 或本地测试 `http://localhost` / `127.0.0.1`、禁止内嵌凭据；支持分填 `server_url` + `device_key` 或直接将完整 Bark App 推送 URL 贴入 `server_url` 自动拆分末段为 `device_key`）；`kind = "discord"`：`{ kind: "discord", discord_transport?: "webhook", name, webhook_url, username?, enabled? }`（官方 `discord.com` / `discordapp.com` 域名强制路径以 `/api/webhooks/<id>/<token>` 开头，同时放行自托管 HTTPS 代理）或 `{ kind: "discord", discord_transport: "bot", name, discord_app_id, channel_id, enabled? }`（见上方发送方式字段）；敏感配置经 `WEBHOOK_ENCRYPTION_KEY` 加密后落库，返回 `201 { ok: true, channel }` |
+| `PATCH /api/v1/notify-channels/:id` | `admin` | 更新渠道名称、启停状态、展示参数或轮换加密凭据 | 至少 1 个字段；公共字段 `{ name?, enabled? }`；Bark 字段 `{ server_url?, device_key?, group?, sound?, auth_header?, clear_auth_header? }`；Discord 字段 `{ webhook_url?, username? }`（`webhook` 渠道）或 `{ discord_app_id?, channel_id? }`（`bot` 渠道）；禁止传入跨类型字段（`400 BAD_REQUEST`）；未传入敏感字段时保留既有密文，不存在返回 `404 NOT_FOUND`，成功返回 `200 { ok: true, channel }` |
 | `DELETE /api/v1/notify-channels/:id` | `admin` | 删除外部通知渠道并级联清理引用该渠道的路由规则 | 不存在返回 `404 NOT_FOUND`；同步删除 `notification_routes` 中 `channel_kind IN ('bark','discord') AND channel_id = :id` 的规则，返回 `200 { ok: true, deleted_id, deleted_routes_count }` |
 | `POST /api/v1/notify-channels/:id/test` | `admin` | 同步向指定 Bark / Discord 渠道发送测试通知并回显上游结果 | 不存在返回 `404 NOT_FOUND`；同步更新 `last_sent_at` / `failure_count` / `last_error_code` / `last_error_message`，返回 `200 { ok: true, delivered: boolean, http_status: number \| null, error_code: string, error_message: string, channel }` |
 | `GET /api/v1/notify-routes` | `admin` | 列出全部「设备 + 项目 -> 渠道」路由规则及其目标渠道健康度 | 返回 `200 { ok: true, routes: NotifyRouteRecord[] }`（每条附带实时关联的 `channel_label`、`channel_target_host`、`channel_valid`） |
@@ -161,6 +169,120 @@
 | `GET /api/v1/board/events` | `admin`, `client` | 按 `?channel=&topic_id=&after_cursor=0&limit=100` 增量拉取协同事件游标流 | 响应 `200 { ok: true, events: BoardEvent[], next_cursor: number }`（`BoardEventsResponse`） |
 
 > **受控任务终态自动回写（`postSystemRunHandoffToBoard`）**：当绑定非空 `board_topic_id` 的受控 `Run` 通过 `/complete`、`/resolve`、`/cancel` 或 Cron `reapExpiredLeases` 进入终态（`done` / `failed` / `cancelled`）时，控制面在 Worker 内部调用 `postSystemRunHandoffToBoard`（以 `idempotency_key: "run-handoff:" + run.id` 去重），向目标主题追加一条脱敏 `kind = 'handoff'` 消息（`data` 含 `run_id`、`thread_id`、`plan_id`、`plan_key`、`status`、`node_id`、`workdir`、`agent`、`duration_ms`、`error_code`）并经 `NodeHub` 广播 `board.message_created`；系统自动回写**绝不**触发 `NOTIFY_QUEUE` 推送（即使原主题已被删除也不阻塞 `Run` 终态持久化）。
+
+### 2.8 Discord Bot 指令台（RFC-0002 Slice A–C）
+
+本节落地 [RFC-0002](rfcs/RFC-0002-discord-interactions.md) 已裁决的 Slice A–C（Q1 = A、Q2 = A、Q3 = A、Q4 = B）。数据模型见 [02-data-and-state-contracts.md](02-data-and-state-contracts.md) §1.7，机器可读约束见 [discord.schema.json](schemas/discord.schema.json)。所有 Discord REST 调用以 `DISCORD_API_BASE`（`vars`，默认 `https://discord.com/api/v10`，评测环境指向本地 Mock）为前缀。
+
+#### 2.8.1 Bot 管理接口（`admin` Scope）
+
+> **强制作用域隔离与凭据脱敏**：以下 5 个接口全部执行 `requireScope(principal, ["admin"])`；`client` 与 `node` 凭证调用一律返回 `403 FORBIDDEN_SCOPE`。响应中的 `DiscordAppRecord` 字段固定为：`application_id`、`name`、`key_id`、`key_name`、`key_scope`（`"admin" | "client"`）、`allowed_user_ids`、`command_name`、`enabled`、`valid`（按 02 §1.7 `discord_app_valid` 实时计算）、`interactions_url`（`${HUB_PUBLIC_URL}/api/v1/discord/interactions/<application_id>`）、`last_used_at`、`created_at`、`updated_at`。**绝不回传 `bot_token` 或 `bot_token_ciphertext`**。`WEBHOOK_ENCRYPTION_KEY` 缺失时，需要加密或解密 Bot Token 的接口（创建、轮换 Token、同步命令）返回 `503 DISCORD_NOT_CONFIGURED`。
+
+| 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
+| --- | --- | --- | --- |
+| `GET /api/v1/discord/apps` | `admin` | 列出已登记的 Discord Bot | 返回 `200 { ok: true, apps: DiscordAppRecord[] }`，按 `created_at ASC` 排序 |
+| `POST /api/v1/discord/apps` | `admin` | 登记一个 Discord 应用并绑定现有 Key | 请求 `{ application_id, public_key, bot_token, key_id, allowed_user_ids, command_name? }`（`DiscordAppCreateRequest`）。边界一次性校验：`application_id` 与 `allowed_user_ids[]` 匹配 `^[0-9]{17,20}$`，`allowed_user_ids` 为 `1..10` 项且不得重复，`public_key` 匹配 `^[0-9a-fA-F]{64}$`（入库转小写），`bot_token` 为 `1..256` 个可见 ASCII 字符，`command_name` 匹配 `^[a-z0-9_-]{1,32}$`（默认 `ahub`），任一不符返回 `400 BAD_REQUEST`；`key_id` 必须指向未吊销的 `admin` 或 `client` Key（否则 `400 BAD_REQUEST`）；`application_id` 已登记返回 `400 BAD_REQUEST`；随后以 `Authorization: Bot <bot_token>` 调用 `GET {DISCORD_API_BASE}/applications/@me`，要求 HTTP `200` 且响应 `id === application_id`、`verify_key`（转小写）`=== public_key`，否则返回 `400 DISCORD_APP_VERIFY_FAILED`（`details` 仅含 `http_status` 与不匹配字段名，不含 Token），不落库；成功后以响应 `name` 写入 `discord_apps.name`，返回 `201 { ok: true, app: DiscordAppRecord }` |
+| `PATCH /api/v1/discord/apps/:application_id` | `admin` | 更新绑定 Key、白名单、命令名、启停、显示名或轮换 Bot Token | 请求 `{ key_id?, bot_token?, allowed_user_ids?, command_name?, enabled?, name? }`（`DiscordAppPatchRequest`，至少 1 个字段，各字段约束同创建）；不存在返回 `404 NOT_FOUND`；省略 `bot_token` 时保留原密文；携带 `bot_token` 时重新执行 `GET /applications/@me` 校验（`id` 与已存 `application_id`、`verify_key` 与已存 `public_key` 一致），失败返回 `400 DISCORD_APP_VERIFY_FAILED` 且不修改任何字段，成功时若未同时传 `name` 则以响应 `name` 刷新；`public_key` 不可修改（属于应用本身）；返回 `200 { ok: true, app: DiscordAppRecord }` |
+| `DELETE /api/v1/discord/apps/:application_id` | `admin` | 删除登记 | 不存在返回 `404 NOT_FOUND`；删除行（`discord_run_drafts` 级联删除，引用它的 `notification_channels.discord_app_id` 置 `NULL` 并转为无效），返回 `200 { ok: true, deleted_id, invalidated_channels_count }` |
+| `POST /api/v1/discord/apps/:application_id/commands/sync` | `admin` | 覆盖式注册该 Bot 的全局 Slash Command | 无请求体；不存在返回 `404 NOT_FOUND`；以该 Bot Token 调用 `PUT {DISCORD_API_BASE}/applications/{application_id}/commands`，请求体为 §2.8.4 定义的单命令数组；Discord 返回非 `2xx` 或网络失败时返回 `400 DISCORD_APP_VERIFY_FAILED`（`details.http_status`）；成功返回 `200 { ok: true, application_id, command_name, synced_count }`，`synced_count` 为 Discord 响应数组长度 |
+
+#### 2.8.2 交互入站端点：`POST /api/v1/discord/interactions/:application_id`
+
+- **路由与 Access**：路径位于 `/api/*` 下，已由 `wrangler.jsonc` 的 `run_worker_first` 交给 Worker，现行部署已对 `/api/*` 配置 Access `Bypass`，**不需要修改 Cloudflare Access 策略**。Worker 在 `authenticateRequest` 之前按路径前缀 `/api/v1/discord/interactions/` 单独分派，该路由不读取任何 Web 或 Bearer 凭据。其余方法返回 `405`。
+- **处理流水线**（严格按序，任一步失败立即返回，不进入后续步骤）：
+
+| 步骤 | 动作 | 失败响应 |
+| --- | --- | --- |
+| 1 | 校验路径参数 `application_id` 匹配 `^[0-9]{17,20}$` | `404 NOT_FOUND` |
+| 2 | `await request.text()` 读取原始请求体，UTF-8 字节长度 `<= 65536`（64 KiB） | `400 BAD_REQUEST` |
+| 3 | 按主键读取 `discord_apps` 单行（验签前唯一一次 D1 读取，不做任何写入） | 不存在或 `enabled = 0`：`404 NOT_FOUND` |
+| 4 | `X-Signature-Timestamp` 为十进制秒级整数，且 `abs(now - ts) <= 300` 秒（本项目附加的重放窗口）；`X-Signature-Ed25519` 为 128 位十六进制 | `401 DISCORD_SIGNATURE_INVALID` |
+| 5 | 以 `crypto.subtle.importKey("raw", hex(public_key), { name: "Ed25519" }, false, ["verify"])` 导入公钥，执行 `crypto.subtle.verify("Ed25519", key, hex(signature), utf8(timestamp + rawBody))` | `401 DISCORD_SIGNATURE_INVALID`（不记录请求体） |
+| 6 | `JSON.parse(rawBody)`；载荷 `application_id` 必须等于路径参数 | 解析失败：`400 BAD_REQUEST`；不一致：`401 DISCORD_SIGNATURE_INVALID` |
+| 7 | 按 `type` 判别：`1 PING` 直接返回 `200 { "type": 1 }`；`2` / `3` / `4` / `5` 继续；其他值 | `400 BAD_REQUEST` |
+| 8 | 操作者 ID 只取 `interaction.member.user.id`（命令仅注册服务器上下文 `contexts: [0]`，不接受私信）；校验其在 `allowed_user_ids` 中，并按 02 §1.7 复核 `discord_app_valid`（绑定 Key 未吊销）；通过后构造 `AuthPrincipal { kind: "discord_app", ... }` | 缺少 `member`、不在白名单或 Key 已吊销：`200 { "type": 4, "data": { "content": "当前 Discord 账号未授权", "flags": 64 } }`（`DISCORD_USER_NOT_ALLOWED`），零 D1 写入；自动补全交互改为返回 `200 { "type": 8, "data": { "choices": [] } }` |
+| 9 | 按交互类型分派到命令、组件、Modal 或自动补全处理器（§2.8.3） | 见 §2.8.3 |
+
+- **签名失败响应体**：步骤 4–6 的 `401` 统一返回 `{ "ok": false, "error": { "code": "DISCORD_SIGNATURE_INVALID", "message": "invalid request signature" } }`，不区分具体失败原因。Discord 在保存 Interactions Endpoint URL 时会探测非法签名请求，必须得到 `401`。
+- **初始响应时限**：步骤 9 的初始响应必须在 3 秒内返回。所有 D1 写入、领域函数调用与 `NodeHub` 广播都在 `ctx.waitUntil` 中执行（例外：`run` 子命令未带 `prompt` 时，返回 Modal 前同步插入一行草稿）。
+- **回写通道**：延迟响应之后的结果以 `PATCH {DISCORD_API_BASE}/webhooks/{application_id}/{interaction.token}/messages/@original` 编辑原消息；需要另发仅自己可见的提示时以 `POST {DISCORD_API_BASE}/webhooks/{application_id}/{interaction.token}`（`flags: 64`）追加。两者不带 `Authorization` 头，交互令牌 15 分钟内有效。所有回写文本先经 `redactSecrets`，Embed 描述截断至 `<= 2000` 字符，并固定携带 `allowed_mentions: { parse: [] }`。
+
+#### 2.8.3 交互分派与执行模型
+
+| 交互 | 初始响应 | 后续动作（`ctx.waitUntil`） |
+| --- | --- | --- |
+| 只读子命令 `status`、`nodes`、`inbox` | `type 5` + `flags: 64` | 以 `discord_app` 主体查询并 `PATCH @original` |
+| `run`（带 `prompt`） | `type 5` + `flags: 64` | 插入 `discord_run_drafts` 行，`PATCH @original` 为确认卡片（§4.5） |
+| `run`（未带 `prompt`） | 同步插入草稿后返回 `type 9` Modal（`custom_id = ahub:v1:runp:<interaction_id>`，含一个 `custom_id = prompt`、`style: 2`、`max_length: 4000` 的必填段落输入框） | 无 |
+| Modal 提交 `runp` | `type 5` + `flags: 64` | 校验草稿归属与有效期后写入 `prompt`，`PATCH @original` 为确认卡片 |
+| 组件 `run:<interaction_id>:confirm` | `type 6` | 校验草稿后调用 `createRun`，成功后删除草稿并把确认卡片 `PATCH` 为「已派发」 |
+| 子命令 `cancel` 与组件 `can:<run_id>` | `type 5` + `flags: 64` | 读取任务（按主体可见性），`PATCH @original` 为取消确认卡片（含 `can:<run_id>:confirm` 按钮） |
+| 组件 `can:<run_id>:confirm` | `type 6` | 调用 `cancelRun`（`cascade: false`），把确认卡片 `PATCH` 为结果 |
+| 子命令 `retry` | `type 5` + `flags: 64` | 同组件 `rty`，结果写入 `@original` |
+| 组件 `res`、`rty`、`ans`、`ack` | `type 6` | 调用领域函数，把原卡片 `PATCH` 为终态并移除动作按钮（保留 Link Button） |
+| 组件 `ansm:<msg_id>` | `type 9` Modal（`custom_id` 同按钮，含一个 `custom_id = answer_text`、`style: 2`、`max_length: 4000` 的必填段落输入框） | 无 |
+| Modal 提交 `ansm` | `type 6` | 调用 `answerBoardQuestion({ answer_text })`，把原卡片 `PATCH` 为终态 |
+| 自动补全 | `type 8`，同步返回，`choices <= 25` | 无 |
+
+- **命令名校验**：`type 2` / `type 4` 的 `data.name` 必须等于该 Bot 的 `command_name`，否则 `type 2` 回复 `flags: 64`「命令未同步或已失效，请在 Web 重新同步命令」，`type 4` 返回 `type 8` 空选项 `{ "choices": [] }`。
+- **领域调用参数**：
+
+| 动作 | 领域函数与参数 |
+| --- | --- |
+| 派单确认 | `createRun({ node_id, workdir, agent, model?, effort?, prompt, actor_profile: "discord@<user_id>", idempotency_key: "discord:<interaction_id>" })`，`interaction_id` 为草稿主键；服务端在 `labels` 校验之后注入 `ahub.source=discord` 与 `ahub.discord_app=<application_id>`；不设置 `notify`，不传 `parent_run_id`（`depth = 0`） |
+| 取消 | `cancelRun(run_id, { cascade: false, reason: "discord" })` |
+| 重试 | 先查询是否已存在 `retry_of_run_id = run_id` 的替代任务，存在则按过期卡片处理并附替代任务链接；否则 `retryRun(run_id, { idempotency_key: "discord:rty:<run_id>" })`，不覆盖 `model`、`effort`、`timeout_sec` 与 `actor_profile` |
+| 放行 | `resolveRunApproval(run_id, {})` |
+| 回答（选项） | `answerBoardQuestion(msg_id, { selected_option: question_options[arg], actor_profile: "discord@<user_id>" })`；`arg` 超出当前选项范围按过期卡片处理 |
+| 回答（自定义） | `answerBoardQuestion(msg_id, { answer_text, actor_profile: "discord@<user_id>" })` |
+| 确认原生活动 | `ackNativeEvent(evt_id, { scope: "single" })`；已确认视为成功 |
+
+- **结果映射**：领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND` 时，把原卡片更新为「已由其他入口处理」并移除动作按钮，不视为错误；返回 `403 FORBIDDEN_SCOPE` 时卡片不变，追加 `flags: 64`「当前 Bot 绑定的 Key 无权执行此动作」；其他 `HubError` 追加 `flags: 64` 提示 `error.code` 与脱敏后的 `error.message`。
+- **只读子命令输出**：`status` 无参数时列出最近 `10` 条可见任务，带 `run_id` 时展示单任务摘要与 Web 链接；`nodes` 列出可见节点的在线状态、`active_runs_count / max_concurrency` 与默认 Agent；`inbox` 列出最多 `5` 项待办（每项一行动作按钮，`admin` 包含协同板 `open` 提问、`needs_approval` 任务与 `open` 原生互动三类，`client` 仅包含本 Key 可见的 `needs_approval` 任务），超出部分以一个指向 `${HUB_PUBLIC_URL}/?workspace=inbox` 的 Link Button 汇总。
+- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`，按已输入文本做前缀与子串匹配；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
+
+#### 2.8.4 命令注册载荷
+
+`POST /api/v1/discord/apps/:application_id/commands/sync` 向 `PUT {DISCORD_API_BASE}/applications/{application_id}/commands` 提交只含一个顶层命令的数组（选项类型 `1 = SUB_COMMAND`、`3 = STRING`；每个子命令中必填选项排在可选选项之前）：
+
+```json
+[
+  {
+    "name": "ahub",
+    "type": 1,
+    "description": "agent-hub 移动指令台",
+    "integration_types": [0],
+    "contexts": [0],
+    "options": [
+      {
+        "type": 1, "name": "run", "description": "派发受控任务",
+        "options": [
+          { "type": 3, "name": "node", "description": "目标节点", "required": true, "autocomplete": true },
+          { "type": 3, "name": "workdir", "description": "工作区", "required": true, "autocomplete": true },
+          { "type": 3, "name": "agent", "description": "Agent", "required": true,
+            "choices": [
+              { "name": "agy", "value": "agy" }, { "name": "pi", "value": "pi" }, { "name": "omp", "value": "omp" },
+              { "name": "codex", "value": "codex" }, { "name": "claude", "value": "claude" }
+            ] },
+          { "type": 3, "name": "prompt", "description": "指令；省略时打开输入框", "max_length": 4000 },
+          { "type": 3, "name": "model", "description": "模型", "max_length": 128 },
+          { "type": 3, "name": "effort", "description": "推理强度", "max_length": 32 }
+        ]
+      },
+      { "type": 1, "name": "status", "description": "查看任务",
+        "options": [{ "type": 3, "name": "run_id", "description": "任务 ID", "autocomplete": true }] },
+      { "type": 1, "name": "inbox", "description": "查看待办" },
+      { "type": 1, "name": "nodes", "description": "查看节点" },
+      { "type": 1, "name": "cancel", "description": "取消任务",
+        "options": [{ "type": 3, "name": "run_id", "description": "任务 ID", "required": true, "autocomplete": true }] },
+      { "type": 1, "name": "retry", "description": "重试任务",
+        "options": [{ "type": 3, "name": "run_id", "description": "任务 ID", "required": true, "autocomplete": true }] }
+    ]
+  }
+]
+```
+
+顶层 `name` 取该 Bot 的 `command_name`。`integration_types: [0]` 表示仅服务器安装，`contexts: [0]` 表示仅服务器频道；v1 不开放私信上下文。
 
 ## 3. Durable Objects WebSocket 双向协议
 
@@ -349,6 +471,106 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 
 - **Bark Server v2（`POST <server_url>/push`）**：请求头含 `Content-Type: application/json; charset=utf-8`（若配置 `auth_header` 则附加 `Authorization: <auth_header>`）；请求体含 `device_key`、脱敏 `title`（`<= 120` 字符）、脱敏 `body`（`<= 1000` 字符）、`group`（默认 `"agent-hub"`）、`url`（`${HUB_PUBLIC_URL}${targetPath}`）、`icon`（`${HUB_PUBLIC_URL}/icons/icon-192.png`）、`level`（紧急事件 `"timeSensitive"`，其余 `"active"`）与可选 `sound`。HTTP `2xx` 且（无数字型 JSON `code` 或 `code === 200`）判为 `sent`；HTTP `429` / `5xx` / 网络超时按指数退避重试最多 `5` 次；HTTP `4xx`（非 `429`）或 JSON `code >= 400` 确定性失败并 `ack()`（`BARK_DELIVERY_FAILED`）。
 - **Discord Incoming Webhook（`POST <webhook_url>`）**：请求体 `{ username, embeds: [{ title (<= 256), description (<= 2000), url, color, fields (Node / Project / Event，单项 <= 256), footer, timestamp }] }`，全部文本字段发送前均经 `redactSecrets` 脱敏。HTTP `2xx`（含 `204`）判为 `sent`；HTTP `429` / `5xx` / 网络超时退避重试最多 `5` 次；HTTP `4xx`（非 `429`）确定性失败并 `ack()`（`DISCORD_DELIVERY_FAILED`）。
+- 以上为 `discord_transport = "webhook"` 渠道；`discord_transport = "bot"` 渠道的格式见 §4.5。
+
+### 4.5 Discord Bot 交互卡片出站格式与 `custom_id` v1 编码
+
+`discord_transport = "bot"` 的投递行由消费端在发送瞬间复核渠道有效性（02 §5.3：渠道启用、`discord_app_id` 非空、所引用 Bot 满足 `discord_app_valid`），任一不满足标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`，绝不改用其他 Bot 或 Webhook。复核通过后解密 Bot Token 与 `channel_id` 并发送：
+
+- **请求**：`POST {DISCORD_API_BASE}/channels/{channel_id}/messages`，请求头 `Authorization: Bot <bot_token>`、`Content-Type: application/json`、`User-Agent: DiscordBot (<HUB_PUBLIC_URL>, 1.0)`。
+- **请求体**：
+
+```json
+{
+  "embeds": [
+    {
+      "title": "[macmini · agy] 任务待审批",
+      "description": "~/workspace/demo: 请在远控完成审批（敏感凭据已脱敏）。",
+      "url": "https://ahub.bobocai.win/?run=run_01J...",
+      "color": 15105570,
+      "fields": [
+        { "name": "Node", "value": "macmini", "inline": true },
+        { "name": "Project", "value": "demo", "inline": true },
+        { "name": "Event", "value": "needs_approval", "inline": true }
+      ],
+      "footer": { "text": "agent-hub" },
+      "timestamp": "2026-11-30T09:00:00.000Z"
+    }
+  ],
+  "components": [
+    {
+      "type": 1,
+      "components": [
+        { "type": 2, "style": 5, "label": "打开远控", "url": "https://remote.example/session/demo" },
+        { "type": 2, "style": 3, "label": "已审批，放行", "custom_id": "ahub:v1:res:run_01J..." },
+        { "type": 2, "style": 4, "label": "取消任务", "custom_id": "ahub:v1:can:run_01J..." }
+      ]
+    }
+  ],
+  "allowed_mentions": { "parse": [] }
+}
+```
+
+- **Embed**：与 §4.4 Webhook 一致（`title <= 256`、`description <= 2000`、单个 `field.value <= 256`，全部文本先经 `redactSecrets`），不携带 `username`。
+- **组件**：`components` 为 Action Row（`type: 1`）数组，每行最多 `5` 个按钮（`type: 2`），整条消息最多 `5` 行；按钮 `label <= 80` 字符；动作按钮使用 `custom_id`，Link Button（`style: 5`）使用 `url` 且不带 `custom_id`。
+- **事件与按钮映射**（「需 `admin`」的按钮在所引用 Bot 绑定 `client` Key 时不渲染；领域层在点击时仍会重新鉴权）：
+
+| 卡片来源事件（`trigger_event`） | 动作按钮（`custom_id`） | Link Button | 需 `admin` |
+| --- | --- | --- | --- |
+| `question_opened`（协同板提问） | 每个 `question_options[i]` 一个按钮 `ahub:v1:ans:<msg_id>:<i>`（`style: 1`），外加「自定义回答」`ahub:v1:ansm:<msg_id>`（`style: 2`）；最多 `9` 个按钮，按每行 `5` 个折行 | 「在 Web 查看」 | 是 |
+| `needs_approval` | 「已审批，放行」`ahub:v1:res:<run_id>`（`style: 3`）、「取消任务」`ahub:v1:can:<run_id>`（`style: 4`） | 「打开远控」（`remote_control_url` 为合法 `http`/`https` 且长度 `<= 512`、不含未编码方括号或脱敏占位符时），否则回退「在 Web 查看」 | 否 |
+| `failed` | 「重试」`ahub:v1:rty:<run_id>`（`style: 1`） | 「在 Web 查看」 | 否 |
+| `interaction_needed`（原生活动） | 「标记已处理」`ahub:v1:ack:<evt_id>`（`style: 1`） | 「打开任务中心」 | 是 |
+| `done`、`cancelled`、`turn_summary`、`progress` | 无 | 「在 Web 查看」 | — |
+
+Link Button 的 `url` 为 `${HUB_PUBLIC_URL}${targetPath}`，`targetPath` 与 §4.4 一致（`/?run=<run_id>`、`/?pane=native&session=<session_key>&event=<evt_id>`、`/?workspace=inbox&source=board&id=<msg_id>`）；若拼接结果超过 Discord Link Button `512` 字符上限，原生活动卡片回退为 `${HUB_PUBLIC_URL}/?pane=native`，其余卡片回退为 `${HUB_PUBLIC_URL}`。
+
+- **响应处置**：
+
+| Discord 状态码 | 明细 `status` | 队列策略 |
+| --- | --- | --- |
+| `200` | `sent`，写入 `external_message_id = response.id` | `message.ack()` |
+| `429` | 重试期间保持 `queued` | 读取响应体 `retry_after`（秒，可为小数），`message.retry({ delaySeconds: min(43200, ceil(retry_after)) })`，计入 `5` 次重试上限 |
+| `5xx` / 网络超时 | 重试期间保持 `queued` | 指数退避重试，最多 `5` 次；耗尽置 `failed`（`DISCORD_DELIVERY_FAILED`） |
+| 其他 `4xx`（含 `401` / `403` / `404`） | `failed`（`DISCORD_DELIVERY_FAILED`） | **不重试**，`message.ack()` |
+
+结果同步写入 `notification_channels.last_sent_at` / `failure_count` / `last_error_code` / `last_error_message`，并按 §4.3 末段规则重算聚合状态与广播。
+
+#### `custom_id` v1 编码
+
+格式：`ahub:v1:<action>:<entity_id>[:<arg>]`，总长 `<= 100` 字符，完整正则见 [discord.schema.json](schemas/discord.schema.json) `#/$defs/DiscordCustomIdV1`。
+
+| `action` | 出现位置 | `entity_id` | `arg` |
+| --- | --- | --- | --- |
+| `ans` | 协同板提问卡片按钮 | `msg_<ulid>` | 选项下标 `0`–`7`（必填） |
+| `ansm` | 「自定义回答」按钮及其 Modal | `msg_<ulid>` | 无 |
+| `res` | 待审批卡片按钮 | `run_<ulid>` | 无 |
+| `can` | 待审批卡片按钮与取消确认按钮 | `run_<ulid>` | 无（打开确认）或 `confirm`（执行取消） |
+| `rty` | 失败卡片按钮 | `run_<ulid>` | 无 |
+| `ack` | 原生互动卡片按钮 | `evt_<ulid>` | 无 |
+| `run` | 派单确认按钮 | 发起 `run` 子命令的交互 ID（Snowflake） | `confirm`（必填） |
+| `runp` | 派单 Prompt 输入 Modal | 发起 `run` 子命令的交互 ID（Snowflake） | 无 |
+
+规则：
+
+- 协同板答复使用选项下标而非选项原文，避免超过 `100` 字符与注入。
+- `custom_id` 只是路由线索，不携带任何权限或身份信息；每次点击都重新执行 Bot 记录查询、白名单校验与领域鉴权。
+- 解析失败、版本不是 `v1`、`action` 未知或 `arg` 不符合上表，一律回复 `flags: 64`「卡片已失效」，不调用任何领域函数。
+
+#### 派单与取消确认卡片
+
+- **派单确认**：仅自己可见；Embed 字段为节点、工作区、Agent、模型与推理强度，描述为脱敏后的 Prompt 前 `300` 字符；唯一动作按钮「确认派发」`ahub:v1:run:<interaction_id>:confirm`（`style: 3`）。成功后编辑为「已派发」，展示 `run_id`、`thread_id` 与「在 Web 查看」Link Button。
+- **取消确认**：仅自己可见；Embed 展示节点、项目、状态与摘要，描述使用 [05-web-frontend-spec.md](05-web-frontend-spec.md) §6 的「危险操作：取消运行中任务」文案；唯一动作按钮「确认取消」`ahub:v1:can:<run_id>:confirm`（`style: 4`）。从频道卡片发起的取消在确认后只更新确认消息；原频道卡片保持不变，下次点击按过期卡片处理（RFC-0002 Q4 = B，不实施跨入口刷新）。
+
+#### 受控回执文案
+
+| 场景 | 文案（`flags: 64`，仅操作者可见） |
+| --- | --- |
+| 操作者不在白名单、缺少 `member` 或绑定 Key 已吊销（`DISCORD_USER_NOT_ALLOWED`） | 「当前 Discord 账号未授权」 |
+| `custom_id` 解析失败、版本不符，或派单草稿不存在、已过期、不属于当前操作者 | 「卡片已失效」 |
+| 命令名与 `command_name` 不一致 | 「命令未同步或已失效，请在 Web 重新同步命令」 |
+| 领域函数返回 `403 FORBIDDEN_SCOPE` | 「当前 Bot 绑定的 Key 无权执行此动作」 |
+| 领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND`（原卡片改写，移除动作按钮） | 「已由其他入口处理」 |
 
 ## 5. 标准错误码表
 
@@ -372,6 +594,10 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 | `RESULT_SCHEMA_MISMATCH` | `—`（任务 `error_code`） | 配置了 `result_schema` 的任务在 `done` 结算时未产出有效 JSON、超出 `64 KB` 限制或未通过 Schema 校验；任务原子落盘为 `failed` 并完整保留 `output_md` | 通过 `ahub result <run_id> --full --json` 排查原始输出与 `error_message`，修正后可执行 `ahub retry` |
 | `NODE_LEASE_EXPIRED` | `410` | 节点心跳租约超时未续期，任务已被回收标为失败 | 检查节点在线状态与本地工作区后决定是否重发 |
 | `INTERNAL_ERROR` | `500` | 服务端配置缺失（如未注入 `WEBHOOK_ENCRYPTION_KEY`）或加解密异常 | 检查 Worker Secret 与服务端日志并修复配置后重试 |
+| `DISCORD_NOT_CONFIGURED` | `503` | `WEBHOOK_ENCRYPTION_KEY` 缺失，Discord Bot 管理接口无法加密或解密 Bot Token | 为 Worker 注入 `WEBHOOK_ENCRYPTION_KEY` 后重试 |
+| `DISCORD_APP_VERIFY_FAILED` | `400` | 登记 Bot、轮换 Bot Token 或同步命令时调用 Discord 失败，或 `GET /applications/@me` 返回的 `id` / `verify_key` 与请求不符；`details` 只含 `http_status` 与不匹配字段名 | 在 Developer Portal 核对 Application ID、Public Key 与 Bot Token 后重试 |
+| `DISCORD_SIGNATURE_INVALID` | `401` | 交互入站验签失败、`X-Signature-Timestamp` 超出 `300` 秒窗口或格式非法，或载荷 `application_id` 与路径不一致；响应体不含细节 | 由 Discord 平台发起，调用方无需处理；持续出现时核对登记的 Public Key |
+| `DISCORD_USER_NOT_ALLOWED` | `—`（交互内 `flags: 64` 回执，HTTP 层返回 `200`） | 操作者不在该 Bot 白名单、交互缺少 `member`（非服务器上下文）或绑定 Key 已吊销；不产生任何 D1 写入 | 管理员在 Web「API Keys」调整该 Bot 的白名单或绑定 Key |
 
 ### 5.1 投递与 Web Push 诊断状态码
 
@@ -382,7 +608,7 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 | `VAPID_NOT_CONFIGURED` | `GET /api/v1/push/config`（`reason`） | 服务端尚未注入 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_JWK` / `VAPID_SUBJECT`，前端降级为页内提醒 |
 | `NODE_DEFAULT_CHANNEL_UNBOUND` | `native_events.notify_error` | 节点未绑定 `default_notify_key_id` 且无任何匹配 Web Push 订阅，`notify_status` 记为 `skipped` |
 | `DEFAULT_CHANNEL_INVALID_OR_REVOKED` | `native_events.notify_error` | 节点绑定的 `default_notify_key_id` 已吊销或无效，且无任何匹配 Web Push 订阅，`notify_status` 记为 `failed` |
-| `CHANNEL_UNBOUND_OR_REVOKED` | `notification_deliveries.error_code` | 异步投递消费期复核发现目标 `api_keys` 已吊销、解绑或无加密 Webhook（Fail-Closed） |
+| `CHANNEL_UNBOUND_OR_REVOKED` | `notification_deliveries.error_code` | 异步投递消费期复核发现目标 `api_keys` 已吊销、解绑或无加密 Webhook，或 `discord_transport = 'bot'` 渠道所引用的 Bot 已删除、已停用或绑定 Key 已吊销（Fail-Closed） |
 | `WEBHOOK_DELIVERY_FAILED` | `notification_deliveries.error_code` | Bot / Legacy Webhook 投递在退避重试耗尽后仍返回非 `2xx` 或超时 |
 | `SUBSCRIPTION_EXPIRED` | `notification_deliveries.error_code` | Push 网关返回 `404` / `410 Gone`，订阅已自动写入 `revoked_at` |
 | `PUSH_REJECTED_<status>` | `notification_deliveries.error_code` | Push 网关返回确定性客户端错误（如 `400`、`401`、`403`、`413`），不重试 |
@@ -391,4 +617,4 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 | `SUPERSEDED_BY_NEWER_TURN` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件在静默防抖窗内被同 `(node_id, agent, native_session_id)` 的更新事件覆盖消解，`status` 记为 `skipped` |
 | `SESSION_COOLDOWN_ACTIVE` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件命中同会话同通道冷却窗，已跳过外发（仍保留 Web 原生活动记录），`status` 记为 `skipped` |
 | `BARK_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Bark Server v2 投递被确定性拒绝（HTTP `4xx` 非 `429` 或 JSON `code >= 400`）或重试耗尽 |
-| `DISCORD_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Discord Webhook 投递被确定性拒绝（HTTP `4xx` 非 `429`）或重试耗尽 |
+| `DISCORD_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Discord Webhook 或 Bot 卡片投递被确定性拒绝（HTTP `4xx` 非 `429`）或重试耗尽 |

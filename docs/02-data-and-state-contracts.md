@@ -713,6 +713,117 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_channel_sent
 
 > 注：由于 SQLite 不支持原地修改 `nodes.default_notify_events_json` 列默认表达式，新节点在 `upsertNodeHello` 与 `ensureNodePlaceholder` 插入时必须由应用层显式写入 `JSON.stringify(DEFAULT_NODE_NOTIFY_EVENTS)`（4 项受控任务事件 `["run_needs_approval","run_failed","run_done","run_cancelled"]`）。
 
+### 1.7 增量迁移：`migrations/0012_discord_apps.sql`（RFC-0002 Discord Bot 指令台 Slice A–C）
+
+`0012` 落地 [RFC-0002](rfcs/RFC-0002-discord-interactions.md) 的 Bot 绑定身份、交互式卡片发送方式与 `run` 二次确认草稿。全部为新建表或 `ALTER TABLE ADD COLUMN`，不重建任何既有表，不改动 `notification_routes.channel_kind` 与 `notification_deliveries.channel_kind` 的 `CHECK` 约束（Bot 发送方式仍记为 `discord`）。
+
+```sql
+PRAGMA foreign_keys = ON;
+
+-- 1. Discord 应用（Bot）登记与 Key 绑定
+CREATE TABLE IF NOT EXISTS discord_apps (
+  application_id TEXT PRIMARY KEY,                  -- Discord Snowflake（17–20 位十进制）
+  name TEXT NOT NULL DEFAULT '',
+  key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  public_key TEXT NOT NULL,                         -- 64 位十六进制 Ed25519 公钥
+  bot_token_ciphertext TEXT NOT NULL,               -- AES-256-GCM（v1:iv:ct）
+  allowed_user_ids_json TEXT NOT NULL,              -- 非空 Snowflake 数组，应用层校验
+  command_name TEXT NOT NULL DEFAULT 'ahub',
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  last_used_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discord_apps_key
+  ON discord_apps (key_id);
+
+-- 2. Discord 渠道发送方式与引用的 Bot（新增列，无需重建表）
+ALTER TABLE notification_channels
+  ADD COLUMN discord_transport TEXT NOT NULL DEFAULT 'webhook'
+  CHECK (discord_transport IN ('webhook', 'bot'));
+
+ALTER TABLE notification_channels
+  ADD COLUMN discord_app_id TEXT
+  REFERENCES discord_apps(application_id) ON DELETE SET NULL;
+
+-- 3. 记录外部平台消息 ID，供卡片刷新使用
+ALTER TABLE notification_deliveries
+  ADD COLUMN external_message_id TEXT NOT NULL DEFAULT '';
+
+-- 4. run 子命令二次确认草稿（RFC-0002 Q3 = A；15 分钟有效，Cron 清理）
+CREATE TABLE IF NOT EXISTS discord_run_drafts (
+  interaction_id TEXT PRIMARY KEY,                  -- 发起 run 子命令的交互 ID（Snowflake）
+  application_id TEXT NOT NULL REFERENCES discord_apps(application_id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,                            -- 发起者 Discord 用户 ID，确认时必须一致
+  node_id TEXT NOT NULL,
+  workdir TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  model TEXT,
+  effort TEXT,
+  prompt TEXT NOT NULL DEFAULT '',                  -- '' 表示等待 Modal 录入
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discord_run_drafts_expires
+  ON discord_run_drafts (expires_at);
+```
+
+#### `discord_apps` 字段语义与写入校验
+
+| 字段 | 语义与约束 |
+| --- | --- |
+| `application_id` | Discord 应用 ID，主键，匹配 `^[0-9]{17,20}$`；同时是入站路径参数与出站渠道引用键 |
+| `name` | 显示名称；登记与轮换 Token 时以 `GET {DISCORD_API_BASE}/applications/@me` 返回的 `name` 写入，`PATCH` 可覆盖；`<= 100` 字符且禁止控制字符 |
+| `key_id` | 绑定的 `api_keys.id`；写入时必须指向未吊销的 `admin` 或 `client` Key，`node` Key 返回 `400 BAD_REQUEST`；删除 Key 级联删除本行 |
+| `public_key` | 应用 Public Key，匹配 `^[0-9a-f]{64}$`（入库前转小写）；公钥不是秘密，明文存储，只用于验签 |
+| `bot_token_ciphertext` | Bot Token 经 `WEBHOOK_ENCRYPTION_KEY` 以 `AES-256-GCM` 加密，格式与 `api_keys.notify_webhook_ciphertext` 相同（`v1:<iv_b64url>:<ct_b64url>`），明文为 `{ "bot_token": "<token>" }`；任何接口、日志与 WebSocket 帧均不回显 |
+| `allowed_user_ids_json` | 操作者白名单，JSON 字符串数组，`1..10` 项且不得重复，每项匹配 `^[0-9]{17,20}$`；**空数组拒绝写入**，不存在「空数组表示全部允许」的语义 |
+| `command_name` | 顶层 Slash Command 名称，默认 `ahub`，匹配 `^[a-z0-9_-]{1,32}$`；修改后需重新同步命令 |
+| `enabled` | `0` 时入站返回 `404`，引用它的 `bot` 渠道判定无效 |
+| `last_used_at` | 白名单与 Key 校验通过的非 `PING`、非自动补全交互完成分派时写入（在 `ctx.waitUntil` 中执行，写入失败只记日志） |
+
+Bot 有效性统一按以下谓词判定，入站鉴权、渠道有效性与投递消费端共用同一实现：
+
+```text
+discord_app_valid = discord_apps.enabled = 1
+                AND api_keys.revoked_at IS NULL
+                AND api_keys.scope IN ('admin', 'client')
+```
+
+吊销绑定 Key 时 `discord_apps` 行保留但立即失效；删除 Bot 时引用它的渠道 `discord_app_id` 被置为 `NULL`，渠道随即判定无效，绝不回退到其他 Bot 发送。
+
+#### `notification_channels` 与 `notification_deliveries` 新增列
+
+- `notification_channels.discord_transport`：仅对 `kind = 'discord'` 有意义，`kind = 'bark'` 恒为默认值 `'webhook'`。该列是 Discord 渠道密文形态的唯一判别依据，渠道创建后不可修改（切换发送方式须删除后重建）。
+- `notification_channels.discord_app_id`：`discord_transport = 'bot'` 时必填（创建与更新校验）并引用一条 `discord_apps`；`discord_transport = 'webhook'` 时恒为 `NULL`。运行期为 `NULL`（Bot 已删除）即判定渠道无效。
+- `config_ciphertext` 明文按 `discord_transport` 判别：`webhook` 为 `{ kind: "discord", webhook_url, username? }`（`0011` 存量行不含 `transport` 键，新行写入 `transport: "webhook"`）；`bot` 为 `{ kind: "discord", transport: "bot", channel_id }`，`channel_id` 为目标频道 Snowflake。解密后以列值而非密文中的 `transport` 键选择解析分支。
+- `bot` 渠道的 `target_host` 写入 `DISCORD_API_BASE` 的 `URL.host`（生产为 `discord.com`），`discord_username` 写入 `''`。
+- `notification_deliveries.external_message_id`：`bot` 渠道发送成功后写入 Discord 返回的 `message.id`；其余渠道与未成功的投递保持 `''`。该列仅供控制面内部使用（预留给 RFC-0002 Slice D 跨入口刷新卡片），**不进入 `NotificationDeliveryRecord` 对外结构**。
+
+#### `discord_run_drafts` 语义
+
+RFC-0002 Q3 裁决 `run` 必须先确认再派发。`custom_id` 最长 100 字符，无法携带节点、工作区与 Prompt；临时消息又只能回显脱敏 Prompt，无法原样回传。因此确认前的派单参数保存在 D1 草稿行中：
+
+- 主键 `interaction_id` 取发起 `run` 子命令的交互 ID，同时作为 `custom_id` 的 `entity_id` 与派单幂等键 `discord:<interaction_id>`，同一草稿重复确认只会生成一个 `Run`。
+- `expires_at = created_at + 15 分钟`，与 Discord 交互令牌有效期一致。确认时草稿不存在、已过期、`application_id` 与入站路径不一致或 `user_id` 与操作者不一致，一律回复「卡片已失效」，不派单。
+- `prompt` 长度上限 `4000` 字符（Modal 段落输入框上限），`''` 表示仍在等待 Modal 录入；确认时 `prompt = ''` 视为失效。
+- 草稿只做形状校验；节点权限、工作区解析、`agent` / `model` / `effort` 合法性在确认时由 `createRun` 权威校验。
+- 派单成功后删除草稿行；过期草稿由 Cron 清理（见 §5.4）。
+
+#### `AuthPrincipal.kind = "discord_app"`
+
+`AuthPrincipal.kind` 扩展为 `"access_jwt" | "bootstrap_admin" | "api_key" | "discord_app"`。`discord_app` 主体只由 `POST /api/v1/discord/interactions/:application_id` 在验签、白名单与 Key 有效性校验全部通过后构造，其余字段从绑定 Key 载入，与 `api_key` 主体完全一致：
+
+| 字段 | 取值 |
+| --- | --- |
+| `keyId` | `discord_apps.key_id` |
+| `scope` | 绑定 Key 的 `scope`（`admin` 或 `client`） |
+| `boundNodeId`、`allowedNodes`、`allowedBoardPrefixes`、`allowUnsandboxed`、`maxDepthLimit` | 绑定 Key 的对应字段 |
+
+凡是按 `kind` 分支的现有逻辑，`discord_app` 必须与 `api_key` 走同一分支；`requireScope`、`ensureNodeAllowedForClient`、`ensureRunAccessible` 与协同板前缀校验原样生效。Discord 派发的 `Run` 固定 `depth = 0`、`created_by_key_id = discord_apps.key_id`，并由服务端在调用方 `labels` 校验之后注入保留键 `ahub.source=discord` 与 `ahub.discord_app=<application_id>`（`ahub.*` 对外部调用方仍禁止传入）。
+
 ### 字段语义与容量边界
 
 - 所有时间字段统一使用 RFC 3339 UTC 字符串（精度至毫秒，例如 `2026-11-13T04:15:30.123Z`），确保按字典序比较与索引扫描结果一致。
@@ -870,6 +981,13 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 | `client` Key 发起的 `runs`（`depth = 0`） | 仅当显式传 `--notify` 时锁定发起方 `client` Key 自身 Webhook（`target = 'none'` 时不发 Bot 回调） | 仅向匹配 `node_filter_json` 的管理员订阅推送 `needs_approval` 与 `failed`（`done` / `cancelled` 绝不触发） | 匹配 `enabled = 1`、目标渠道有效、`node_id`、`project_match` 与 `run_<status>`（仅由管理员在控制面显式配置的规则触发，同一 `(channel_kind, channel_id)` 与发起方 Key Webhook 自动去重） |
 | 衍生子任务 `runs`（`depth >= 1`） | 禁止落入 `node_default` | 静默（不向管理员推送 Web Push，防止子任务通知风暴） | 静默（`depth >= 1` 子任务不触发 `notification_routes`，防止子任务通知风暴） |
 
+**Discord Bot 发送方式（`0012`）在路由矩阵中的位置**：`discord_transport = 'bot'` 的渠道仍是 `channel_kind = 'discord'` 的外部渠道，只出现在上表第 4 列，匹配规则、账本唯一键去重、静默防抖与冷却窗、`depth >= 1` 静默规则全部不变。差异只有两处：
+
+1. **渠道有效性**：除 `notification_channels.enabled = 1` 外，还要求 `discord_app_id IS NOT NULL` 且所引用 Bot 满足 §1.7 的 `discord_app_valid`；不校验绑定 Key 的 `allowed_nodes`（Key 权限约束卡片按钮的执行，不约束卡片的送达）。路由列表的 `channel_valid` 与投递消费端复核使用同一谓词；无效时入库期不生成投递行，消费期复核失败标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
+2. **发送载荷**：消费端以所引用 Bot 的 Token 调用 `POST {DISCORD_API_BASE}/channels/{channel_id}/messages` 发送带按钮的交互卡片（载荷见 [03-api-and-ws-protocol.md](03-api-and-ws-protocol.md) §4.5），成功后写入 `external_message_id`。
+
+卡片按钮的点击回到发送该卡片的 Bot 入站地址，并以该 Bot 的绑定 Key 鉴权。因此把只限 `admin` 的卡片（`board_question_opened`、`native_interaction_needed`）路由到绑定 `client` Key 的 Bot 时，卡片照常送达，但不渲染该 Key 无权执行的按钮。
+
 #### 非紧急原生通知的静默防抖与同会话冷却规则
 
 为消除终端连续短问答带来的逐轮外呼轰炸，控制面对非紧急原生事件（`turn_summary`、`progress`）实施双层节流，而「原生活动」时间线与 `/ws/stream` 仍保持 `0ms` 实时入库与广播：
@@ -889,6 +1007,7 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 1. **到期等待任务唤醒（`wakeDueWaitingRuns`）**：利用 `idx_runs_waiting_schedule` 扫描满足 `status = 'waiting' AND scheduled_at IS NOT NULL AND scheduled_at <= now` 的任务，验证其全部 `run_dependencies` 前置记录均已 `done` 后，以 CAS `WHERE id = ? AND status = 'waiting'` 推进为 `queued`，写入事件并按 `node_id` 合并调用 DO `hub.wake` 及广播 `run.updated`（定时精度为 `1 分钟` 级）。
 2. **留存清理**：按 `NATIVE_EVENTS_RETENTION_DAYS`（默认 `30` 天）分批（单次上限 `500` 条）滚动删除 `created_at < now - retentionDays` 的过期 `native_events` 与对应 `notification_deliveries`；按 `BOARD_EVENTS_RETENTION_DAYS`（默认 `90` 天）分批清理过期的 `board_events` 事件游标与关联已过期 `board_message` 投递行，**永久保留 `board_topics` 与 `board_messages` 实体**（`threads` / `runs` 保持现有留存策略不变）。
 3. **提问过期与状态自动恢复**：扫描 `board_messages` 中满足 `kind = 'question' AND question_state = 'open' AND question_expires_at IS NOT NULL AND question_expires_at < now` 的记录，CAS 置为 `question_state = 'expired'`、写入 `board_events`（`event_type = 'question.expired'`），并在该主题已无其余 `open` 提问且当前 `status = 'blocked'`、`previous_status != ''` 时恢复 `status = previous_status`（清空 `previous_status = ''`）并经 DO 广播 `board.topic_updated`。
+4. **Discord 派单草稿清理（`0012`）**：利用 `idx_discord_run_drafts_expires` 分批（单次上限 `500` 条）删除 `expires_at < now` 的 `discord_run_drafts` 行。
 
 ## 6. 跨机协同板状态机、提问联锁与频道权限契约
 

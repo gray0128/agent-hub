@@ -34,9 +34,9 @@ Plane 1 不调用真实大模型。测试套件构建一个极轻量的 Go 替�
 | `write_result_file` | 读取环境变量 `AHUB_RESULT_FILE` 并写入指定 `result` JSON、`raw_content` 非法文本或 `oversize_bytes`（`> 64 KB`） | 检验 Slice 3 临时结果文件路径注入、大小/格式校验、`RESULT_SCHEMA_MISMATCH` 保留 `output_md` 与进程退出/强杀后清理 |
 | `exit:<code>` | 以指定非零退出码（如 `1`、`137`）终止进程 | 检验异常退出码归因、`failed` 终态落库与 `workdir` 排他锁释放 |
 
-### 2.2 硬性不变量（Hard Invariants：`I-1` ~ `I-17`）
+### 2.2 硬性不变量（Hard Invariants：`I-1` ~ `I-21`）
 
-在本地真实 `workerd`（Miniflare D1 + DO SQLite）与真实 `ahub node serve` 进程组成的闭环上，注入网络丢包、断链与并发风暴后，系统必须无条件满足以下 `17` 条不变量（其中 `I-8` ~ `I-11` 为 Slice 1a 跨机协同板与双向问答不变量，`I-12` ~ `I-15` 为 Slice 2 `waiting` DAG、重试与协同回写不变量，`I-16` ~ `I-17` 为 Slice 3 标签与结构化结果不变量）：
+在本地真实 `workerd`（Miniflare D1 + DO SQLite）与真实 `ahub node serve` 进程组成的闭环上，注入网络丢包、断链与并发风暴后，系统必须无条件满足以下 `21` 条不变量（其中 `I-8` ~ `I-11` 为 Slice 1a 跨机协同板与双向问答不变量，`I-12` ~ `I-15` 为 Slice 2 `waiting` DAG、重试与协同回写不变量，`I-16` ~ `I-17` 为 Slice 3 标签与结构化结果不变量，`I-18` ~ `I-21` 为 RFC-0002 Discord Bot 指令台 Slice A–C 不变量）：
 
 | 编号 | 不变量名称 | 混沌注入方式 | 精确判定条件（Assertion） |
 | --- | --- | --- | --- |
@@ -57,6 +57,12 @@ Plane 1 不调用真实大模型。测试套件构建一个极轻量的 Go 替�
 | **I-15** | **终态 `board_topic_id` 自动回写零推送** | 创建绑定 `board_topic_id` 的任务，覆盖 `done` / `failed` / `cancelled`（含 Cron 租约过期）到达终态并重复回调 | 目标协同主题收到且仅收到 `1` 条脱敏 `kind = 'handoff'` 系统消息（`idempotency_key = "run-handoff:" + run_id`）及 `board.message_created` 广播，且该回写消息产生 `0` 条 `notification_deliveries` 行 |
 | **I-16** | **标签边界校验、`?label=k=v` 筛选与作用域隔离** | 传入 `17` 个标签、保留 `ahub.*` 键、恶意控制字符、`client` 跨 Key 查询 `?label=k=v` 与 `ahub.*` 查询 | `> 16` 对或用户传入 `ahub.*` 或控制字符返回 `400 BAD_REQUEST`；`GET /api/v1/runs?label=k=v` 通过 `json_each` 精确匹配并返回 `client` 自身可见范围（零跨 Key 泄漏） |
 | **I-17** | **结构化产物边界、`AHUB_RESULT_FILE` 清理与 `output_md` 保留** | 在真实 `workerd` + `ahub node serve` 上分别注入 `> 16 KB` Schema、合法/非法/`> 64 KB`/缺失 `AHUB_RESULT_FILE`、内含密钥的 `result` 与执行中 `hub.abort` | `> 16 KB` 或含禁止关键字的 `result_schema` 返回 `400 BAD_REQUEST`；子进程环境不含 `AHUB_TOKEN`；不匹配/超限/缺失文件结算 `failed (RESULT_SCHEMA_MISMATCH)` 且**完整保留 `output_md` 与 `output_bytes`**；合法结果先脱敏后落库；无论正常退出、`exit:1`、超时或 `hub.abort`，临时目录与 `AHUB_RESULT_FILE` 均被彻底删除 |
+| **I-18** | **Discord 入站 Fail-Closed** | 对 `POST /api/v1/discord/interactions/:application_id` 注入：错误私钥签名、篡改请求体、`X-Signature-Timestamp` 偏移 `301` 秒、路径与载荷 `application_id` 不一致、未登记或已停用应用、白名单外用户、绑定 Key 已吊销；另以空 `allowed_user_ids` 调用 `POST /api/v1/discord/apps` | 前四类返回 `401 DISCORD_SIGNATURE_INVALID`，未登记或停用返回 `404`；白名单外用户与吊销 Key 返回 `200` + `type 4` + `flags: 64`；空白名单登记返回 `400 BAD_REQUEST` 且零落库；全部拒绝路径产生 `0` 次 D1 写入与 `0` 次领域函数调用；合法签名 `PING` 返回 `{ "type": 1 }` |
+| **I-19** | **Discord 派单血统、幂等与多 Bot 权限隔离** | 两个 Bot 分别绑定 `admin` Key 与仅允许 `macmini` 的 `client` Key；对同一派单草稿并发点击「确认派发」`3` 次；`client` Bot 向未授权节点派单；`client` Bot 点击另一 Bot 所派任务的取消按钮 | 每个草稿只生成 `1` 个 `Run`（`idempotency_key = "discord:<interaction_id>"`），且 `depth = 0`、`created_by_key_id` 为该 Bot 绑定 Key、`labels` 含 `ahub.source=discord` 与 `ahub.discord_app=<application_id>`；越权节点与跨 Key 取消返回 `403 FORBIDDEN_SCOPE` 对应回执且零写入；两个 Bot 的权限互不串用 |
+| **I-20** | **Bot 卡片投递隔离与上游限流** | 本地 Mock Discord REST（经 `wrangler --var DISCORD_API_BASE:<mock>` 注入）依次返回 `429 { retry_after: 1.5 }` 与 `200`；随后停用 Bot、删除 Bot、吊销绑定 Key 后再次触发同一路由 | 首次投递按 `delaySeconds = 2` 重试后 `sent` 并写入 `external_message_id`；Mock 收到的请求路径为 `/channels/<channel_id>/messages`、`Authorization: Bot <token>`、`components` 结构与 03 §4.5 映射一致、`allowed_mentions.parse` 为 `[]`；`client` Key Bot 收到的提问卡片不含 `ans` / `ansm` 按钮；Bot 停用、删除或 Key 吊销后 Mock 收到 `0` 次发送请求，且不生成投递行或投递行为 `failed (CHANNEL_UNBOUND_OR_REVOKED)` |
+| **I-21** | **过期卡片零重复副作用** | 协同板提问先在 Web 作答，再点击 Discord 卡片选项按钮；失败任务先经 Web 重试，再点击 Discord「重试」；对 `custom_id` 注入 `ahub:v2:...`、越界选项下标与伪造 `entity_id` | 原卡片被 `PATCH` 为「已由其他入口处理」且移除动作按钮；`answer` 消息与替代 `Run` 均不新增；非法 `custom_id` 回复「卡片已失效」且零领域调用 |
+
+`I-18` ~ `I-21` 的测试夹具约束：Ed25519 测试密钥对一律在测试内以 `crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])` 生成并导出 `raw` 公钥作为 `public_key`；Bot Token、Application ID、频道 ID 与用户 ID 使用明显的占位值（如 `100000000000000001`），不提交任何真实 Discord 凭据或 ID。Mock Discord REST 提供 `GET /applications/@me`、`PUT /applications/:id/commands`、`POST /channels/:id/messages` 与 `PATCH|POST /webhooks/:id/:token[/messages/@original]`，记录收到的请求供断言路径、`Authorization` 头与组件结构。Go 侧 `evals/substrate/discord_invariants_test.go` 以 `crypto/ed25519.GenerateKey(rand.Reader)` 生成测试密钥对，在真实本地 Worker 上覆盖 `I-18`（签名 `PING`、未签名与伪造签名、白名单拒绝、空白名单登记）与 `I-19`（确认派单的血统、标签与并发幂等）；`I-18` ~ `I-21` 的完整断言及 `MG-8` ~ `MG-13` 由 Worker 单测 `apps/hub-worker/src/discord.test.mjs`（本地 Mock Discord REST）覆盖。
 
 ### 2.3 轻量形式化模型检验（`evals/formal/RunLifecycle.tla`）
 
@@ -120,13 +126,14 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 
 ### 4.2 `L2` 真实浏览器 CDP 运行时等价与高压检验（零 Token）
 
-禁止只跑单元测试或 `vite build` 就宣称前端完成。`L2` 在本地 `workerd` + `ahub-fakeagent` 上启动真实无头 Chromium（CDP），验证以下五项运行时硬指标（含 Slice 1b `@dnd-kit` 4 列看板拖拽、移动端分段胶囊降级、跨频道「近期动态」与 `J`/`K`/`1`–`4`/`Enter`/`Esc` 快捷键 CDP 断言）：
+禁止只跑单元测试或 `vite build` 就宣称前端完成。`L2` 在本地 `workerd` + `ahub-fakeagent` 上启动真实无头 Chromium（CDP），验证以下六项运行时硬指标（含 Slice 1b `@dnd-kit` 4 列看板拖拽、移动端分段胶囊降级、跨频道「近期动态」与 `J`/`K`/`1`–`4`/`Enter`/`Esc` 快捷键 CDP 断言）：
 
 1. **UI 与 D1 状态 100% 等价（含存量「执行台」零回归）**：校验顶栏三工作区切换（`协同板` 默认 / `待决收件箱` / `执行台`）；在「执行台」保留既有全部 `data-testid` 与右栏 5-Tab 严格 DOM 顺序下模拟完整核心路径（选择在线节点与工作区 -> `Enter` 发送任务 -> 实时接收流式输出 -> `@dnd-kit` 拖拽重排两条 `queued` 任务 -> 强断 WebSocket 再自动重连 -> 点击「级联终止」），每一步比对 DOM 呈现文本/顺序与 D1 API 真实快照完全一致，且浏览器 `console.error` 与未捕获异常数 `== 0`。
 2. **协同板、待决收件箱与 Slice 2/3 执行台渲染等价（Phase 4c & Phase 4d）**：在「协同板」验证左栏频道树计数、时间线消息（含受控任务自动回写的 `[run]` 摘要点击直跳「执行台」目标 `Run`）、右栏最新 `handoff` 交接快照、`关联受控 Runs` 列表与 `admin` 一键作答；在「执行台」验证 Phase 4c（`waiting` 徽标与 `blocked_reason` 提示、Tab 3 `lineage` DAG 依赖展示及失败任务「重试任务」操作）与 Phase 4d（`labels` 标签芯片渲染与 `?label=k=v` 筛选结果与 D1 一致、结构化 `result` JSON 视图展示、以及 `RESULT_SCHEMA_MISMATCH` 错误横幅展示且仍保持下方 `output_md` 完整可见）；在「待决收件箱」验证跨三域（协同板 `open` 提问 + 受控 `needs_approval` + 原生 `open` 互动）聚合计数与操作同步；同时验证 `client` Scope 登录下网络层 `403` 数为 `0`。
 3. **高频流式内存与缓冲上限压测**：通过 `emit_ndjson:2000:5` 在 10 秒内向前端单会话连续注入 `2,000` 条实时事件，断言 `zustand` 活跃事件环形缓冲长度严格被钳制在 `<= 500` 条、滚动列表无明显掉帧、JS Heap 在任务结束并切换会话后不持续单调增长。
 4. **数值排版零抖动（`CLS == 0`）**：流式刷新耗时计时器与并发数期间，测量累计布局偏移 `Cumulative Layout Shift == 0`。
 5. **移动端响应式、触控热区与吸底问答条**：在 `360×780` 与 `390×844` 移动视口下验证左/右栏切换为 `Sheet` 抽屉、协同板与待决收件箱单列栈式及吸底 `--safe-bottom` 问答操作条正常可见、文档横向溢出 `document.documentElement.scrollWidth <= window.innerWidth`，且主要操作按钮边界矩形尺寸 `>= 44×44 px`。
+6. **Discord Bot 管理、渠道表单与卡片动作（Phase 4e，RFC-0002 Slice A–C）**：以本地 Mock Discord REST（经 `wrangler --var DISCORD_API_BASE` 注入）完成「API Keys -> 添加 Discord Bot」登记，断言 Bot 列表行（名称、绑定 Key、有效性、`interactions_url` 复制内容）与 `GET /api/v1/discord/apps` 一致、页面 DOM 与接口 JSON 均不出现 Bot Token；「同步命令」显示的命令数与 Mock 记录一致（`integration_types` 与 `contexts` 均为 `[0]`）；「外部渠道」切换 `discord_transport = bot` 后新建渠道并与 `GET /api/v1/notify-channels` 一致；`client` Key Bot 作为提问路由目标时显示权限提示。随后对命中路由的原生 `interaction_needed` 断言 Mock 收到带 `ahub:v1:ack:<event_id>` 按钮的卡片且 D1 写入 `external_message_id`；在 eval 内用 `crypto.subtle.generateKey("Ed25519")` 生成的密钥对签名按钮交互并投递到真实本地 Worker：伪造签名返回 `401`，合法签名返回 `type 6`，原生事件在 UI 与 D1 均变为已确认，原卡片经 `PATCH .../messages/@original` 移除动作按钮；最后经 UI 删除 Bot，引用它的渠道显示「渠道已停用/失效」。
 
 ### 4.3 `L3` 独立上下文盲审视觉挑刺（Fresh-Context Blind Visual Critic）
 
@@ -162,6 +169,12 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 | **I-15 终态协同回写** | 临时跳过 `postSystemRunHandoffToBoard` 或允许回写消息入队 `NOTIFY_QUEUE` | 协同主题缺失 `handoff` 消息或出现多余投递行，`I-15` 立即报错标红 |
 | **MG-6（Slice 3 标签/结构化产物/文件清理）** | 临时放行 `ahub.*` 标签、在 `RESULT_SCHEMA_MISMATCH` 时清空 `output_md`，或跳过 `os.RemoveAll` 清理 `AHUB_RESULT_FILE` | `I-16`、`I-17` 与 `E-15` 立即报错标红 |
 | **MG-7（Slice 2/3 Web 前端门禁）** | 在 `task-store` 省略 `waiting` 的 `runStatusRank` 优先级、隐藏 Retry/`[run]` 跳转/结构化 `result` 视图，或注入 `transition-all` | Plane 3 `L1`（`lint-hygiene.mjs`）或 `L2`（`cdp-runtime-eval.mjs` Phase 4c/4d）立即报错标红 |
+| **MG-8（Discord 跳过验签）** | 临时让入站流水线跳过 `crypto.subtle.verify`（或恒返回 `true`） | 错误私钥与篡改请求体用例不再返回 `401`，Worker 单测与 `I-18` 立即失败 |
+| **MG-9（Discord 跳过白名单）** | 临时删除步骤 8 的 `allowed_user_ids` 成员校验 | 白名单外用户触发领域写入，`I-18` 立即失败 |
+| **MG-10（Discord 空白名单放行）** | 临时允许 `allowed_user_ids = []` 登记，并把空数组解释为全部允许 | 空白名单登记不再返回 `400` 且任意用户可执行动作，`I-18` 立即失败 |
+| **MG-11（Discord 应用 ID 不一致放行）** | 临时删除步骤 6 的载荷 `application_id` 与路径一致性比较 | 以 A 应用私钥签名、载荷 `application_id` 为 B 的请求不再返回 `401`，`I-18` 立即失败 |
+| **MG-12（Discord 派单幂等与卡片隔离）** | 临时把派单 `idempotency_key` 改为确认点击的交互 ID，或跳过消费端 `bot` 渠道有效性复核 | 并发确认生成多个 `Run`（`I-19`），或 Bot 删除后 Mock 仍收到发送请求（`I-20`），立即失败 |
+| **MG-13（Discord 过期卡片）** | 临时把领域 `409` / `404` 当作普通错误回执而不改写原卡片，或在 `rty` 前跳过替代任务存在性检查 | 原卡片保留动作按钮或生成第二个替代 `Run`，`I-21` 立即失败 |
 
 ### 5.2 `evals/` 目录结构蓝图
 
@@ -170,9 +183,9 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 ```text
 evals/
 ├── substrate/
-│   ├── validate-schemas.mjs          # 6 份 Draft 2020-12 Schema（含 plan-create 与 board）正反例校验
+│   ├── validate-schemas.mjs          # 7 份 Draft 2020-12 Schema（含 plan-create、board 与 discord）正反例校验
 │   ├── fakeagent/                    # Go 故障注入替身 ahub-fakeagent
-│   └── invariants_test.go            # 本地 workerd + ahub node serve 的 I-1~I-17 混沌套件
+│   └── invariants_test.go            # 本地 workerd + ahub node serve 的 I-1~I-21 混沌套件（I-18~I-21 内含 Mock Discord REST）
 ├── formal/
 │   └── RunLifecycle.tla              # D1 + DO + Cron 状态机 TLA+ 模型检验规格
 ├── agent-cli/

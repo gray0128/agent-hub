@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ahub.bobocai.win/schemas/discord.schema.json",
+  "title": "DiscordContract",
+  "description": "Strict Draft 2020-12 contract schemas for the Discord Bot console (RFC-0002 Slice A-C): bot registration admin APIs, Discord notification channel requests, and custom_id v1 encoding.",
+  "$defs": {
+    "Snowflake": {
+      "type": "string",
+      "pattern": "^[0-9]{17,20}$",
+      "description": "Discord Snowflake ID (17-20 decimal digits)."
+    },
+    "ApplicationPublicKey": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "Discord application Ed25519 public key, 64 hex characters. Stored lower-cased."
+    },
+    "BotToken": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[\\x21-\\x7E]+$",
+      "description": "Discord Bot token. Write-only: never returned by any API."
+    },
+    "AllowedUserIds": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/Snowflake" },
+      "description": "Operator whitelist. Must be non-empty; there is no 'empty means everyone' semantic."
+    },
+    "CommandName": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,32}$"
+    },
+    "KeyId": {
+      "type": "string",
+      "pattern": "^key_[A-Za-z0-9]{8,64}$"
+    },
+    "DisplayName": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
+    },
+    "DiscordAppCreateRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["application_id", "public_key", "bot_token", "key_id", "allowed_user_ids"],
+      "properties": {
+        "application_id": { "$ref": "#/$defs/Snowflake" },
+        "public_key": { "$ref": "#/$defs/ApplicationPublicKey" },
+        "bot_token": { "$ref": "#/$defs/BotToken" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "allowed_user_ids": { "$ref": "#/$defs/AllowedUserIds" },
+        "command_name": { "$ref": "#/$defs/CommandName" }
+      }
+    },
+    "DiscordAppPatchRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "bot_token": { "$ref": "#/$defs/BotToken" },
+        "allowed_user_ids": { "$ref": "#/$defs/AllowedUserIds" },
+        "command_name": { "$ref": "#/$defs/CommandName" },
+        "enabled": { "type": "boolean" },
+        "name": { "$ref": "#/$defs/DisplayName" }
+      }
+    },
+    "DiscordAppRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "application_id",
+        "name",
+        "key_id",
+        "key_name",
+        "key_scope",
+        "allowed_user_ids",
+        "command_name",
+        "enabled",
+        "valid",
+        "interactions_url",
+        "last_used_at",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "application_id": { "$ref": "#/$defs/Snowflake" },
+        "name": { "$ref": "#/$defs/DisplayName" },
+        "key_id": { "$ref": "#/$defs/KeyId" },
+        "key_name": { "type": "string" },
+        "key_scope": { "type": "string", "enum": ["admin", "client"] },
+        "allowed_user_ids": { "$ref": "#/$defs/AllowedUserIds" },
+        "command_name": { "$ref": "#/$defs/CommandName" },
+        "enabled": { "type": "boolean" },
+        "valid": { "type": "boolean" },
+        "interactions_url": {
+          "type": "string",
+          "pattern": "^https?://[^/]+/api/v1/discord/interactions/[0-9]{17,20}$"
+        },
+        "last_used_at": { "type": ["string", "null"], "format": "date-time" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "DiscordChannelCreateRequest": {
+      "description": "POST /api/v1/notify-channels body when kind = discord. discord_transport selects exactly one credential shape.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "name", "webhook_url"],
+          "properties": {
+            "kind": { "const": "discord" },
+            "discord_transport": { "const": "webhook" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "webhook_url": { "type": "string", "minLength": 1, "maxLength": 2048 },
+            "username": { "type": "string", "maxLength": 80 },
+            "enabled": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "discord_transport", "name", "discord_app_id", "channel_id"],
+          "properties": {
+            "kind": { "const": "discord" },
+            "discord_transport": { "const": "bot" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "discord_app_id": { "$ref": "#/$defs/Snowflake" },
+            "channel_id": { "$ref": "#/$defs/Snowflake" },
+            "enabled": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "DiscordCustomIdV1": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^ahub:v1:(?:ans:msg_[A-Za-z0-9]+:[0-7]|ansm:msg_[A-Za-z0-9]+|res:run_[A-Za-z0-9]+|can:run_[A-Za-z0-9]+(?::confirm)?|rty:run_[A-Za-z0-9]+|ack:evt_[A-Za-z0-9]+|run:[0-9]{17,20}:confirm|runp:[0-9]{17,20})$",
+      "description": "Component and modal custom_id. Routing hint only; carries no identity or permission."
+    }
+  }
+}

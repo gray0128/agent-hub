@@ -147,9 +147,23 @@
    - **Tab 5（`deliveries` / `:nth-of-type(5)`，必须为第 5 个标签页）投递明细**：依据当前聚焦对象（受控 `Run` 调 `GET /api/v1/runs/:id/deliveries`，或原生事件调 `GET /api/v1/native-events/:id`；**仅限 `authScope === "admin"` 请求**）展示 `deliveries_summary`（`tabular-nums`）与逐渠道 `NotificationDeliveryRecord` 明细行（`channel_label`、`channel_kind`、脱敏 `target_host`、`route_mode`、`status`、`http_status`、`attempts`、`error_code`、`error_message`、`sent_at`），对 `status === "skipped"` 明细以中性灰字展示跳过原因（如 `SUPERSEDED_BY_NEWER_TURN`、`SESSION_COOLDOWN_ACTIVE`），并对 `status === "failed"`（「重推此通道」）与 `status === "skipped"`（「立即推送此通道」）的行提供单通道推送按钮（分别调用 `POST /api/v1/native-events/:id/redeliver` 或 `POST /api/v1/runs/:id/redeliver`，仅传入 `{ delivery_id }`）。
    - **顶栏「通知渠道」弹窗（`BrowserNotifyDialog.tsx`）**：由顶栏按钮（`data-testid="open-browser-notify-btn"`，紧邻 `互动 N` 胶囊；`authScope !== "admin"` 时隐藏）触发，采用 3 个标签页组织全部管理员通知配置：
      1. **浏览器 Web Push**：展示当前浏览器三态健康度（`Web Push 已激活（离线可达）` / `仅页内提醒（未配置 VAPID 或 iOS 未添加主屏幕）` / `浏览器权限已拒绝（附恢复指引）`）；支持仅在用户点击手势内发起 `Notification.requestPermission()` -> `navigator.serviceWorker.register('/sw.js')` -> `pushManager.subscribe()` -> `POST /api/v1/push-subscriptions`（经 `apiClient`），新订阅默认勾选 `["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`（其中 `board_question_opened` 显示为「协同板阻塞提问」），并提供按设备勾选 `native_turn_summary`、`native_progress`、`run_done`、`run_cancelled` 与 `node_filter`，以及全部已注册设备列表（`enabled` 开关、重命名、「发送测试通知」回显 HTTP 状态码、解绑吊销）。
-     2. **外部渠道（Bark · Discord）**：管理自建 Bark Server v2 与 Discord Incoming Webhook 渠道（`GET/POST/PATCH/DELETE /api/v1/notify-channels` 及 `POST /api/v1/notify-channels/:id/test`），列表脱敏展示类型、名称、`target_host`、启停开关、最近送达与错误诊断，支持新建、轮换密钥、测试发送回显 HTTP 状态码及级联删除提示。
-     3. **设备 + 项目路由规则**：管理按 `node_id`（空为任意设备）+ `project_match`（空为任意项目，支持短名、工作区键或路径前缀）+ `event_filter` 定向路由至 Bark、Discord 或已配置 Bot Webhook Key 的规则（`GET/POST/PATCH/DELETE /api/v1/notify-routes`），支持按规则独立启停与编辑。
+     2. **外部渠道（Bark · Discord）**：管理自建 Bark Server v2 与 Discord 渠道（`GET/POST/PATCH/DELETE /api/v1/notify-channels` 及 `POST /api/v1/notify-channels/:id/test`），列表脱敏展示类型、名称、`target_host`、启停开关、最近送达与错误诊断，支持新建、轮换密钥、测试发送回显 HTTP 状态码及级联删除提示。Discord 表单（`ExternalChannelsPanel.tsx`）增加「发送方式」分段选择（`discord_transport`：`webhook` 显示为「Webhook（只读通知）」、`bot` 显示为「Bot（交互卡片）」，默认 `webhook`）：
+        - `webhook`：沿用「Webhook URL」与「显示名」输入。
+        - `bot`：显示「发送 Bot」`<Select>`（选项来自 `GET /api/v1/discord/apps`，标签为 Bot `name` 与绑定 Key 名称，`valid === false` 的 Bot 标注「已失效」且不可选）与「频道 ID」输入（`inputMode="numeric"`，前端按 `^[0-9]{17,20}$` 即时提示格式，最终以服务端 `400` 为准）；没有已登记 Bot 时以说明文字指向「API Keys -> 添加 Discord Bot」，不渲染空下拉。
+        - 编辑已有渠道时「发送方式」只读（服务端禁止修改 `discord_transport`）；`bot` 渠道的频道 ID 输入留空表示保持不变。
+        - 列表行对 `bot` 渠道展示 `Bot: <discord_app_name>` 徽标；`discord_app_id === null` 或所引用 Bot 失效时展示「渠道已停用/失效」。
+     3. **设备 + 项目路由规则**：管理按 `node_id`（空为任意设备）+ `project_match`（空为任意项目，支持短名、工作区键或路径前缀）+ `event_filter` 定向路由至 Bark、Discord 或已配置 Bot Webhook Key 的规则（`GET/POST/PATCH/DELETE /api/v1/notify-routes`），支持按规则独立启停与编辑。当目标渠道为 `discord_transport = "bot"` 且所引用 Bot 的 `key_scope === "client"`，同时 `event_filter` 包含 `board_question_opened` 或 `native_interaction_needed` 时，在事件勾选区下方以中性提示文字（不阻止保存）显示「目标 Bot 的 Key 无权执行此类动作，卡片将只包含查看链接」（`NotifyRoutesPanel.tsx`，数据来自同一份 `GET /api/v1/discord/apps` 结果）。
    - **顶栏「凭证与接入」弹窗（`KeysDialog` / `OnboardingDialog`）**：仅当当前用户具备 `admin` 权限（`authScope === "admin"`）时才调用 `GET /api/v1/keys` 并支持签发与编辑 `api_keys`（选 `client`、`node` 或 `admin` Scope）；其中 `client` Key 支持多选或留空设置「允许调度节点（`allowed_nodes`）」、设置「允许访问的协同板频道前缀（`allowed_board_prefixes`，默认空数组拒绝协同板读写）」以及配置该 Bot 专属的「Webhook URL」与「Webhook Key」（支持 `1 Node <-> 1 Bot`、`N Nodes -> 1 Bot` 与 `M Bots <-> N Nodes` 组合映射，列表中脱敏展示已绑定节点列表、频道前缀与 `Webhook: <host>` 徽标并支持在线编辑）；弹窗同时提供「节点接入（`node`）」与「Bot / 纯调用端接入（`client`）」自举提示词（后者要求 Bot 仅作只读转达 `ahub_native_event` 的 `event_kind`、`title`、`summary` 与 `action_required: "notify_user_only"`，严禁将原生事件视为自动审批放行或自动回复指令）；任何已保存 Key 视图与弹窗提示词均**严禁**暴露 Webhook URL 路径或 Bearer Key 原文。
+   - **「凭证与接入」弹窗中的 Discord Bot 管理（`KeysDialog`，RFC-0002 Slice A–C）**：仅 `authScope === "admin"` 时渲染并请求 `GET /api/v1/discord/apps`（全部请求经 `src/lib/api-client.ts`，零新增 npm 依赖）。
+     - **入口**：每个未吊销的 `admin` 或 `client` Key 行提供「添加 Discord Bot」按钮（`node` Key 不显示）。点击后在弹窗内展开登记表单，`key_id` 预填为该 Key：「Application ID」「Public Key」「Bot Token」（`type="password"`，`autoComplete="off"`）、「允许操作的 Discord 用户 ID」（每行一个，至少 1 项、最多 10 项）与「命令名」（默认 `ahub`）。提交调用 `POST /api/v1/discord/apps`；`400 DISCORD_APP_VERIFY_FAILED` 时在表单内展示「Discord 校验失败，请核对 Application ID、Public Key 与 Bot Token」，`503 DISCORD_NOT_CONFIGURED` 时展示「服务端未配置加密密钥，暂不能登记 Bot」。提交成功或关闭表单后立即清空 Bot Token 输入。
+     - **Bot 列表**：在 Key 列表下方以平铺行列出全部 Bot（不使用卡片嵌套卡片），每行展示 `name`、绑定 Key 名称与 Scope 徽标、白名单人数、`command_name`、有效性（`valid === false` 显示「已失效」，原因为 Bot 停用或 Key 已吊销）与 `last_used_at`（`tabular-nums`）。每行提供：
+       1. 「复制入站地址」：复制 `interactions_url`（复用 `CopyButton`），旁注「填入 Developer Portal 的 Interactions Endpoint URL」。
+       2. 「同步命令」：调用 `POST /api/v1/discord/apps/:application_id/commands/sync`，成功后行内显示「已同步 N 条命令」（`N` 使用 `tabular-nums`），失败展示 `error.code`。
+       3. 启停开关：`PATCH { enabled }`。
+       4. 「编辑白名单」：行内多行输入，保存时 `PATCH { allowed_user_ids }`，空列表禁用保存按钮。
+       5. 「轮换 Token」：行内密码输入，保存时 `PATCH { bot_token }`，成功后清空输入。
+       6. 「删除」：二次确认文案见 §6「危险操作：删除 Discord Bot」，确认后 `DELETE`，并提示返回的 `invalidated_channels_count`。
+     - 任何视图、提示与复制内容均**严禁**出现 Bot Token；Public Key 只在登记表单中输入，列表不展示。
 
 ### 3.2 移动端响应式降级（`< 768px`）
 
@@ -367,7 +381,7 @@ export interface BoardState {
 ### 无本地 Token 时的 Cloudflare Access 会话探测与 `client` Scope 隔离
 
 - 页面加载时即使 `localStorage` 中不存在 `ahub-token`，工作台也必须主动发起同源会话探测（`GET /api/v1/auth/me` 配合初始 REST 拉取，`credentials: "same-origin"`），以无缝激活 Cloudflare Access 登录态（同源 `CF_Authorization` Cookie）并建立 `/ws/stream` 连接；`GET /api/v1/auth/me` 同时回填 `authKind` 与 `authScope`（`principal.scope`）。
-- **严格 `admin` Scope 门禁**：仅当 `authScope === "admin"` 时连接全局无参 `/ws/stream` 并发起 `GET /api/v1/keys`、`GET /api/v1/native-events`、`GET /api/v1/push/config`、`GET /api/v1/push-subscriptions`、`GET /api/v1/notify-channels`、`GET /api/v1/notify-routes` 与 `GET /api/v1/runs/:id/deliveries`；当 `authScope === "client"` 时，前端保持不建立全局 `/ws/stream`（仅在订阅单主题或单任务时按需使用 `?topic_id=` / `?run_id=`）、正常加载授权前缀内的协同板与 `runs` 待审批收件箱、隐藏原生活动与通知渠道入口，且**零触发上述管理员请求（控制台与网络层零 `403` / 零报错）**。
+- **严格 `admin` Scope 门禁**：仅当 `authScope === "admin"` 时连接全局无参 `/ws/stream` 并发起 `GET /api/v1/keys`、`GET /api/v1/native-events`、`GET /api/v1/push/config`、`GET /api/v1/push-subscriptions`、`GET /api/v1/notify-channels`、`GET /api/v1/notify-routes`、`GET /api/v1/discord/apps` 与 `GET /api/v1/runs/:id/deliveries`；当 `authScope === "client"` 时，前端保持不建立全局 `/ws/stream`（仅在订阅单主题或单任务时按需使用 `?topic_id=` / `?run_id=`）、正常加载授权前缀内的协同板与 `runs` 待审批收件箱、隐藏原生活动与通知渠道入口，且**零触发上述管理员请求（控制台与网络层零 `403` / 零报错）**。
 - 仅当后端明确返回 `401 UNAUTHORIZED` 时，将 `authStatus` 置为 `"unauthenticated"`、停止 WebSocket 自动重连循环，并提示用户在「接入节点 -> Token 登录」配置访问 Token。
 
 ### 增量同步与断线补偿规则
@@ -398,6 +412,7 @@ export interface BoardState {
 | 空状态：待决收件箱全清空 | 「当前没有待确认或待审批的阻塞事项。」 |
 | 移动端吸底问答确认提示 | 「提交答复后将立即唤醒等待中的本地或远端会话。」 |
 | 危险操作：吊销凭证 | 「确认吊销此凭证？吊销立即生效；若该凭证属于在线节点，对应节点连接将被立即断开。」 |
+| 危险操作：删除 Discord Bot | 「确认删除此 Discord Bot？删除后其入站地址立即返回 404，引用它的 Discord 渠道将转为失效。」 |
 | 看板未选单频道拖拽引导 | 「当前处于跨频道聚合视图，看板拖拽仅在单个频道内启用。请先从左侧频道树或下方按钮切换至单个频道。」 |
 | 等待前置依赖（`DEPENDENCY_PENDING`） | 「等待前置任务完成后自动入队。」 |
 | 等待定时唤醒（`SCHEDULED`） | 「等待定时时间到达后自动唤醒。」 |

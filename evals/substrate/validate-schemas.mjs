@@ -15,6 +15,7 @@ const files = [
   "run-record.schema.json",
   "native-event.schema.json",
   "board.schema.json",
+  "discord.schema.json",
   "ws-frames.schema.json"
 ];
 const validators = {};
@@ -2680,8 +2681,156 @@ const cases = [
         updated_at: "2026-11-22T12:00:05.000Z"
       }
     }
-  }
+  },
+  ...discordCases()
 ];
+
+function discordCases() {
+  const appId = "100000000000000001";
+  const userId = "100000000000000002";
+  const channelId = "100000000000000003";
+  const publicKey = "a".repeat(64);
+  const botToken = "placeholder.bot.token";
+  const ulid = "01JABCDEF123456789";
+  const delivery = {
+    id: "dlv_01JABCDEF123456795",
+    source_kind: "board_message",
+    source_id: `msg_${ulid}`,
+    trigger_event: "question_opened",
+    node_id: "board",
+    channel_kind: "discord",
+    channel_id: "chn_01JABCDEF123456796",
+    channel_label: "Ops Discord Bot",
+    target_host: "discord.com",
+    route_mode: "rule",
+    status: "sent",
+    attempts: 1,
+    http_status: 200,
+    error_code: "",
+    error_message: "",
+    sent_at: "2026-11-30T09:00:01.000Z",
+    created_at: "2026-11-30T09:00:00.000Z",
+    updated_at: "2026-11-30T09:00:01.000Z"
+  };
+  const create = {
+    application_id: appId,
+    public_key: publicKey,
+    bot_token: botToken,
+    key_id: "key_01JABCDEF123456789",
+    allowed_user_ids: [userId]
+  };
+  const record = {
+    application_id: appId,
+    name: "ahub-ops",
+    key_id: "key_01JABCDEF123456789",
+    key_name: "discord-owner",
+    key_scope: "admin",
+    allowed_user_ids: [userId],
+    command_name: "ahub",
+    enabled: true,
+    valid: true,
+    interactions_url: `https://ahub.bobocai.win/api/v1/discord/interactions/${appId}`,
+    last_used_at: null,
+    created_at: "2026-11-30T09:00:00.000Z",
+    updated_at: "2026-11-30T09:00:00.000Z"
+  };
+  const schema = "discord.schema.json";
+  const c = (name, def, valid, payload) => ({ name, schema, def, valid, payload });
+  return [
+    {
+      name: "ws-frames valid delivery.updated discord bot card",
+      schema: "ws-frames.schema.json",
+      valid: true,
+      payload: { type: "delivery.updated", delivery }
+    },
+    {
+      name: "ws-frames invalid delivery.updated exposing internal external_message_id",
+      schema: "ws-frames.schema.json",
+      valid: false,
+      payload: { type: "delivery.updated", delivery: { ...delivery, external_message_id: "100000000000000004" } }
+    },
+    c("discord valid app create", "DiscordAppCreateRequest", true, { ...create, command_name: "mac" }),
+    c("discord invalid app create empty whitelist", "DiscordAppCreateRequest", false, { ...create, allowed_user_ids: [] }),
+    c("discord invalid app create 11 users", "DiscordAppCreateRequest", false, {
+      ...create,
+      allowed_user_ids: Array.from({ length: 11 }, (_, i) => `1000000000000001${String(i).padStart(2, "0")}`)
+    }),
+    c("discord invalid app create duplicate users", "DiscordAppCreateRequest", false, { ...create, allowed_user_ids: [userId, userId] }),
+    c("discord invalid app create non-snowflake user", "DiscordAppCreateRequest", false, { ...create, allowed_user_ids: ["12345"] }),
+    c("discord invalid app create short public key", "DiscordAppCreateRequest", false, { ...create, public_key: "a".repeat(63) }),
+    c("discord invalid app create uppercase command", "DiscordAppCreateRequest", false, { ...create, command_name: "Ahub" }),
+    c("discord invalid app create missing bot_token", "DiscordAppCreateRequest", false, { ...create, bot_token: undefined }),
+    c("discord invalid app create unknown field", "DiscordAppCreateRequest", false, { ...create, scope: "admin" }),
+    c("discord valid app patch rotate token", "DiscordAppPatchRequest", true, { bot_token: botToken }),
+    c("discord invalid app patch empty", "DiscordAppPatchRequest", false, {}),
+    c("discord invalid app patch empty whitelist", "DiscordAppPatchRequest", false, { allowed_user_ids: [] }),
+    c("discord invalid app patch public_key immutable", "DiscordAppPatchRequest", false, { public_key: publicKey }),
+    c("discord valid app record", "DiscordAppRecord", true, record),
+    c("discord invalid app record leaks bot_token", "DiscordAppRecord", false, { ...record, bot_token: botToken }),
+    c("discord invalid app record node scope", "DiscordAppRecord", false, { ...record, key_scope: "node" }),
+    c("discord valid channel webhook default transport", "DiscordChannelCreateRequest", true, {
+      kind: "discord",
+      name: "Ops Webhook",
+      webhook_url: "https://discord.com/api/webhooks/1/placeholder"
+    }),
+    c("discord valid channel bot transport", "DiscordChannelCreateRequest", true, {
+      kind: "discord",
+      discord_transport: "bot",
+      name: "Ops Bot",
+      discord_app_id: appId,
+      channel_id: channelId
+    }),
+    c("discord invalid channel bot transport missing channel_id", "DiscordChannelCreateRequest", false, {
+      kind: "discord",
+      discord_transport: "bot",
+      name: "Ops Bot",
+      discord_app_id: appId
+    }),
+    c("discord invalid channel bot transport with webhook_url", "DiscordChannelCreateRequest", false, {
+      kind: "discord",
+      discord_transport: "bot",
+      name: "Ops Bot",
+      discord_app_id: appId,
+      channel_id: channelId,
+      webhook_url: "https://discord.com/api/webhooks/1/placeholder"
+    }),
+    c("discord invalid channel webhook transport with discord_app_id", "DiscordChannelCreateRequest", false, {
+      kind: "discord",
+      discord_transport: "webhook",
+      name: "Ops Webhook",
+      webhook_url: "https://discord.com/api/webhooks/1/placeholder",
+      discord_app_id: appId
+    }),
+    c("discord invalid channel unknown transport", "DiscordChannelCreateRequest", false, {
+      kind: "discord",
+      discord_transport: "gateway",
+      name: "Ops",
+      discord_app_id: appId,
+      channel_id: channelId
+    }),
+    ...[
+      `ahub:v1:ans:msg_${ulid}:7`,
+      `ahub:v1:ansm:msg_${ulid}`,
+      `ahub:v1:res:run_${ulid}`,
+      `ahub:v1:can:run_${ulid}`,
+      `ahub:v1:can:run_${ulid}:confirm`,
+      `ahub:v1:rty:run_${ulid}`,
+      `ahub:v1:ack:evt_${ulid}`,
+      `ahub:v1:run:${appId}:confirm`,
+      `ahub:v1:runp:${appId}`
+    ].map((id) => c(`discord valid custom_id ${id.split(":")[2]}${id.endsWith(":confirm") ? " confirm" : ""}`, "DiscordCustomIdV1", true, id)),
+    ...[
+      `ahub:v2:res:run_${ulid}`,
+      `ahub:v1:ans:msg_${ulid}:8`,
+      `ahub:v1:ans:msg_${ulid}`,
+      `ahub:v1:run:${appId}`,
+      `ahub:v1:res:msg_${ulid}`,
+      `ahub:v1:can:run_${ulid}:force`,
+      `ahub:v1:del:run_${ulid}`,
+      `ahub:v1:res:run_${"A".repeat(90)}`
+    ].map((id) => c(`discord invalid custom_id ${id.slice(0, 40)}`, "DiscordCustomIdV1", false, id))
+  ];
+}
 
 let failures = 0;
 for (const c of cases) {
