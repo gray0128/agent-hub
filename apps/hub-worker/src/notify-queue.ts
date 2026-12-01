@@ -9,15 +9,15 @@ import {
   recomputeSourceNotifyStatus,
   type RunRow
 } from "./db";
+import { sendExternalNotification } from "./discord-delivery";
 import {
-  decryptNotifyChannelSecret,
+  decryptNotifyChannelTarget,
   type ExternalNotifyEvent,
+  type ExternalNotifyTarget,
   extractProjectBasename,
   getNotifyChannelWithSecret,
   recordNotifyChannelSendResult,
-  resolveWorkspaceProjectKey,
-  sendBarkNotification,
-  sendDiscordNotification
+  resolveWorkspaceProjectKey
 } from "./notify-channels";
 import { buildPromptPreview, redactSecrets } from "./redact";
 import {
@@ -27,7 +27,6 @@ import {
   type DeliverySourceKind,
   type Env,
   type ExternalNotifyChannelKind,
-  type ExternalNotifyChannelSecret,
   type NativeEventNotifyQueueMessage,
   type NotifyQueueMessage,
   type RunNotifyQueueMessage,
@@ -1070,13 +1069,9 @@ async function processDeliveryExternalChannel(
     return;
   }
 
-  let secret: ExternalNotifyChannelSecret;
+  let target: ExternalNotifyTarget;
   try {
-    secret = await decryptNotifyChannelSecret(
-      env.WEBHOOK_ENCRYPTION_KEY ?? "",
-      found.record.kind,
-      found.configCiphertext
-    );
+    target = await decryptNotifyChannelTarget(env.WEBHOOK_ENCRYPTION_KEY ?? "", found.record, found.configCiphertext);
   } catch (err) {
     await markDeliveryFailedAndAck(
       message,
@@ -1151,12 +1146,13 @@ async function processDeliveryExternalChannel(
       targetPath: `/?pane=native&session=${encodeURIComponent(sessionKey)}&event=${encodeURIComponent(ev.id)}`,
       urgent,
       color: urgent ? 0xf59e0b : ev.event_kind === "progress" ? 0x3b82f6 : 0x10b981,
-      ts: ev.created_at
+      ts: ev.created_at,
+      card: { kind: "native_event", eventId: ev.id, eventKind: ev.event_kind }
     };
   } else if (delivery.source_kind === "board_message") {
     const msg = await env.DB.prepare(
       `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
-              t.title AS topic_title
+              m.question_options_json, t.title AS topic_title
        FROM board_messages m
        JOIN board_topics t ON t.id = m.topic_id
        WHERE m.id = ?1
@@ -1171,6 +1167,7 @@ async function processDeliveryExternalChannel(
         source_node: string;
         text_md: string;
         created_at: string;
+        question_options_json: string;
         topic_title: string;
       }>();
     if (!msg) {
@@ -1192,7 +1189,8 @@ async function processDeliveryExternalChannel(
       targetPath: `/?workspace=inbox&source=board&id=${encodeURIComponent(msg.id)}`,
       urgent: true,
       color: 0xf59e0b,
-      ts: msg.created_at
+      ts: msg.created_at,
+      card: { kind: "board_question", messageId: msg.id, options: parseStringArray(msg.question_options_json) }
     };
   } else {
     const run = await env.DB.prepare(
@@ -1243,33 +1241,23 @@ async function processDeliveryExternalChannel(
             : trigger === "done"
               ? 0x10b981
               : 0x6b7280,
-      ts: now
+      ts: now,
+      card: { kind: "run", runId: run.id, trigger, remoteControlUrl: run.remote_control_url ?? "" }
     };
   }
 
-  let sendResult;
-  switch (secret.kind) {
-    case "bark":
-      sendResult = await sendBarkNotification(secret, event, env.HUB_PUBLIC_URL);
-      break;
-    case "discord":
-      sendResult = await sendDiscordNotification(secret, event, env.HUB_PUBLIC_URL);
-      break;
-    default: {
-      const _exhaustive: never = secret;
-      throw new Error(`Unhandled channel kind: ${String(_exhaustive)}`);
-    }
-  }
+  const sendResult = await sendExternalNotification(env, target, event);
 
   const finishedNow = nowIso();
   if (sendResult.outcome === "sent") {
     await recordNotifyChannelSendResult(env.DB, found.record.id, sendResult);
     await env.DB.prepare(
       `UPDATE notification_deliveries
-       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
+       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3,
+           external_message_id = ?5
        WHERE id = ?4`
     )
-      .bind(nextAttempts, sendResult.httpStatus, finishedNow, delivery.id)
+      .bind(nextAttempts, sendResult.httpStatus, finishedNow, delivery.id, sendResult.externalMessageId ?? "")
       .run();
     const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
     await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
@@ -1306,7 +1294,13 @@ async function processDeliveryExternalChannel(
     )
     .run();
   await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id);
-  message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
+  const MAX_QUEUE_RETRY_DELAY_SEC = 43200;
+  message.retry({
+    delaySeconds:
+      sendResult.retryAfterSec != null
+        ? Math.min(MAX_QUEUE_RETRY_DELAY_SEC, Math.ceil(sendResult.retryAfterSec))
+        : Math.min(30, 2 ** message.attempts)
+  });
 }
 
 async function markDeliverySkippedAndAck(

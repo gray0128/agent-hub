@@ -85,6 +85,9 @@ export type ErrorCode =
   | "INVALID_STATE_TRANSITION"
   | "LEASE_CONFLICT"
   | "NODE_LEASE_EXPIRED"
+  | "DISCORD_NOT_CONFIGURED"
+  | "DISCORD_APP_VERIFY_FAILED"
+  | "DISCORD_SIGNATURE_INVALID"
   | "INTERNAL_ERROR";
 
 export class HubError extends Error {
@@ -203,11 +206,22 @@ export interface BarkChannelSecret {
   auth_header?: string;
 }
 
-export interface DiscordChannelSecret {
+export type DiscordTransport = "webhook" | "bot";
+
+export interface DiscordWebhookChannelSecret {
   kind: "discord";
+  transport: "webhook";
   webhook_url: string;
   username?: string;
 }
+
+export interface DiscordBotChannelSecret {
+  kind: "discord";
+  transport: "bot";
+  channel_id: string;
+}
+
+export type DiscordChannelSecret = DiscordWebhookChannelSecret | DiscordBotChannelSecret;
 
 export type ExternalNotifyChannelSecret = BarkChannelSecret | DiscordChannelSecret;
 
@@ -232,10 +246,20 @@ export interface BarkNotifyChannelRecord extends NotifyChannelBaseRecord {
   has_auth_header: boolean;
 }
 
-export interface DiscordNotifyChannelRecord extends NotifyChannelBaseRecord {
+export interface DiscordWebhookNotifyChannelRecord extends NotifyChannelBaseRecord {
   kind: "discord";
+  discord_transport: "webhook";
   discord_username: string;
 }
+
+export interface DiscordBotNotifyChannelRecord extends NotifyChannelBaseRecord {
+  kind: "discord";
+  discord_transport: "bot";
+  discord_app_id: string | null;
+  discord_app_name: string;
+}
+
+export type DiscordNotifyChannelRecord = DiscordWebhookNotifyChannelRecord | DiscordBotNotifyChannelRecord;
 
 export type NotifyChannelRecord = BarkNotifyChannelRecord | DiscordNotifyChannelRecord;
 
@@ -379,7 +403,7 @@ export interface ApiKeyRecord {
 }
 
 export interface AuthPrincipal {
-  kind: "access_jwt" | "bootstrap_admin" | "api_key";
+  kind: "access_jwt" | "bootstrap_admin" | "api_key" | "discord_app";
   keyId: string | null;
   scope: ApiScope;
   boundNodeId: string | null;
@@ -521,6 +545,7 @@ export interface Env {
   NATIVE_NOTIFY_QUIET_SEC?: string;
   NATIVE_NOTIFY_COOLDOWN_SEC?: string;
   ALLOW_LOOPBACK_PUSH_FOR_TEST?: string;
+  DISCORD_API_BASE?: string;
 }
 
 export interface NodeHelloFrame {

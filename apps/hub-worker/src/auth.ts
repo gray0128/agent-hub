@@ -250,6 +250,41 @@ export async function authenticateRequest(
     throw new HubError(401, "UNAUTHORIZED", "Invalid or revoked API token.");
   }
 
+  const updateTouch = env.DB.prepare(`UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2`)
+    .bind(nowIso(), row.id)
+    .run()
+    .catch(() => undefined);
+  if (ctx) {
+    ctx.waitUntil(updateTouch);
+  }
+
+  return principalFromKeyRow("api_key", row);
+}
+
+export interface ApiKeyPrincipalRow {
+  id: string;
+  scope: ApiScope;
+  bound_node_id: string | null;
+  allowed_nodes_json: string;
+  allowed_board_prefixes_json: string;
+  allow_unsandboxed: number;
+  max_depth_limit: number;
+}
+
+/** 02 §1.7 `discord_app_valid`: the one definition inbound auth, channel validity and delivery all evaluate. */
+export function isDiscordAppValid(row: {
+  enabled: number | null;
+  key_revoked_at: string | null;
+  scope: ApiScope | null;
+}): boolean {
+  return row.enabled === 1 && row.key_revoked_at === null && (row.scope === "admin" || row.scope === "client");
+}
+
+/**
+ * Builds the principal for any credential that resolves to an `api_keys` row. `api_key` (Bearer) and
+ * `discord_app` (a Discord Bot bound to the key) share this so every scope check treats them identically.
+ */
+export function principalFromKeyRow(kind: "api_key" | "discord_app", row: ApiKeyPrincipalRow): AuthPrincipal {
   let allowedNodes: string[] = [];
   try {
     const parsed = JSON.parse(row.allowed_nodes_json);
@@ -274,16 +309,8 @@ export async function authenticateRequest(
     }
   }
 
-  const updateTouch = env.DB.prepare(`UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2`)
-    .bind(nowIso(), row.id)
-    .run()
-    .catch(() => undefined);
-  if (ctx) {
-    ctx.waitUntil(updateTouch);
-  }
-
   return {
-    kind: "api_key",
+    kind,
     keyId: row.id,
     scope: row.scope,
     boundNodeId: row.bound_node_id,

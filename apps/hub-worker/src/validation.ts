@@ -1,7 +1,9 @@
+import { SNOWFLAKE_RE } from "./discord";
 import { validateResultSchemaDefinition } from "./json-schema-subset";
 import {
   type CreateNotifyChannelInput,
   type CreateNotifyRouteInput,
+  KEY_ID_RE,
   normalizeBarkConfig,
   normalizeDiscordConfig,
   normalizeWorkdirPath,
@@ -101,7 +103,6 @@ const RUN_STATUSES = new Set<RunStatus>([
 ]);
 const RFC3339_DATE_TIME_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
-const KEY_ID_RE = /^key_[A-Za-z0-9]{8,64}$/;
 const NATIVE_EVENT_ID_RE = /^[A-Za-z0-9_.:-]{8,128}$/;
 const NATIVE_EVENT_ROW_ID_RE = /^evt_[A-Za-z0-9]+$/;
 const DELIVERY_ID_RE = /^dlv_[A-Za-z0-9]+$/;
@@ -141,14 +142,14 @@ export function utf8ByteLength(value: string): number {
   return utf8Encoder.encode(value).length;
 }
 
-function asRecord(raw: unknown, context: string): Record<string, unknown> {
+export function asRecord(raw: unknown, context: string): Record<string, unknown> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new HubError(400, "BAD_REQUEST", `${context} must be a JSON object.`);
   }
   return raw as Record<string, unknown>;
 }
 
-function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[], context: string): void {
+export function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly string[], context: string): void {
   const allowedSet = new Set(allowed);
   for (const key of Object.keys(obj)) {
     if (!allowedSet.has(key)) {
@@ -157,7 +158,7 @@ function rejectUnknownKeys(obj: Record<string, unknown>, allowed: readonly strin
   }
 }
 
-function asOptionalString(
+export function asOptionalString(
   obj: Record<string, unknown>,
   key: string,
   maxLen?: number
@@ -186,7 +187,7 @@ function asRequiredString(
   return v;
 }
 
-function asOptionalBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
+export function asOptionalBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
   const v = obj[key];
   if (v === undefined) return undefined;
   if (typeof v !== "boolean") {
@@ -2476,6 +2477,15 @@ export function parseListBoardEventsQuery(searchParams: URLSearchParams): {
   return { channel, topicId, afterCursor, limit };
 }
 
+function asSnowflake(obj: Record<string, unknown>, key: string, required: boolean): string | undefined {
+  const v = asOptionalString(obj, key);
+  if (v === undefined && !required) return undefined;
+  if (v === undefined || !SNOWFLAKE_RE.test(v)) {
+    throw new HubError(400, "BAD_REQUEST", `Field '${key}' must be a Discord Snowflake ID.`);
+  }
+  return v;
+}
+
 export function parseCreateNotifyChannelRequest(raw: unknown): CreateNotifyChannelInput {
   const obj = asRecord(raw, "CreateNotifyChannelRequest");
   const kind = asRequiredString(obj, "kind");
@@ -2515,16 +2525,35 @@ export function parseCreateNotifyChannelRequest(raw: unknown): CreateNotifyChann
   }
 
   if (kind === "discord") {
+    const transport = asOptionalString(obj, "discord_transport") ?? "webhook";
+    if (transport === "bot") {
+      rejectUnknownKeys(
+        obj,
+        ["kind", "discord_transport", "name", "discord_app_id", "channel_id", "enabled"],
+        "CreateNotifyChannelRequest"
+      );
+      return {
+        kind: "discord",
+        transport: "bot",
+        name,
+        enabled,
+        discordAppId: asSnowflake(obj, "discord_app_id", true)!,
+        channelId: asSnowflake(obj, "channel_id", true)!
+      };
+    }
+    if (transport !== "webhook") {
+      throw new HubError(400, "BAD_REQUEST", "Field 'discord_transport' must be 'webhook' or 'bot'.");
+    }
     rejectUnknownKeys(
       obj,
-      ["kind", "name", "webhook_url", "username", "enabled"],
+      ["kind", "discord_transport", "name", "webhook_url", "username", "enabled"],
       "CreateNotifyChannelRequest"
     );
     const webhookUrl = asRequiredString(obj, "webhook_url", 1, 2048);
     const username = asOptionalString(obj, "username", 80);
     try {
       const normalized = normalizeDiscordConfig({ webhookUrl, username });
-      return { kind: "discord", name, enabled, normalized };
+      return { kind: "discord", transport: "webhook", name, enabled, normalized };
     } catch (err) {
       throw new HubError(
         400,
@@ -2551,7 +2580,10 @@ export function parsePatchNotifyChannelRequest(raw: unknown): PatchNotifyChannel
       "auth_header",
       "clear_auth_header",
       "webhook_url",
-      "username"
+      "username",
+      "discord_transport",
+      "discord_app_id",
+      "channel_id"
     ],
     "PatchNotifyChannelRequest"
   );
@@ -2581,6 +2613,13 @@ export function parsePatchNotifyChannelRequest(raw: unknown): PatchNotifyChannel
 
   const webhookUrl = asOptionalString(obj, "webhook_url", 2048);
   const username = asOptionalString(obj, "username", 80);
+  const discordTransport = asOptionalString(obj, "discord_transport");
+  if (discordTransport !== undefined && discordTransport !== "webhook" && discordTransport !== "bot") {
+    throw new HubError(400, "BAD_REQUEST", "Field 'discord_transport' must be 'webhook' or 'bot'.");
+  }
+  const discordAppId = asSnowflake(obj, "discord_app_id", false);
+  const channelId = asSnowflake(obj, "channel_id", false);
+  const hasBot = discordAppId !== undefined || channelId !== undefined;
 
   const hasBark =
     serverUrl !== undefined ||
@@ -2591,11 +2630,18 @@ export function parsePatchNotifyChannelRequest(raw: unknown): PatchNotifyChannel
     clearAuthHeader !== undefined;
   const hasDiscord = webhookUrl !== undefined || username !== undefined;
 
-  if (hasBark && hasDiscord) {
+  if (hasBark && (hasDiscord || hasBot)) {
     throw new HubError(
       400,
       "BAD_REQUEST",
       "Cannot mix Bark fields and Discord fields in PatchNotifyChannelRequest."
+    );
+  }
+  if (hasDiscord && hasBot) {
+    throw new HubError(
+      400,
+      "BAD_REQUEST",
+      "Cannot mix Discord webhook fields and Discord Bot fields in PatchNotifyChannelRequest."
     );
   }
   if (clearAuthHeader === true && authHeader !== undefined && authHeader.trim() !== "") {
@@ -2625,6 +2671,9 @@ export function parsePatchNotifyChannelRequest(raw: unknown): PatchNotifyChannel
     out.webhookUrl = webhookUrl;
   }
   if (username !== undefined) out.username = username;
+  if (discordTransport !== undefined) out.discordTransport = discordTransport;
+  if (discordAppId !== undefined) out.discordAppId = discordAppId;
+  if (channelId !== undefined) out.channelId = channelId;
 
   return out;
 }

@@ -1,12 +1,18 @@
+import { isDiscordAppValid } from "./auth";
+import type { DiscordCardSubject, DiscordEmbed } from "./discord";
 import { redactSecrets } from "./redact";
 import {
   type ApiScope,
   type BarkChannelSecret,
+  type BarkNotifyChannelRecord,
   type DeliveryCandidate,
   type DeliverySourceKind,
-  type DiscordChannelSecret,
+  type DiscordBotChannelSecret,
+  type DiscordBotNotifyChannelRecord,
+  type DiscordTransport,
+  type DiscordWebhookChannelSecret,
+  type DiscordWebhookNotifyChannelRecord,
   type ExternalNotifyChannelKind,
-  type ExternalNotifyChannelSecret,
   HubError,
   type NotifyChannelRecord,
   type NotifyRouteRecord,
@@ -17,10 +23,10 @@ import {
 import { newId, nowIso } from "./ulid";
 import { decryptJsonSecret, encryptJsonSecret, validateWebhookUrl } from "./webhook-crypto";
 
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+export const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const DEVICE_KEY_INVALID_RE = /[\s\u0000-\u001f\u007f]/;
 const CHANNEL_ID_RE = /^chn_[A-Za-z0-9]+$/;
-const KEY_ID_RE = /^key_[A-Za-z0-9]{8,64}$/;
+export const KEY_ID_RE = /^key_[A-Za-z0-9]{8,64}$/;
 const ROUTE_ID_RE = /^nrt_[A-Za-z0-9]+$/;
 
 const VALID_FILTER_KEYS = new Set<PushEventFilterKey>([
@@ -43,7 +49,7 @@ export interface NormalizedBarkConfig {
 }
 
 export interface NormalizedDiscordConfig {
-  secret: DiscordChannelSecret;
+  secret: DiscordWebhookChannelSecret;
   targetHost: string;
   discordUsername: string;
 }
@@ -69,6 +75,8 @@ export interface ExternalNotifyEvent {
   urgent: boolean;
   color: number;
   ts: string;
+  /** What the event is about, so a Bot transport can attach the matching action buttons. */
+  card: DiscordCardSubject;
 }
 
 export interface ExternalChannelSendResult {
@@ -88,9 +96,18 @@ export type CreateNotifyChannelInput =
     }
   | {
       kind: "discord";
+      transport: "webhook";
       name: string;
       enabled: boolean;
       normalized: NormalizedDiscordConfig;
+    }
+  | {
+      kind: "discord";
+      transport: "bot";
+      name: string;
+      enabled: boolean;
+      discordAppId: string;
+      channelId: string;
     };
 
 export interface PatchNotifyChannelInput {
@@ -104,6 +121,9 @@ export interface PatchNotifyChannelInput {
   clearAuthHeader?: boolean;
   webhookUrl?: string;
   username?: string;
+  discordTransport?: DiscordTransport;
+  discordAppId?: string;
+  channelId?: string;
 }
 
 export interface CreateNotifyRouteInput {
@@ -136,6 +156,9 @@ interface NotifyChannelRow {
   bark_sound: string;
   has_auth_header: number;
   discord_username: string;
+  discord_transport: DiscordTransport;
+  discord_app_id: string | null;
+  discord_app_name: string | null;
   enabled: number;
   failure_count: number;
   last_sent_at: string | null;
@@ -160,6 +183,11 @@ interface NotifyRouteJoinedRow {
   ext_channel_name: string | null;
   ext_channel_host: string | null;
   ext_channel_enabled: number | null;
+  ext_discord_transport: DiscordTransport | null;
+  ext_discord_app_id: string | null;
+  ext_app_enabled: number | null;
+  ext_app_key_revoked_at: string | null;
+  ext_app_key_scope: ApiScope | null;
   bot_key_name: string | null;
   bot_key_scope: ApiScope | null;
   bot_key_revoked_at: string | null;
@@ -168,13 +196,13 @@ interface NotifyRouteJoinedRow {
   bot_key_has_webhook: number | null;
 }
 
-function truncateChars(value: string, maxChars: number): string {
+export function truncateChars(value: string, maxChars: number): string {
   const chars = Array.from(value);
   if (chars.length <= maxChars) return value;
   return chars.slice(0, maxChars).join("");
 }
 
-function normalizeHubPublicUrl(raw: string | undefined): string {
+export function normalizeHubPublicUrl(raw: string | undefined): string {
   const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
   return trimmed || "https://ahub.bobocai.win";
 }
@@ -325,8 +353,9 @@ export function normalizeDiscordConfig(input: {
     throw new Error("Discord username must be <= 80 characters without control characters.");
   }
 
-  const secret: DiscordChannelSecret = {
+  const secret: DiscordWebhookChannelSecret = {
     kind: "discord",
+    transport: "webhook",
     webhook_url: parsed.toString(),
     ...(discordUsername ? { username: discordUsername } : {})
   };
@@ -531,21 +560,11 @@ export async function sendBarkNotification(
   }
 }
 
-export async function sendDiscordNotification(
-  secret: DiscordChannelSecret,
-  event: ExternalNotifyEvent,
-  hubPublicUrl?: string
-): Promise<ExternalChannelSendResult> {
-  const baseUrl = normalizeHubPublicUrl(hubPublicUrl);
-  const title = truncateChars(redactSecrets(event.title).trim(), 256) || "agent-hub";
-  const description = truncateChars(redactSecrets(event.body).trim(), 2000);
+/** Embed shared by the Webhook and Bot transports (03 §4.4); every text field is redacted and capped. */
+export function buildDiscordEmbed(event: ExternalNotifyEvent, hubPublicUrl?: string): DiscordEmbed {
   const fields: Array<{ name: string; value: string; inline: boolean }> = [];
   if (event.nodeId) {
-    fields.push({
-      name: "Node",
-      value: truncateChars(redactSecrets(event.nodeId).trim(), 256) || "-",
-      inline: true
-    });
+    fields.push({ name: "Node", value: truncateChars(redactSecrets(event.nodeId).trim(), 256) || "-", inline: true });
   }
   if (event.projectLabel) {
     fields.push({
@@ -556,26 +575,27 @@ export async function sendDiscordNotification(
   }
   const eventMeta = [event.triggerEvent, event.agentLabel].filter(Boolean).join(" · ");
   if (eventMeta) {
-    fields.push({
-      name: "Event",
-      value: truncateChars(redactSecrets(eventMeta).trim(), 256),
-      inline: true
-    });
+    fields.push({ name: "Event", value: truncateChars(redactSecrets(eventMeta).trim(), 256), inline: true });
   }
+  return {
+    title: truncateChars(redactSecrets(event.title).trim(), 256) || "agent-hub",
+    description: truncateChars(redactSecrets(event.body).trim(), 2000),
+    url: `${normalizeHubPublicUrl(hubPublicUrl)}${event.targetPath}`,
+    color: event.color,
+    fields,
+    footer: { text: `agent-hub · ${event.sourceId}` },
+    timestamp: event.ts
+  };
+}
 
+export async function sendDiscordNotification(
+  secret: DiscordWebhookChannelSecret,
+  event: ExternalNotifyEvent,
+  hubPublicUrl?: string
+): Promise<ExternalChannelSendResult> {
   const payload = {
     username: secret.username?.trim() || "agent-hub",
-    embeds: [
-      {
-        title,
-        description,
-        url: `${baseUrl}${event.targetPath}`,
-        color: event.color,
-        fields,
-        footer: { text: `agent-hub · ${event.sourceId}` },
-        timestamp: event.ts
-      }
-    ]
+    embeds: [buildDiscordEmbed(event, hubPublicUrl)]
   };
 
   try {
@@ -647,11 +667,35 @@ function mapNotifyChannelRow(row: NotifyChannelRow): NotifyChannelRecord {
       has_auth_header: row.has_auth_header === 1
     };
   }
+  if (row.discord_transport === "bot") {
+    return {
+      ...base,
+      kind: "discord",
+      discord_transport: "bot",
+      discord_app_id: row.discord_app_id,
+      discord_app_name: row.discord_app_name ?? ""
+    };
+  }
   return {
     ...base,
     kind: "discord",
+    discord_transport: "webhook",
     discord_username: row.discord_username ?? ""
   };
+}
+
+/** 02 §5.3: a Bot channel is valid only while its Bot exists and passes `discord_app_valid`. */
+function isExternalChannelValid(row: NotifyRouteJoinedRow): boolean {
+  if (row.ext_channel_enabled !== 1) return false;
+  if (row.ext_channel_kind !== "discord" || row.ext_discord_transport !== "bot") return true;
+  return (
+    row.ext_discord_app_id !== null &&
+    isDiscordAppValid({
+      enabled: row.ext_app_enabled,
+      key_revoked_at: row.ext_app_key_revoked_at,
+      scope: row.ext_app_key_scope
+    })
+  );
 }
 
 function mapNotifyRouteJoinedRow(row: NotifyRouteJoinedRow): NotifyRouteRecord {
@@ -663,7 +707,7 @@ function mapNotifyRouteJoinedRow(row: NotifyRouteJoinedRow): NotifyRouteRecord {
     if (row.ext_channel_kind === row.channel_kind) {
       channelLabel = row.ext_channel_name || row.channel_id;
       channelTargetHost = row.ext_channel_host || "";
-      channelValid = row.ext_channel_enabled === 1;
+      channelValid = isExternalChannelValid(row);
     }
   } else if (row.channel_kind === "bot_webhook") {
     if (row.bot_key_name !== null || row.bot_key_scope !== null) {
@@ -700,6 +744,11 @@ const ROUTE_SELECT_SQL = `SELECT r.id, r.name, r.node_id, r.project_match, r.cha
        c.name AS ext_channel_name,
        c.target_host AS ext_channel_host,
        c.enabled AS ext_channel_enabled,
+       c.discord_transport AS ext_discord_transport,
+       c.discord_app_id AS ext_discord_app_id,
+       da.enabled AS ext_app_enabled,
+       dk.revoked_at AS ext_app_key_revoked_at,
+       dk.scope AS ext_app_key_scope,
        k.name AS bot_key_name,
        k.scope AS bot_key_scope,
        k.revoked_at AS bot_key_revoked_at,
@@ -708,11 +757,17 @@ const ROUTE_SELECT_SQL = `SELECT r.id, r.name, r.node_id, r.project_match, r.cha
        CASE WHEN k.notify_webhook_ciphertext IS NOT NULL AND k.notify_webhook_ciphertext != '' THEN 1 ELSE 0 END AS bot_key_has_webhook
 FROM notification_routes r
 LEFT JOIN notification_channels c ON r.channel_kind IN ('bark', 'discord') AND c.id = r.channel_id
+LEFT JOIN discord_apps da ON da.application_id = c.discord_app_id
+LEFT JOIN api_keys dk ON dk.id = da.key_id
 LEFT JOIN api_keys k ON r.channel_kind = 'bot_webhook' AND k.id = r.channel_id`;
+
+const CHANNEL_SELECT_SQL = `SELECT c.*, da.name AS discord_app_name
+FROM notification_channels c
+LEFT JOIN discord_apps da ON da.application_id = c.discord_app_id`;
 
 export async function listNotifyChannels(db: D1Database): Promise<NotifyChannelRecord[]> {
   const res = await db
-    .prepare(`SELECT * FROM notification_channels ORDER BY created_at DESC, id DESC`)
+    .prepare(`${CHANNEL_SELECT_SQL} ORDER BY c.created_at DESC, c.id DESC`)
     .all<NotifyChannelRow>();
   return (res.results ?? []).map(mapNotifyChannelRow);
 }
@@ -723,7 +778,7 @@ export async function getNotifyChannelById(
 ): Promise<NotifyChannelRecord | null> {
   if (!CHANNEL_ID_RE.test(id)) return null;
   const row = await db
-    .prepare(`SELECT * FROM notification_channels WHERE id = ?1 LIMIT 1`)
+    .prepare(`${CHANNEL_SELECT_SQL} WHERE c.id = ?1 LIMIT 1`)
     .bind(id)
     .first<NotifyChannelRow>();
   return row ? mapNotifyChannelRow(row) : null;
@@ -735,7 +790,7 @@ export async function getNotifyChannelWithSecret(
 ): Promise<{ record: NotifyChannelRecord; configCiphertext: string } | null> {
   if (!CHANNEL_ID_RE.test(id)) return null;
   const row = await db
-    .prepare(`SELECT * FROM notification_channels WHERE id = ?1 LIMIT 1`)
+    .prepare(`${CHANNEL_SELECT_SQL} WHERE c.id = ?1 LIMIT 1`)
     .bind(id)
     .first<NotifyChannelRow>();
   if (!row) return null;
@@ -745,45 +800,101 @@ export async function getNotifyChannelWithSecret(
   };
 }
 
-export async function decryptNotifyChannelSecret(
-  secretMaterial: string,
-  expectedKind: ExternalNotifyChannelKind,
-  ciphertext: string
-): Promise<ExternalNotifyChannelSecret> {
+export type ExternalNotifyTarget =
+  | { transport: "bark"; record: BarkNotifyChannelRecord; secret: BarkChannelSecret }
+  | { transport: "discord_webhook"; record: DiscordWebhookNotifyChannelRecord; secret: DiscordWebhookChannelSecret }
+  | { transport: "discord_bot"; record: DiscordBotNotifyChannelRecord; secret: DiscordBotChannelSecret };
+
+async function decryptSecretObject(secretMaterial: string, ciphertext: string): Promise<Record<string, unknown>> {
   const raw = await decryptJsonSecret<unknown>(secretMaterial, ciphertext);
   if (!raw || typeof raw !== "object") {
     throw new Error("Decrypted notification channel payload is not an object.");
   }
-  const obj = raw as Record<string, unknown>;
-  if (expectedKind === "bark") {
-    if (obj["kind"] !== "bark" || typeof obj["server_url"] !== "string" || typeof obj["device_key"] !== "string") {
-      throw new Error("Decrypted Bark channel payload is malformed.");
-    }
-    return {
-      kind: "bark",
-      server_url: obj["server_url"],
-      device_key: obj["device_key"],
-      ...(typeof obj["group"] === "string" && obj["group"] ? { group: obj["group"] } : {}),
-      ...(typeof obj["sound"] === "string" && obj["sound"] ? { sound: obj["sound"] } : {}),
-      ...(typeof obj["auth_header"] === "string" && obj["auth_header"]
-        ? { auth_header: obj["auth_header"] }
-        : {})
-    };
+  return raw as Record<string, unknown>;
+}
+
+function parseBarkSecret(obj: Record<string, unknown>): BarkChannelSecret {
+  if (obj["kind"] !== "bark" || typeof obj["server_url"] !== "string" || typeof obj["device_key"] !== "string") {
+    throw new Error("Decrypted Bark channel payload is malformed.");
   }
+  return {
+    kind: "bark",
+    server_url: obj["server_url"],
+    device_key: obj["device_key"],
+    ...(typeof obj["group"] === "string" && obj["group"] ? { group: obj["group"] } : {}),
+    ...(typeof obj["sound"] === "string" && obj["sound"] ? { sound: obj["sound"] } : {}),
+    ...(typeof obj["auth_header"] === "string" && obj["auth_header"]
+      ? { auth_header: obj["auth_header"] }
+      : {})
+  };
+}
+
+function parseDiscordWebhookSecret(obj: Record<string, unknown>): DiscordWebhookChannelSecret {
   if (obj["kind"] !== "discord" || typeof obj["webhook_url"] !== "string") {
     throw new Error("Decrypted Discord channel payload is malformed.");
   }
   return {
     kind: "discord",
+    transport: "webhook",
     webhook_url: obj["webhook_url"],
     ...(typeof obj["username"] === "string" && obj["username"] ? { username: obj["username"] } : {})
   };
 }
 
+function parseDiscordBotSecret(obj: Record<string, unknown>): DiscordBotChannelSecret {
+  if (obj["kind"] !== "discord" || typeof obj["channel_id"] !== "string") {
+    throw new Error("Decrypted Discord Bot channel payload is malformed.");
+  }
+  return { kind: "discord", transport: "bot", channel_id: obj["channel_id"] };
+}
+
+/**
+ * Pairs a channel record with its decrypted secret as one discriminated target. The `discord_transport` column,
+ * not a key inside the ciphertext, selects the Discord shape because 0011 webhook rows predated `transport`.
+ */
+export async function decryptNotifyChannelTarget(
+  secretMaterial: string,
+  record: NotifyChannelRecord,
+  ciphertext: string
+): Promise<ExternalNotifyTarget> {
+  const obj = await decryptSecretObject(secretMaterial, ciphertext);
+  switch (record.kind) {
+    case "bark":
+      return { transport: "bark", record, secret: parseBarkSecret(obj) };
+    case "discord": {
+      switch (record.discord_transport) {
+        case "webhook":
+          return { transport: "discord_webhook", record, secret: parseDiscordWebhookSecret(obj) };
+        case "bot":
+          return { transport: "discord_bot", record, secret: parseDiscordBotSecret(obj) };
+        default: {
+          const _exhaustive: never = record;
+          throw new Error(`Unsupported Discord transport: ${String(_exhaustive)}`);
+        }
+      }
+    }
+    default: {
+      const _exhaustive: never = record;
+      throw new Error(`Unsupported channel kind: ${String(_exhaustive)}`);
+    }
+  }
+}
+
+async function assertDiscordAppExists(db: D1Database, applicationId: string): Promise<void> {
+  const row = await db
+    .prepare(`SELECT application_id FROM discord_apps WHERE application_id = ?1 LIMIT 1`)
+    .bind(applicationId)
+    .first();
+  if (!row) {
+    throw new HubError(400, "BAD_REQUEST", `discord_app_id '${applicationId}' is not a registered Discord app.`);
+  }
+}
+
 export async function createNotifyChannel(
   db: D1Database,
   secretMaterial: string,
-  input: CreateNotifyChannelInput
+  input: CreateNotifyChannelInput,
+  discordApiHost: string
 ): Promise<NotifyChannelRecord> {
   const id = newId("chn");
   const now = nowIso();
@@ -816,6 +927,26 @@ export async function createNotifyChannel(
         enabledInt,
         now
       )
+      .run();
+  } else if (input.transport === "bot") {
+    await assertDiscordAppExists(db, input.discordAppId);
+    const secret: DiscordBotChannelSecret = { kind: "discord", transport: "bot", channel_id: input.channelId };
+    const ciphertext = await encryptJsonSecret(secretMaterial, secret);
+    await db
+      .prepare(
+        `INSERT INTO notification_channels (
+           id, kind, name, target_host, config_ciphertext,
+           bark_group, bark_sound, has_auth_header, discord_username, discord_transport, discord_app_id,
+           enabled, failure_count, last_sent_at, last_error_code, last_error_message,
+           created_at, updated_at
+         ) VALUES (
+           ?1, 'discord', ?2, ?3, ?4,
+           '', '', 0, '', 'bot', ?5,
+           ?6, 0, NULL, '', '',
+           ?7, ?7
+         )`
+      )
+      .bind(id, input.name, discordApiHost, ciphertext, input.discordAppId, enabledInt, now)
       .run();
   } else {
     const ciphertext = await encryptJsonSecret(secretMaterial, input.normalized.secret);
@@ -865,6 +996,14 @@ export async function patchNotifyChannel(
   if (!existing) {
     throw new HubError(404, "NOT_FOUND", `Notification channel '${id}' not found.`);
   }
+  if (patch.discordTransport !== undefined && (existing.kind !== "discord" || patch.discordTransport !== existing.discord_transport)) {
+    throw new HubError(400, "BAD_REQUEST", "discord_transport cannot be changed after a channel is created.");
+  }
+  const hasBotPatch = patch.discordAppId !== undefined || patch.channelId !== undefined;
+  const isBotChannel = existing.kind === "discord" && existing.discord_transport === "bot";
+  if (hasBotPatch && !isBotChannel) {
+    throw new HubError(400, "BAD_REQUEST", "Fields 'discord_app_id' and 'channel_id' only apply to Discord Bot channels.");
+  }
 
   const hasBarkPatch =
     patch.serverUrl !== undefined ||
@@ -880,6 +1019,13 @@ export async function patchNotifyChannel(
       400,
       "BAD_REQUEST",
       "Discord fields ('webhook_url', 'username') cannot be updated on a Bark channel."
+    );
+  }
+  if (isBotChannel && hasDiscordPatch) {
+    throw new HubError(
+      400,
+      "BAD_REQUEST",
+      "Webhook fields ('webhook_url', 'username') cannot be updated on a Discord Bot channel."
     );
   }
   if (existing.kind === "discord" && hasBarkPatch) {
@@ -898,13 +1044,10 @@ export async function patchNotifyChannel(
   let nextBarkSound = existing.bark_sound;
   let nextHasAuthHeader = existing.has_auth_header;
   let nextDiscordUsername = existing.discord_username;
+  let nextDiscordAppId = existing.discord_app_id;
 
   if (existing.kind === "bark" && hasBarkPatch) {
-    const currentSecret = (await decryptNotifyChannelSecret(
-      secretMaterial,
-      "bark",
-      existing.config_ciphertext
-    )) as BarkChannelSecret;
+    const currentSecret = parseBarkSecret(await decryptSecretObject(secretMaterial, existing.config_ciphertext));
 
     const nextAuthHeader =
       patch.clearAuthHeader === true
@@ -938,11 +1081,9 @@ export async function patchNotifyChannel(
     nextBarkSound = normalized.barkSound;
     nextHasAuthHeader = normalized.hasAuthHeader ? 1 : 0;
   } else if (existing.kind === "discord" && hasDiscordPatch) {
-    const currentSecret = (await decryptNotifyChannelSecret(
-      secretMaterial,
-      "discord",
-      existing.config_ciphertext
-    )) as DiscordChannelSecret;
+    const currentSecret = parseDiscordWebhookSecret(
+      await decryptSecretObject(secretMaterial, existing.config_ciphertext)
+    );
 
     let normalized: NormalizedDiscordConfig;
     try {
@@ -964,6 +1105,15 @@ export async function patchNotifyChannel(
     nextTargetHost = normalized.targetHost;
     nextCiphertext = await encryptJsonSecret(secretMaterial, normalized.secret);
     nextDiscordUsername = normalized.discordUsername;
+  } else if (isBotChannel && hasBotPatch) {
+    if (patch.discordAppId !== undefined) {
+      await assertDiscordAppExists(db, patch.discordAppId);
+      nextDiscordAppId = patch.discordAppId;
+    }
+    if (patch.channelId !== undefined) {
+      const secret: DiscordBotChannelSecret = { kind: "discord", transport: "bot", channel_id: patch.channelId };
+      nextCiphertext = await encryptJsonSecret(secretMaterial, secret);
+    }
   }
 
   const now = nowIso();
@@ -978,7 +1128,8 @@ export async function patchNotifyChannel(
            has_auth_header = ?6,
            discord_username = ?7,
            enabled = ?8,
-           updated_at = ?9
+           updated_at = ?9,
+           discord_app_id = ?11
        WHERE id = ?10`
     )
     .bind(
@@ -991,7 +1142,8 @@ export async function patchNotifyChannel(
       nextDiscordUsername,
       nextEnabled,
       now,
-      id
+      id,
+      nextDiscordAppId
     )
     .run();
 

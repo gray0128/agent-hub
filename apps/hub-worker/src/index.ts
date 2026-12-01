@@ -1,6 +1,5 @@
 import { authenticateRequest, ensureNodeAllowedForClient, requireScope, sanitizeNextHints } from "./auth";
 import {
-  answerBoardQuestion,
   countOpenBoardQuestions,
   createOrUpsertBoardTopic,
   expireOpenBoardQuestions,
@@ -15,14 +14,11 @@ import {
   reorderBoardTopics
 } from "./board";
 import {
-  ackNativeEvent,
-  cancelRun,
   checkpointRunApproval,
   claimRunsForNode,
   completeRun,
   createApiKey,
   createNativeEvent,
-  createRun,
   forkThread,
   getApiKeyRawById,
   getNativeEventById,
@@ -51,7 +47,6 @@ import {
   recordPushSubscriptionTestResult,
   redeliverSourceDeliveries,
   reorderQueuedRuns,
-  resolveRunApproval,
   revokeApiKey,
   revokePushSubscription,
   upsertPushSubscription,
@@ -67,9 +62,26 @@ import {
 } from "./downloads";
 import { NodeHub } from "./node-hub";
 import {
+  broadcastBoardMessage,
+  broadcastBoardTopic,
+  broadcastDelivery,
+  broadcastNativeEvent,
+  broadcastNode,
+  broadcastRun,
+  doPost,
+  getNodeHubStub,
+  performAckNativeEvent,
+  performAnswerBoardQuestion,
+  performCancelRun,
+  performCreateRun,
+  performResolveRun,
+  performRetryRun,
+  wakeNodesCoalesced
+} from "./hub-actions";
+import {
   createNotifyChannel,
   createNotifyRoute,
-  decryptNotifyChannelSecret,
+  decryptNotifyChannelTarget,
   deleteNotifyChannel,
   deleteNotifyRoute,
   getNotifyChannelWithSecret,
@@ -77,24 +89,28 @@ import {
   listNotifyRoutes,
   patchNotifyChannel,
   patchNotifyRoute,
-  recordNotifyChannelSendResult,
-  sendBarkNotification,
-  sendDiscordNotification
+  recordNotifyChannelSendResult
 } from "./notify-channels";
 import { processNotifyBatch } from "./notify-queue";
-import { createPlan, retryRun } from "./plans";
+import { getDiscordApiHost } from "./discord";
+import {
+  createDiscordApp,
+  deleteDiscordApp,
+  listDiscordApps,
+  parseCreateDiscordAppRequest,
+  parsePatchDiscordAppRequest,
+  patchDiscordApp,
+  syncDiscordAppCommands
+} from "./discord-apps";
+import { sendExternalNotification } from "./discord-delivery";
+import { handleDiscordInteraction, pruneExpiredDiscordRunDrafts } from "./discord-interactions";
+import { createPlan } from "./plans";
 import {
   type ApiScope,
-  type BoardMessage,
-  type BoardTopic,
   type Env,
   HubError,
-  type NativeEventRecord,
-  type NodeRecord,
-  type NotificationDeliveryRecord,
   type NotifyQueueMessage,
   type RunRecord,
-  type RunStatus,
   type ThreadStatus,
   type WebPushSubscriptionSecret
 } from "./types";
@@ -142,11 +158,6 @@ import { getVapidConfig, isLoopbackPushAllowed, sendWebPushNotification } from "
 import { decryptJsonSecret, decryptWebhookConfig, encryptJsonSecret, encryptWebhookConfig } from "./webhook-crypto";
 
 export { NodeHub };
-
-function getNodeHubStub(env: Env): DurableObjectStub {
-  const id = env.NODE_HUB.idFromName("global");
-  return env.NODE_HUB.get(id);
-}
 
 function getLeaseTtl(env: Env): number {
   const parsed = Number.parseInt(env.LEASE_TTL_SECONDS || "90", 10);
@@ -212,108 +223,6 @@ async function readOptionalJsonBody(request: Request, label: string): Promise<un
   } catch {
     throw new HubError(400, "BAD_REQUEST", `${label} request body must be valid JSON.`);
   }
-}
-
-async function doPost(env: Env, path: string, body: unknown): Promise<void> {
-  const stub = getNodeHubStub(env);
-  await stub.fetch(`https://node-hub${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
-}
-
-async function broadcastRun(env: Env, run: RunRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-run", { run }).catch(() => undefined);
-}
-
-async function wakeNodesCoalesced(
-  env: Env,
-  runs: ReadonlyArray<{ id: string; node_id: string; status: RunStatus }>
-): Promise<void> {
-  const firstRunByNode = new Map<string, string>();
-  for (const r of runs) {
-    if (r.status === "queued" && !firstRunByNode.has(r.node_id)) {
-      firstRunByNode.set(r.node_id, r.id);
-    }
-  }
-  for (const [nodeId, runId] of firstRunByNode) {
-    await doPost(env, "/internal/wake", {
-      node_id: nodeId,
-      reason: "run_queued",
-      run_id: runId
-    }).catch(() => undefined);
-  }
-}
-
-async function broadcastNode(env: Env, node: NodeRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-node", { node }).catch(() => undefined);
-}
-
-async function broadcastNativeEvent(
-  env: Env,
-  event: NativeEventRecord,
-  openInteractionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-native-event", {
-    event,
-    ...(openInteractionCount !== undefined ? { open_interaction_count: openInteractionCount } : {})
-  }).catch(() => undefined);
-}
-
-async function broadcastDelivery(env: Env, delivery: NotificationDeliveryRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-delivery", { delivery }).catch(() => undefined);
-}
-
-async function broadcastBoardTopic(
-  env: Env,
-  topic: BoardTopic,
-  cursor?: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-topic", {
-    topic,
-    ...(cursor !== undefined ? { cursor } : {}),
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
-}
-
-async function broadcastBoardMessage(
-  env: Env,
-  message: BoardMessage,
-  topic: BoardTopic | undefined,
-  cursor: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-message", {
-    message,
-    ...(topic ? { topic } : {}),
-    cursor,
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
-}
-
-async function broadcastBoardAnswer(
-  env: Env,
-  question: BoardMessage,
-  answer: BoardMessage,
-  topic: BoardTopic | undefined,
-  cursor: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-answer", {
-    question,
-    answer,
-    ...(topic ? { topic } : {}),
-    cursor,
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
 }
 
 function getNativeEventsRetentionDays(env: Env): number {
@@ -437,6 +346,13 @@ export default {
           headers,
           method: request.method
         });
+      }
+
+      // Discord interactions: the Ed25519 signature is the only credential, so this runs before any Bearer,
+      // Cookie or Access JWT handling.
+      const discordInteractionMatch = /^\/api\/v1\/discord\/interactions\/([^/]+)$/.exec(pathname);
+      if (discordInteractionMatch) {
+        return await handleDiscordInteraction(request, env, ctx, decodePathSegment(discordInteractionMatch[1]!));
       }
 
       // Authenticated REST API
@@ -702,28 +618,10 @@ export default {
           const nowMs = Date.now();
           const body = parseCreateRunRequest(await readJsonBody(request), nowMs);
           const headerIdem = request.headers.get("Idempotency-Key") || undefined;
-          const { run, deduplicated } = await createRun(env.DB, env, principal, body, headerIdem);
-          const initialRecord = await hydrateRunRecord(env.DB, run, {
-            view: "summary",
-            tailBytes: 16384,
-            includeDeliveries: true
-          });
+          const { run, record: initialRecord } = await performCreateRun(env, principal, body, headerIdem);
 
           if (run.status === "waiting") {
-            if (!deduplicated) {
-              await broadcastRun(env, initialRecord);
-            }
             return Response.json({ ok: true, run: initialRecord }, { status: 202 });
-          }
-
-          // Wake target node and notify stream subscribers
-          if (!deduplicated) {
-            await doPost(env, "/internal/wake", {
-              node_id: run.node_id,
-              reason: "run_queued",
-              run_id: run.id
-            });
-            await broadcastRun(env, initialRecord);
           }
 
           const waitMs = Math.min(Math.max(Number(url.searchParams.get("wait_ms") || "0"), 0), 45000);
@@ -826,49 +724,7 @@ export default {
           const runId = decodePathSegment(runResolveMatch[1]!);
           const rawBody = await readOptionalJsonBody(request, "Resolve");
           const body = parseResolveRunRequest(rawBody);
-          const resolveRes = await resolveRunApproval(env.DB, env, principal, runId, body);
-          if (!resolveRes.alreadyTerminal) {
-            await doPost(env, "/internal/abort", {
-              targets: [{ nodeId: resolveRes.run.node_id, runId: resolveRes.run.id }],
-              reason: "approval_resolved"
-            }).catch(() => undefined);
-          }
-          const [runRecord, wokenRecords, waitingDepRecords] = await Promise.all([
-            hydrateRunRecord(env.DB, resolveRes.run, {
-              view: "summary",
-              tailBytes: 16384,
-              includeDeliveries: true
-            }),
-            hydrateRunRecords(env.DB, resolveRes.wokenRuns, {
-              view: "summary",
-              tailBytes: 16384,
-              includeDeliveries: true
-            }),
-            hydrateRunRecords(env.DB, resolveRes.waitingDependents, {
-              view: "summary",
-              tailBytes: 16384,
-              includeDeliveries: true
-            })
-          ]);
-          await broadcastRun(env, runRecord);
-          if (resolveRes.boardHandoff) {
-            await broadcastBoardMessage(
-              env,
-              resolveRes.boardHandoff.message,
-              resolveRes.boardHandoff.topic,
-              resolveRes.boardHandoff.cursor,
-              resolveRes.boardHandoff.openBoardQuestionCount
-            );
-          }
-          if (resolveRes.wokenRuns.length > 0) {
-            await wakeNodesCoalesced(env, resolveRes.wokenRuns);
-            for (const wRec of wokenRecords) {
-              await broadcastRun(env, wRec);
-            }
-          }
-          for (const depRec of waitingDepRecords) {
-            await broadcastRun(env, depRec);
-          }
+          const { record: runRecord } = await performResolveRun(env, principal, runId, body);
           return Response.json({ ok: true, run: runRecord });
         }
 
@@ -878,35 +734,7 @@ export default {
           const runId = decodePathSegment(runCancelMatch[1]!);
           const rawBody = await readOptionalJsonBody(request, "Cancel");
           const body = parseCancelRunRequest(rawBody);
-          const { cancelledRuns, abortTargets, waitingDependents, boardHandoffs } = await cancelRun(
-            env.DB,
-            env,
-            principal,
-            runId,
-            body
-          );
-          if (abortTargets.length > 0) {
-            await doPost(env, "/internal/abort", { targets: abortTargets, reason: body.reason });
-          }
-          const [mapped, waitingDepRecords] = await Promise.all([
-            hydrateRunRecords(env.DB, cancelledRuns, { view: "summary", includeDeliveries: true }),
-            hydrateRunRecords(env.DB, waitingDependents, { view: "summary", includeDeliveries: true })
-          ]);
-          for (const r of mapped) {
-            await broadcastRun(env, r);
-          }
-          for (const handoff of boardHandoffs) {
-            await broadcastBoardMessage(
-              env,
-              handoff.message,
-              handoff.topic,
-              handoff.cursor,
-              handoff.openBoardQuestionCount
-            );
-          }
-          for (const depRec of waitingDepRecords) {
-            await broadcastRun(env, depRec);
-          }
+          const mapped = await performCancelRun(env, principal, runId, body);
           return Response.json({ ok: true, cancelled_runs: mapped });
         }
 
@@ -917,20 +745,7 @@ export default {
           const rawBody = await readOptionalJsonBody(request, "Retry");
           const body = parseRetryRunRequest(rawBody);
           const headerIdem = request.headers.get("Idempotency-Key") || undefined;
-          const res = await retryRun(env.DB, env, principal, runId, body, headerIdem);
-          if (!res.deduplicated) {
-            if (res.newRunRow.status === "queued") {
-              await doPost(env, "/internal/wake", {
-                node_id: res.newRunRow.node_id,
-                reason: "run_queued",
-                run_id: res.newRunRow.id
-              });
-            }
-            await broadcastRun(env, res.run);
-            for (const depRec of res.reboundRuns) {
-              await broadcastRun(env, depRec);
-            }
-          }
+          const res = await performRetryRun(env, principal, runId, body, headerIdem);
           return Response.json(
             {
               ok: true,
@@ -1114,8 +929,7 @@ export default {
           requireScope(principal, ["admin"]);
           const eventId = decodePathSegment(nativeEventAckMatch[1]!);
           const body = parseAckNativeEventRequest(await readOptionalJsonBody(request, "AckNativeEvent"));
-          const res = await ackNativeEvent(env.DB, eventId, body.scope);
-          ctx.waitUntil(broadcastNativeEvent(env, res.event, res.openInteractionCount));
+          const res = await performAckNativeEvent(env, ctx, principal, eventId, body.scope);
           return Response.json({
             ok: true,
             event: res.event,
@@ -1298,7 +1112,12 @@ export default {
         if (request.method === "POST" && pathname === "/api/v1/notify-channels") {
           requireScope(principal, ["admin"]);
           const body = parseCreateNotifyChannelRequest(await readJsonBody(request));
-          const channel = await createNotifyChannel(env.DB, requireWebhookEncryptionKey(env), body);
+          const channel = await createNotifyChannel(
+            env.DB,
+            requireWebhookEncryptionKey(env),
+            body,
+            getDiscordApiHost(env)
+          );
           return Response.json({ ok: true, channel }, { status: 201 });
         }
 
@@ -1310,9 +1129,9 @@ export default {
           if (!found) {
             throw new HubError(404, "NOT_FOUND", `Notification channel '${chId}' not found.`);
           }
-          const secret = await decryptNotifyChannelSecret(
+          const target = await decryptNotifyChannelTarget(
             requireWebhookEncryptionKey(env),
-            found.record.kind,
+            found.record,
             found.configCiphertext
           );
           const testEvent = {
@@ -1327,21 +1146,10 @@ export default {
             targetPath: "/?pane=native",
             urgent: false,
             color: 0x10b981,
-            ts: new Date().toISOString()
+            ts: new Date().toISOString(),
+            card: { kind: "test" as const }
           };
-          let sendResult;
-          switch (secret.kind) {
-            case "bark":
-              sendResult = await sendBarkNotification(secret, testEvent, env.HUB_PUBLIC_URL);
-              break;
-            case "discord":
-              sendResult = await sendDiscordNotification(secret, testEvent, env.HUB_PUBLIC_URL);
-              break;
-            default: {
-              const _exhaustive: never = secret;
-              throw new Error(`Unhandled channel kind: ${String(_exhaustive)}`);
-            }
-          }
+          const sendResult = await sendExternalNotification(env, target, testEvent);
           const channel = await recordNotifyChannelSendResult(env.DB, chId, sendResult);
           return Response.json({
             ok: true,
@@ -1405,6 +1213,48 @@ export default {
           const routeId = decodePathSegment(notifyRouteMatch[1]!);
           const res = await deleteNotifyRoute(env.DB, routeId);
           return Response.json({ ok: true, deleted_id: res.deletedId });
+        }
+
+        // 2.8 Discord Bot console (admin only)
+        if (request.method === "GET" && pathname === "/api/v1/discord/apps") {
+          requireScope(principal, ["admin"]);
+          return Response.json({ ok: true, apps: await listDiscordApps(env) });
+        }
+
+        if (request.method === "POST" && pathname === "/api/v1/discord/apps") {
+          requireScope(principal, ["admin"]);
+          const body = parseCreateDiscordAppRequest(await readJsonBody(request));
+          return Response.json({ ok: true, app: await createDiscordApp(env, body) }, { status: 201 });
+        }
+
+        const discordAppSyncMatch = /^\/api\/v1\/discord\/apps\/([^/]+)\/commands\/sync$/.exec(pathname);
+        if (request.method === "POST" && discordAppSyncMatch) {
+          requireScope(principal, ["admin"]);
+          const res = await syncDiscordAppCommands(env, decodePathSegment(discordAppSyncMatch[1]!));
+          return Response.json({
+            ok: true,
+            application_id: res.applicationId,
+            command_name: res.commandName,
+            synced_count: res.syncedCount
+          });
+        }
+
+        const discordAppMatch = /^\/api\/v1\/discord\/apps\/([^/]+)$/.exec(pathname);
+        if (request.method === "PATCH" && discordAppMatch) {
+          requireScope(principal, ["admin"]);
+          const appId = decodePathSegment(discordAppMatch[1]!);
+          const body = parsePatchDiscordAppRequest(await readJsonBody(request));
+          return Response.json({ ok: true, app: await patchDiscordApp(env, appId, body) });
+        }
+
+        if (request.method === "DELETE" && discordAppMatch) {
+          requireScope(principal, ["admin"]);
+          const res = await deleteDiscordApp(env.DB, decodePathSegment(discordAppMatch[1]!));
+          return Response.json({
+            ok: true,
+            deleted_id: res.deletedId,
+            invalidated_channels_count: res.invalidatedChannelsCount
+          });
         }
 
         // 2.7 Cross-Machine Coordination Board & Bidirectional Q&A
@@ -1504,17 +1354,7 @@ export default {
           requireScope(principal, ["admin"]);
           const messageId = decodePathSegment(boardAnswerMatch[1]!);
           const body = parseAnswerBoardQuestionRequest(await readJsonBody(request));
-          const res = await answerBoardQuestion(env.DB, principal, messageId, body);
-          ctx.waitUntil(
-            broadcastBoardAnswer(
-              env,
-              res.question,
-              res.answer,
-              res.topic,
-              res.cursor,
-              res.openBoardQuestionCount
-            )
-          );
+          const res = await performAnswerBoardQuestion(env, ctx, principal, messageId, body);
           return Response.json({
             ok: true,
             topic: res.topic,
@@ -1640,6 +1480,11 @@ export default {
       await pruneExpiredBoardEvents(env.DB, getBoardEventsRetentionDays(env), 500);
     } catch (err) {
       console.error("[cron] pruneExpiredBoardEvents failed:", err);
+    }
+    try {
+      await pruneExpiredDiscordRunDrafts(env.DB, 500);
+    } catch (err) {
+      console.error("[cron] pruneExpiredDiscordRunDrafts failed:", err);
     }
   },
 

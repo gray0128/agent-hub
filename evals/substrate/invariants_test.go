@@ -59,6 +59,7 @@ type testHarness struct {
 	releaseSrv     *httptest.Server
 	webhookSrv     *httptest.Server
 	pushSrv        *httptest.Server
+	discord        *mockDiscord
 
 	mu      sync.Mutex
 	daemons []*exec.Cmd
@@ -184,6 +185,8 @@ func newTestHarness(t *testing.T) *testHarness {
 		}
 	}))
 
+	discord := newMockDiscord()
+
 	d1Dir := filepath.Join(tmpDir, "d1-persist")
 	workerDir := filepath.Join(root, "apps", "hub-worker")
 
@@ -217,6 +220,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		"--var", "VAPID_PRIVATE_JWK:"+vapidPrivateJWK,
 		"--var", "VAPID_SUBJECT:mailto:ops@bobocai.win",
 		"--var", "ALLOW_LOOPBACK_PUSH_FOR_TEST:true",
+		"--var", "DISCORD_API_BASE:"+discord.srv.URL,
 	)
 	wranglerCmd.Dir = workerDir
 	wranglerCmd.Env = append(os.Environ(), "CI=1")
@@ -245,6 +249,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		releaseSrv:     releaseSrv,
 		webhookSrv:     webhookSrv,
 		pushSrv:        pushSrv,
+		discord:        discord,
 	}
 
 	t.Cleanup(func() {
@@ -256,6 +261,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		h.releaseSrv.Close()
 		h.webhookSrv.Close()
 		h.pushSrv.Close()
+		h.discord.srv.Close()
 	})
 
 	// Wait until HTTP server accepts /api/v1/auth/me
