@@ -23,6 +23,7 @@ import {
 import { cn, formatShortTime } from "@/lib/utils";
 import type {
   ApiKeyRecord,
+  DiscordAppRecord,
   NodeRecord,
   NotifyChannelRecord,
   NotifyRouteRecord,
@@ -79,18 +80,26 @@ export function BrowserNotifyDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [channels, setChannels] = useState<NotifyChannelRecord[]>([]);
+  const [discordApps, setDiscordApps] = useState<DiscordAppRecord[]>([]);
   const [routes, setRoutes] = useState<NotifyRouteRecord[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(false);
   const [routesLoading, setRoutesLoading] = useState(false);
 
+  // Bot channel validity and the routes permission hint both read the Discord Bot list, so it reloads with channels.
   const refreshChannels = useCallback(async () => {
     setChannelsLoading(true);
     try {
-      const res = await apiClient.fetchNotifyChannels(token);
-      setChannels(res.channels);
-    } catch {
-      // non-fatal refresh
+      const [channelsRes, appsRes] = await Promise.allSettled([
+        apiClient.fetchNotifyChannels(token),
+        apiClient.fetchDiscordApps(token)
+      ]);
+      if (channelsRes.status === "fulfilled") {
+        setChannels(channelsRes.value.channels);
+      }
+      if (appsRes.status === "fulfilled") {
+        setDiscordApps(appsRes.value.apps);
+      }
     } finally {
       setChannelsLoading(false);
     }
@@ -614,6 +623,7 @@ export function BrowserNotifyDialog({
             <ExternalChannelsPanel
               token={token}
               channels={channels}
+              discordApps={discordApps}
               loading={channelsLoading}
               onChannelsChange={setChannels}
               onRefresh={() => {
@@ -630,6 +640,7 @@ export function BrowserNotifyDialog({
               token={token}
               nodes={nodes}
               channels={channels}
+              discordApps={discordApps}
               apiKeys={apiKeys}
               routes={routes}
               loading={routesLoading}

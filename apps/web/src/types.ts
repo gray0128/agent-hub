@@ -130,10 +130,23 @@ export interface BarkNotifyChannelRecord extends NotifyChannelBaseRecord {
   has_auth_header: boolean;
 }
 
-export interface DiscordNotifyChannelRecord extends NotifyChannelBaseRecord {
+export type DiscordTransport = "webhook" | "bot";
+
+export interface DiscordWebhookNotifyChannelRecord extends NotifyChannelBaseRecord {
   kind: "discord";
+  discord_transport: "webhook";
   discord_username: string;
 }
+
+export interface DiscordBotNotifyChannelRecord extends NotifyChannelBaseRecord {
+  kind: "discord";
+  discord_transport: "bot";
+  /** `null` once the referenced Bot is deleted (FK `ON DELETE SET NULL`); the channel is then invalid. */
+  discord_app_id: string | null;
+  discord_app_name: string;
+}
+
+export type DiscordNotifyChannelRecord = DiscordWebhookNotifyChannelRecord | DiscordBotNotifyChannelRecord;
 
 export type NotifyChannelRecord = BarkNotifyChannelRecord | DiscordNotifyChannelRecord;
 
@@ -150,9 +163,18 @@ export type CreateNotifyChannelPayload =
     }
   | {
       kind: "discord";
+      discord_transport?: "webhook";
       name: string;
       webhook_url: string;
       username?: string;
+      enabled?: boolean;
+    }
+  | {
+      kind: "discord";
+      discord_transport: "bot";
+      name: string;
+      discord_app_id: string;
+      channel_id: string;
       enabled?: boolean;
     };
 
@@ -174,9 +196,59 @@ export interface PatchDiscordNotifyChannelPayload {
   username?: string;
 }
 
+export interface PatchDiscordBotNotifyChannelPayload {
+  name?: string;
+  enabled?: boolean;
+  discord_app_id?: string;
+  channel_id?: string;
+}
+
 export type PatchNotifyChannelPayload =
   | PatchBarkNotifyChannelPayload
-  | PatchDiscordNotifyChannelPayload;
+  | PatchDiscordNotifyChannelPayload
+  | PatchDiscordBotNotifyChannelPayload;
+
+export interface DiscordAppRecord {
+  application_id: string;
+  name: string;
+  key_id: string;
+  key_name: string;
+  key_scope: "admin" | "client";
+  allowed_user_ids: string[];
+  command_name: string;
+  enabled: boolean;
+  /** `discord_app_valid`: enabled and the bound key is not revoked. */
+  valid: boolean;
+  interactions_url: string;
+  last_used_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateDiscordAppPayload {
+  application_id: string;
+  public_key: string;
+  bot_token: string;
+  key_id: string;
+  allowed_user_ids: string[];
+  command_name?: string;
+}
+
+export interface PatchDiscordAppPayload {
+  key_id?: string;
+  bot_token?: string;
+  allowed_user_ids?: string[];
+  command_name?: string;
+  enabled?: boolean;
+  name?: string;
+}
+
+export interface DiscordCommandsSyncResponse {
+  ok: true;
+  application_id: string;
+  command_name: string;
+  synced_count: number;
+}
 
 export interface NotifyChannelTestResponse {
   ok: true;

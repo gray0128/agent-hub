@@ -3,26 +3,40 @@ import { Pencil, Plus, RefreshCw, Send, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { apiClient, ApiClientError } from "@/lib/api-client";
 import { cn, formatShortTime } from "@/lib/utils";
 import type {
   CreateNotifyChannelPayload,
+  DiscordAppRecord,
+  DiscordTransport,
   ExternalNotifyChannelKind,
   NotifyChannelRecord,
   NotifyChannelTestResponse,
   PatchBarkNotifyChannelPayload,
-  PatchDiscordNotifyChannelPayload
+  PatchDiscordBotNotifyChannelPayload,
+  PatchDiscordNotifyChannelPayload,
+  PatchNotifyChannelPayload
 } from "@/types";
 
 export interface ExternalChannelsPanelProps {
   token: string;
   channels: NotifyChannelRecord[];
+  discordApps: DiscordAppRecord[];
   loading: boolean;
   onChannelsChange: (channels: NotifyChannelRecord[]) => void;
   onRefresh: () => void;
   onChannelMutated: () => void;
 }
+
+const SNOWFLAKE_RE = /^[0-9]{17,20}$/;
 
 function formatChannelKindLabel(kind: ExternalNotifyChannelKind): string {
   switch (kind) {
@@ -37,9 +51,17 @@ function formatChannelKindLabel(kind: ExternalNotifyChannelKind): string {
   }
 }
 
+/** 02 §5.3: a Bot channel is usable only while its referenced Bot exists and is valid. */
+function isChannelUsable(ch: NotifyChannelRecord, discordApps: DiscordAppRecord[]): boolean {
+  if (ch.kind !== "discord" || ch.discord_transport !== "bot") return true;
+  const app = ch.discord_app_id ? discordApps.find((a) => a.application_id === ch.discord_app_id) : undefined;
+  return Boolean(app?.valid);
+}
+
 export function ExternalChannelsPanel({
   token,
   channels,
+  discordApps,
   loading,
   onChannelsChange,
   onRefresh,
@@ -58,8 +80,11 @@ export function ExternalChannelsPanel({
   const [clearAuthHeader, setClearAuthHeader] = useState(false);
 
   // Discord fields
+  const [discordTransport, setDiscordTransport] = useState<DiscordTransport>("webhook");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [discordUsername, setDiscordUsername] = useState("");
+  const [discordAppId, setDiscordAppId] = useState("");
+  const [botChannelId, setBotChannelId] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
   const [busyChannelId, setBusyChannelId] = useState<string | null>(null);
@@ -83,6 +108,9 @@ export function ExternalChannelsPanel({
     setClearAuthHeader(false);
     setWebhookUrl("");
     setDiscordUsername("");
+    setDiscordTransport("webhook");
+    setDiscordAppId("");
+    setBotChannelId("");
     setErrorMsg(null);
   }
 
@@ -95,14 +123,19 @@ export function ExternalChannelsPanel({
     setAuthHeader("");
     setClearAuthHeader(false);
     setWebhookUrl("");
+    setBotChannelId("");
     if (ch.kind === "bark") {
       setBarkGroup(ch.bark_group);
       setBarkSound(ch.bark_sound);
       setDiscordUsername("");
+      setDiscordTransport("webhook");
+      setDiscordAppId("");
     } else {
       setBarkGroup("");
       setBarkSound("");
-      setDiscordUsername(ch.discord_username);
+      setDiscordTransport(ch.discord_transport);
+      setDiscordUsername(ch.discord_transport === "webhook" ? ch.discord_username : "");
+      setDiscordAppId(ch.discord_transport === "bot" ? ch.discord_app_id ?? "" : "");
     }
     setErrorMsg(null);
   }
@@ -120,46 +153,47 @@ export function ExternalChannelsPanel({
 
     try {
       if (editingChannel) {
+        let patch: PatchNotifyChannelPayload;
         if (editingChannel.kind === "bark") {
-          const patch: PatchBarkNotifyChannelPayload = {};
-          if (trimmedName !== editingChannel.name) patch.name = trimmedName;
-          if (serverUrl.trim()) patch.server_url = serverUrl.trim();
-          if (deviceKey.trim()) patch.device_key = deviceKey.trim();
-          if (barkGroup.trim() !== editingChannel.bark_group) patch.group = barkGroup.trim();
-          if (barkSound.trim() !== editingChannel.bark_sound) patch.sound = barkSound.trim();
+          const barkPatch: PatchBarkNotifyChannelPayload = {};
+          if (trimmedName !== editingChannel.name) barkPatch.name = trimmedName;
+          if (serverUrl.trim()) barkPatch.server_url = serverUrl.trim();
+          if (deviceKey.trim()) barkPatch.device_key = deviceKey.trim();
+          if (barkGroup.trim() !== editingChannel.bark_group) barkPatch.group = barkGroup.trim();
+          if (barkSound.trim() !== editingChannel.bark_sound) barkPatch.sound = barkSound.trim();
           if (clearAuthHeader) {
-            patch.clear_auth_header = true;
+            barkPatch.clear_auth_header = true;
           } else if (authHeader.trim()) {
-            patch.auth_header = authHeader.trim();
+            barkPatch.auth_header = authHeader.trim();
           }
-
-          if (Object.keys(patch).length === 0) {
-            resetForm(editingChannel.kind);
-            return;
+          patch = barkPatch;
+        } else if (editingChannel.discord_transport === "bot") {
+          const botPatch: PatchDiscordBotNotifyChannelPayload = {};
+          if (trimmedName !== editingChannel.name) botPatch.name = trimmedName;
+          if (discordAppId && discordAppId !== editingChannel.discord_app_id) {
+            botPatch.discord_app_id = discordAppId;
           }
-
-          const res = await apiClient.patchNotifyChannel(token, editingChannel.id, patch);
-          onChannelsChange(channels.map((c) => (c.id === res.channel.id ? res.channel : c)));
-          onChannelMutated();
-          resetForm(editingChannel.kind);
+          if (botChannelId.trim()) botPatch.channel_id = botChannelId.trim();
+          patch = botPatch;
         } else {
-          const patch: PatchDiscordNotifyChannelPayload = {};
-          if (trimmedName !== editingChannel.name) patch.name = trimmedName;
-          if (webhookUrl.trim()) patch.webhook_url = webhookUrl.trim();
+          const webhookPatch: PatchDiscordNotifyChannelPayload = {};
+          if (trimmedName !== editingChannel.name) webhookPatch.name = trimmedName;
+          if (webhookUrl.trim()) webhookPatch.webhook_url = webhookUrl.trim();
           if (discordUsername.trim() !== editingChannel.discord_username) {
-            patch.username = discordUsername.trim();
+            webhookPatch.username = discordUsername.trim();
           }
-
-          if (Object.keys(patch).length === 0) {
-            resetForm(editingChannel.kind);
-            return;
-          }
-
-          const res = await apiClient.patchNotifyChannel(token, editingChannel.id, patch);
-          onChannelsChange(channels.map((c) => (c.id === res.channel.id ? res.channel : c)));
-          onChannelMutated();
-          resetForm(editingChannel.kind);
+          patch = webhookPatch;
         }
+
+        if (Object.keys(patch).length === 0) {
+          resetForm(editingChannel.kind);
+          return;
+        }
+
+        const res = await apiClient.patchNotifyChannel(token, editingChannel.id, patch);
+        onChannelsChange(channels.map((c) => (c.id === res.channel.id ? res.channel : c)));
+        onChannelMutated();
+        resetForm(editingChannel.kind);
       } else {
         let payload: CreateNotifyChannelPayload;
         if (kind === "bark") {
@@ -176,6 +210,22 @@ export function ExternalChannelsPanel({
             ...(barkGroup.trim() ? { group: barkGroup.trim() } : {}),
             ...(barkSound.trim() ? { sound: barkSound.trim() } : {}),
             ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {})
+          };
+        } else if (discordTransport === "bot") {
+          if (!discordAppId) {
+            setErrorMsg("请选择发送 Bot。");
+            return;
+          }
+          if (!botChannelId.trim()) {
+            setErrorMsg("请填写 Discord 频道 ID。");
+            return;
+          }
+          payload = {
+            kind: "discord",
+            discord_transport: "bot",
+            name: trimmedName,
+            discord_app_id: discordAppId,
+            channel_id: botChannelId.trim()
           };
         } else {
           const trimmedWebhook = webhookUrl.trim();
@@ -488,51 +538,167 @@ export function ExternalChannelsPanel({
               </div>
             </>
           ) : (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_180px]">
-              <div>
-                <label
-                  htmlFor="notify-discord-webhook"
-                  className="mb-1 block text-[11px] text-muted-foreground"
-                >
-                  Discord Webhook URL
-                </label>
-                <Input
-                  id="notify-discord-webhook"
-                  data-testid="channel-discord-webhook-input"
-                  type="password"
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  placeholder={
-                    editingChannel
-                      ? `留空保持不变（当前主机：${editingChannel.target_host}）`
-                      : "https://discord.com/api/webhooks/<id>/<token>"
-                  }
-                  autoComplete="new-password"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                />
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] text-muted-foreground">发送方式</span>
+                {editingChannel ? (
+                  <Badge
+                    variant="outline"
+                    data-testid="channel-discord-transport-readonly"
+                    className="text-[10px]"
+                  >
+                    {discordTransport === "bot" ? "Bot（交互卡片）" : "Webhook（只读通知）"}
+                  </Badge>
+                ) : (
+                  <div className="inline-flex rounded-[5px] border border-border bg-background/60 p-0.5 gap-0.5">
+                    {(
+                      [
+                        ["webhook", "Webhook（只读通知）"],
+                        ["bot", "Bot（交互卡片）"]
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        data-testid={`channel-discord-transport-${value}`}
+                        aria-pressed={discordTransport === value}
+                        onClick={() => {
+                          setDiscordTransport(value);
+                          setErrorMsg(null);
+                        }}
+                        className={cn(
+                          "inline-flex min-h-11 sm:min-h-0 sm:h-6 items-center rounded-[4px] px-2.5 text-xs sm:text-[11px] font-medium transition-colors duration-150 cursor-pointer",
+                          discordTransport === value
+                            ? "bg-accent text-accent-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-              <div>
-                <label
-                  htmlFor="notify-discord-username"
-                  className="mb-1 block text-[11px] text-muted-foreground"
-                >
-                  显示名称（可选）
-                </label>
-                <Input
-                  id="notify-discord-username"
-                  data-testid="channel-discord-username-input"
-                  value={discordUsername}
-                  onChange={(e) => setDiscordUsername(e.target.value)}
-                  placeholder="默认 agent-hub"
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                />
-              </div>
-            </div>
+
+              {discordTransport === "bot" ? (
+                discordApps.length === 0 ? (
+                  <div
+                    data-testid="channel-discord-no-bots"
+                    className="rounded-[5px] border border-border bg-background/60 px-2.5 py-2 text-[11px] text-muted-foreground"
+                  >
+                    尚未登记 Discord Bot。请先在「API Keys」中为 admin 或 client Key 选择「添加 Discord Bot」。
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="notify-discord-bot"
+                        className="mb-1 block text-[11px] text-muted-foreground"
+                      >
+                        发送 Bot
+                      </label>
+                      <Select value={discordAppId} onValueChange={setDiscordAppId}>
+                        <SelectTrigger
+                          id="notify-discord-bot"
+                          aria-label="发送 Bot"
+                          data-testid="channel-discord-bot-select"
+                        >
+                          <SelectValue placeholder="选择已登记的 Discord Bot" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {discordApps.map((app) => (
+                            <SelectItem
+                              key={app.application_id}
+                              value={app.application_id}
+                              disabled={!app.valid}
+                              data-testid={`channel-discord-bot-option-${app.application_id}`}
+                            >
+                              {app.name || app.application_id} · {app.key_name}
+                              {app.valid ? "" : " · 已失效"}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="notify-discord-channel-id"
+                        className="mb-1 block text-[11px] text-muted-foreground"
+                      >
+                        频道 ID
+                      </label>
+                      <Input
+                        id="notify-discord-channel-id"
+                        data-testid="channel-discord-channel-id-input"
+                        inputMode="numeric"
+                        value={botChannelId}
+                        onChange={(e) => setBotChannelId(e.target.value)}
+                        placeholder={editingChannel ? "留空保持不变（已加密存储）" : "频道右键「复制频道 ID」"}
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        className="font-mono tabular-nums"
+                      />
+                      {botChannelId.trim() && !SNOWFLAKE_RE.test(botChannelId.trim()) ? (
+                        <span
+                          data-testid="channel-discord-channel-id-hint"
+                          className="mt-1 block text-[10px] text-[var(--status-failed)]"
+                        >
+                          频道 ID 应为 17–20 位数字
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_180px]">
+                  <div>
+                    <label
+                      htmlFor="notify-discord-webhook"
+                      className="mb-1 block text-[11px] text-muted-foreground"
+                    >
+                      Discord Webhook URL
+                    </label>
+                    <Input
+                      id="notify-discord-webhook"
+                      data-testid="channel-discord-webhook-input"
+                      type="password"
+                      value={webhookUrl}
+                      onChange={(e) => setWebhookUrl(e.target.value)}
+                      placeholder={
+                        editingChannel
+                          ? `留空保持不变（当前主机：${editingChannel.target_host}）`
+                          : "https://discord.com/api/webhooks/<id>/<token>"
+                      }
+                      autoComplete="new-password"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="notify-discord-username"
+                      className="mb-1 block text-[11px] text-muted-foreground"
+                    >
+                      显示名称（可选）
+                    </label>
+                    <Input
+                      id="notify-discord-username"
+                      data-testid="channel-discord-username-input"
+                      value={discordUsername}
+                      onChange={(e) => setDiscordUsername(e.target.value)}
+                      placeholder="默认 agent-hub"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                    />
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -573,19 +739,22 @@ export function ExternalChannelsPanel({
           </div>
         ) : channels.length === 0 ? (
           <div className="px-3 py-5 text-center text-[11px] text-muted-foreground">
-            暂无外部渠道，添加 Bark 或 Discord Webhook 后即可在「路由规则」按设备与项目绑定分流。
+            暂无外部渠道，添加 Bark 或 Discord（Webhook / Bot）后即可在「路由规则」按设备与项目绑定分流。
           </div>
         ) : (
           <div className="divide-y divide-border">
             {channels.map((ch) => {
               const isBusy = busyChannelId === ch.id;
               const testRes = testResults[ch.id];
+              const usable = isChannelUsable(ch, discordApps);
 
               return (
                 <div
                   key={ch.id}
                   data-testid={`notify-channel-row-${ch.id}`}
                   data-channel-kind={ch.kind}
+                  data-discord-transport={ch.kind === "discord" ? ch.discord_transport : undefined}
+                  data-channel-valid={usable ? "true" : "false"}
                   className="space-y-2 px-3 py-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -596,6 +765,26 @@ export function ExternalChannelsPanel({
                       <span className="truncate text-xs font-medium text-foreground">
                         {ch.name}
                       </span>
+                      {ch.kind === "discord" ? (
+                        <Badge
+                          variant="outline"
+                          data-testid={`channel-transport-badge-${ch.id}`}
+                          className="font-mono text-[10px]"
+                        >
+                          {ch.discord_transport === "bot"
+                            ? `Bot: ${ch.discord_app_name || ch.discord_app_id || "已删除"}`
+                            : "Webhook"}
+                        </Badge>
+                      ) : null}
+                      {!usable ? (
+                        <Badge
+                          variant="failed"
+                          data-testid={`channel-invalid-badge-${ch.id}`}
+                          className="text-[10px]"
+                        >
+                          渠道已停用/失效
+                        </Badge>
+                      ) : null}
                       {!ch.enabled ? (
                         <Badge variant="outline" className="text-[10px]">
                           已停用
@@ -659,7 +848,7 @@ export function ExternalChannelsPanel({
                     <span>主机：{ch.target_host}</span>
                     {ch.kind === "bark" && ch.bark_group ? <span>分组：{ch.bark_group}</span> : null}
                     {ch.kind === "bark" && ch.bark_sound ? <span>铃声：{ch.bark_sound}</span> : null}
-                    {ch.kind === "discord" && ch.discord_username ? (
+                    {ch.kind === "discord" && ch.discord_transport === "webhook" && ch.discord_username ? (
                       <span>发送名：{ch.discord_username}</span>
                     ) : null}
                     <span>失败计数：{ch.failure_count}</span>

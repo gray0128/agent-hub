@@ -17,6 +17,7 @@ import { DEFAULT_PUSH_EVENT_FILTER, PUSH_EVENT_FILTER_OPTIONS } from "@/lib/brow
 import { cn } from "@/lib/utils";
 import type {
   ApiKeyRecord,
+  DiscordAppRecord,
   NodeRecord,
   NotifyChannelRecord,
   NotifyRouteRecord,
@@ -28,6 +29,7 @@ export interface NotifyRoutesPanelProps {
   token: string;
   nodes: NodeRecord[];
   channels: NotifyChannelRecord[];
+  discordApps: DiscordAppRecord[];
   apiKeys: ApiKeyRecord[];
   routes: NotifyRouteRecord[];
   loading: boolean;
@@ -37,6 +39,12 @@ export interface NotifyRoutesPanelProps {
 }
 
 const ALL_NODES_VALUE = "__all_nodes__";
+
+/** Card actions behind these events are admin-only (RFC-0002 §5.2), so a `client` Bot can only link out. */
+const ADMIN_ONLY_CARD_EVENTS: readonly PushEventFilterKey[] = [
+  "board_question_opened",
+  "native_interaction_needed"
+];
 
 const EVENT_LABEL_MAP = new Map<PushEventFilterKey, string>(
   PUSH_EVENT_FILTER_OPTIONS.map((opt) => [opt.key, opt.label])
@@ -76,6 +84,7 @@ export function NotifyRoutesPanel({
   token,
   nodes,
   channels,
+  discordApps,
   apiKeys,
   routes,
   loading,
@@ -145,6 +154,24 @@ export function NotifyRoutesPanel({
     if (decoded.kind === "discord") return discordTargets.some((c) => c.id === decoded.id);
     return botWebhookTargets.some((k) => k.id === decoded.id);
   }, [barkTargets, botWebhookTargets, discordTargets, targetValue]);
+
+  const discordAppById = useMemo(
+    () => new Map(discordApps.map((app) => [app.application_id, app])),
+    [discordApps]
+  );
+
+  const showBotPermissionHint = useMemo(() => {
+    const decoded = decodeTargetValue(targetValue);
+    if (decoded?.kind !== "discord") return false;
+    const channel = discordTargets.find((c) => c.id === decoded.id);
+    if (channel?.kind !== "discord" || channel.discord_transport !== "bot" || !channel.discord_app_id) {
+      return false;
+    }
+    return (
+      discordAppById.get(channel.discord_app_id)?.key_scope === "client" &&
+      eventFilter.some((key) => ADMIN_ONLY_CARD_EVENTS.includes(key))
+    );
+  }, [discordAppById, discordTargets, eventFilter, targetValue]);
 
   function resetForm() {
     setEditingId(null);
@@ -385,14 +412,18 @@ export function NotifyRoutesPanel({
                   <SelectGroup>
                     {discordTargets.map((c) => {
                       const val = encodeTargetValue("discord", c.id);
+                      const isBot = c.kind === "discord" && c.discord_transport === "bot";
+                      const botApp =
+                        isBot && c.discord_app_id ? discordAppById.get(c.discord_app_id) : undefined;
                       return (
                         <SelectItem
                           key={val}
                           value={val}
                           data-testid={`route-target-option-discord-${c.id}`}
                         >
-                          [Discord] {c.name} ({c.target_host})
+                          [{isBot ? "Discord Bot" : "Discord"}] {c.name} ({c.target_host})
                           {!c.enabled ? " · 已停用" : ""}
+                          {isBot && !botApp?.valid ? " · Bot 已失效" : ""}
                         </SelectItem>
                       );
                     })}
@@ -540,6 +571,11 @@ export function NotifyRoutesPanel({
               );
             })}
           </div>
+          {showBotPermissionHint ? (
+            <p data-testid="route-bot-permission-hint" className="text-[11px] text-muted-foreground">
+              目标 Bot 的 Key 无权执行此类动作，卡片将只包含查看链接
+            </p>
+          ) : null}
         </div>
 
         <div className="flex justify-end pt-0.5">

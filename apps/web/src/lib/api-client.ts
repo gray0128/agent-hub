@@ -9,11 +9,14 @@ import type {
   BoardTopicStatus,
   CreateBoardMessagePayload,
   CreateBoardTopicPayload,
+  CreateDiscordAppPayload,
   CreateNotifyChannelPayload,
   CreateNotifyRoutePayload,
   CreatePlanPayload,
   CreatePlanResponse,
   CreateRunPayload,
+  DiscordAppRecord,
+  DiscordCommandsSyncResponse,
   NativeEventAgentName,
   NativeEventKind,
   NativeEventNotifyStatus,
@@ -25,6 +28,7 @@ import type {
   NotifyChannelTestResponse,
   NotifyRouteRecord,
   PatchBoardTopicPayload,
+  PatchDiscordAppPayload,
   PatchNotifyChannelPayload,
   PatchNotifyRoutePayload,
   PushConfigRecord,
@@ -574,6 +578,47 @@ export const apiClient = {
       `/api/v1/notify-routes/${encodeURIComponent(routeId)}`,
       token,
       { method: "DELETE" }
+    );
+  },
+
+  fetchDiscordApps(token: string) {
+    return requestJson<{ ok: true; apps: DiscordAppRecord[] }>("/api/v1/discord/apps", token);
+  },
+
+  createDiscordApp(token: string, body: CreateDiscordAppPayload) {
+    return requestJson<{ ok: true; app: DiscordAppRecord }>("/api/v1/discord/apps", token, {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+  },
+
+  patchDiscordApp(token: string, applicationId: string, patch: PatchDiscordAppPayload) {
+    return requestJson<{ ok: true; app: DiscordAppRecord }>(
+      `/api/v1/discord/apps/${encodeURIComponent(applicationId)}`,
+      token,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch)
+      }
+    );
+  },
+
+  deleteDiscordApp(token: string, applicationId: string) {
+    return requestJson<{ ok: true; deleted_id: string; invalidated_channels_count: number }>(
+      `/api/v1/discord/apps/${encodeURIComponent(applicationId)}`,
+      token,
+      { method: "DELETE" }
+    );
+  },
+
+  syncDiscordAppCommands(token: string, applicationId: string) {
+    return requestJson<DiscordCommandsSyncResponse>(
+      `/api/v1/discord/apps/${encodeURIComponent(applicationId)}/commands/sync`,
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
     );
   },
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, KeyRound, Pencil, Plus, Terminal, Trash2, X } from "lucide-react";
+import { Bot, Download, KeyRound, Pencil, Plus, Terminal, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +23,7 @@ import { formatShortTime } from "@/lib/utils";
 import { useFleetStore } from "@/stores/fleet-store";
 import type { ApiKeyRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
+import { DiscordAppsPanel } from "./DiscordAppsPanel";
 
 export interface OnboardingDialogProps {
   open: boolean;
@@ -425,6 +426,8 @@ export function KeysDialog({
   const [editWebhookKey, setEditWebhookKey] = useState("");
   const [editClearWebhook, setEditClearWebhook] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [discordRegisterKeyId, setDiscordRegisterKeyId] = useState<string | null>(null);
+  const [keysMutationVersion, setKeysMutationVersion] = useState(0);
 
   async function loadKeys() {
     if (!hasSession || !isAdmin) return;
@@ -445,6 +448,7 @@ export function KeysDialog({
       setFreshCreated(null);
       setEditingKeyId(null);
       setConfirmRevokeId(null);
+      setDiscordRegisterKeyId(null);
       if (isAdmin) {
         void loadKeys();
       } else {
@@ -496,6 +500,7 @@ export function KeysDialog({
       setWebhookUrl("");
       setWebhookKey("");
       await loadKeys();
+      setKeysMutationVersion((v) => v + 1);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "创建密钥失败");
     }
@@ -533,6 +538,7 @@ export function KeysDialog({
       await apiClient.patchKey(token, keyId, body);
       setEditingKeyId(null);
       await loadKeys();
+      setKeysMutationVersion((v) => v + 1);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "更新密钥绑定失败");
     } finally {
@@ -549,7 +555,11 @@ export function KeysDialog({
       if (editingKeyId === keyId) {
         setEditingKeyId(null);
       }
+      if (discordRegisterKeyId === keyId) {
+        setDiscordRegisterKeyId(null);
+      }
       await loadKeys();
+      setKeysMutationVersion((v) => v + 1);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "吊销密钥失败");
     }
@@ -854,6 +864,23 @@ export function KeysDialog({
                               </>
                             ) : (
                               <>
+                                {item.scope !== "node" && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => {
+                                      setEditingKeyId(null);
+                                      setDiscordRegisterKeyId(item.id);
+                                    }}
+                                    data-testid={`add-discord-bot-${item.id}`}
+                                    aria-label={`为 ${item.name} 添加 Discord Bot`}
+                                    className="min-h-11 sm:min-h-0 sm:h-7"
+                                  >
+                                    <Bot className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                                    添加 Discord Bot
+                                  </Button>
+                                )}
                                 {item.scope === "client" && (
                                   <Button
                                     type="button"
@@ -1027,6 +1054,14 @@ export function KeysDialog({
               </div>
             )}
           </div>
+
+          <DiscordAppsPanel
+            token={token}
+            keys={keys}
+            refreshVersion={keysMutationVersion}
+            registerKeyId={discordRegisterKeyId}
+            onCloseRegister={() => setDiscordRegisterKeyId(null)}
+          />
         </div>
         )}
       </DialogContent>
