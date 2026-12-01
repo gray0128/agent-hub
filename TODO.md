@@ -2,6 +2,8 @@
 
 ## Todo
 
+- [ ] 使用 ACP 协议与 Agent 通信
+
 ## Doing
 
 - [ ] `RFC-0001 Slice 3`（[Issue #4](https://github.com/gray0128/agent-hub/issues/4)）：交付受控任务 `labels` 筛选与可选结构化产物校验（[0010_labels_and_structured_result.sql](./apps/hub-worker/migrations/0010_labels_and_structured_result.sql)、无 `eval` 受限 Draft 2020-12 校验器 `json-schema-subset.ts`、`AHUB_RESULT_FILE` 隔离注入与清理、`RESULT_SCHEMA_MISMATCH` 保留 `output_md`、`ahub run --label --result-schema` / `ahub runs --label` / `ahub result --data`、Web 标签筛选与结构化结果视图及 `I-16`–`I-17` / `E-15` / Phase 4d / `MG-6`–`MG-7`）
