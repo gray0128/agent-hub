@@ -1139,19 +1139,168 @@ func extractLastAssistantText(msgs []interface{}) string {
 	return ""
 }
 
+var (
+	summaryLocalFileLinkRe = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
+	summaryHRRe            = regexp.MustCompile(`^\s*([-*_]\s*){3,}$`)
+	summaryFenceRe         = regexp.MustCompile("^\\s*(`{3,}|~{3,})")
+	summaryHeadingRe       = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
+	summaryListPrefixRe    = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+`)
+	summaryTableSepCellRe  = regexp.MustCompile(`^:?-{3,}:?$`)
+)
+
+func stripSummaryLocalLinks(s string) string {
+	return summaryLocalFileLinkRe.ReplaceAllString(s, "$1")
+}
+
+func splitSummaryTableRow(line string) ([]string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.Contains(trimmed, "|") {
+		return nil, false
+	}
+	body := strings.TrimPrefix(trimmed, "|")
+	if strings.HasSuffix(body, "|") && !strings.HasSuffix(body, `\|`) {
+		body = strings.TrimSuffix(body, "|")
+	}
+	var cells []string
+	var cur strings.Builder
+	for i := 0; i < len(body); i++ {
+		if body[i] == '\\' && i+1 < len(body) && body[i+1] == '|' {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if body[i] == '|' {
+			cells = append(cells, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(body[i])
+	}
+	cells = append(cells, strings.TrimSpace(cur.String()))
+	if len(cells) < 2 {
+		return nil, false
+	}
+	return cells, true
+}
+
+func isSummaryTableSeparator(line string) bool {
+	cells, ok := splitSummaryTableRow(line)
+	if !ok {
+		return false
+	}
+	for _, c := range cells {
+		if !summaryTableSepCellRe.MatchString(c) {
+			return false
+		}
+	}
+	return true
+}
+
 func buildSummary(outputMD, fallback string) string {
-	trimmed := strings.TrimSpace(outputMD)
+	normalized := strings.ReplaceAll(strings.ReplaceAll(outputMD, "\r\n", "\n"), "\r", "\n")
+	trimmed := strings.TrimSpace(normalized)
 	if trimmed == "" {
 		return truncateStr(fallback, 280)
 	}
 	lines := strings.Split(trimmed, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
-		if line != "" {
-			return truncateStr(line, 280)
+	var prose []string
+	var headingFallback string
+	var firstFallback string
+	var fenceChar byte
+	fenceLen := 0
+
+	for _, rawLine := range lines {
+		if m := summaryFenceRe.FindStringSubmatch(rawLine); len(m) > 1 {
+			marker := m[1]
+			if fenceLen == 0 {
+				fenceChar = marker[0]
+				fenceLen = len(marker)
+				if len(prose) > 0 {
+					break
+				}
+				continue
+			}
+			if marker[0] == fenceChar && len(marker) >= fenceLen && strings.TrimSpace(rawLine) == marker {
+				fenceChar = 0
+				fenceLen = 0
+				continue
+			}
+		}
+
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			if len(prose) > 0 {
+				break
+			}
+			continue
+		}
+		if fenceLen > 0 {
+			if firstFallback == "" {
+				firstFallback = line
+			}
+			continue
+		}
+		if summaryHRRe.MatchString(line) || isSummaryTableSeparator(line) {
+			if len(prose) > 0 {
+				break
+			}
+			continue
+		}
+		if hm := summaryHeadingRe.FindStringSubmatch(line); len(hm) > 1 {
+			if len(prose) > 0 {
+				break
+			}
+			cleanHeading := strings.TrimSpace(stripSummaryLocalLinks(hm[1]))
+			if headingFallback == "" && cleanHeading != "" {
+				headingFallback = cleanHeading
+			}
+			continue
+		}
+		if cells, ok := splitSummaryTableRow(line); ok {
+			if len(prose) > 0 {
+				break
+			}
+			var nonEmpty []string
+			for _, c := range cells {
+				if c != "" {
+					nonEmpty = append(nonEmpty, c)
+				}
+			}
+			joined := strings.TrimSpace(stripSummaryLocalLinks(strings.Join(nonEmpty, " · ")))
+			if firstFallback == "" && joined != "" {
+				firstFallback = joined
+			}
+			continue
+		}
+
+		cleaned := line
+		for strings.HasPrefix(cleaned, ">") {
+			cleaned = strings.TrimSpace(strings.TrimPrefix(cleaned, ">"))
+		}
+		cleaned = strings.TrimSpace(summaryListPrefixRe.ReplaceAllString(cleaned, ""))
+		cleaned = strings.TrimSpace(stripSummaryLocalLinks(cleaned))
+		if cleaned == "" {
+			continue
+		}
+		if firstFallback == "" {
+			firstFallback = cleaned
+		}
+		prose = append(prose, cleaned)
+		if utf8.RuneCountInString(strings.Join(prose, " ")) >= 280 {
+			break
 		}
 	}
-	return truncateStr(trimmed, 280)
+
+	if len(prose) > 0 {
+		return truncateStr(strings.Join(prose, " "), 280)
+	}
+	if headingFallback != "" {
+		return truncateStr(headingFallback, 280)
+	}
+	if firstFallback != "" {
+		return truncateStr(firstFallback, 280)
+	}
+	return truncateStr(fallback, 280)
 }
 
 func truncateStr(s string, maxChars int) string {

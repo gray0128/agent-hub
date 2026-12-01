@@ -848,3 +848,68 @@ func TestBuildCommandSpecClaudeEffort(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSummaryExtractsLeadParagraph(t *testing.T) {
+	cases := []struct {
+		name     string
+		outputMD string
+		fallback string
+		want     string
+	}{
+		{
+			name: "structured report picks lead conclusion over trailing footnote",
+			outputMD: strings.Join([]string{
+				"已为三台主机全局安装 lencx/skills 中的两个 skill。",
+				"",
+				"### 安装与验证结果",
+				"",
+				"| 主机 | 状态 |",
+				"| --- | --- |",
+				"| MacMini | tracked |",
+				"",
+				"- 该避坑经验已通过 memctl 追加记录至 [antigravity-skills-path.md](file:///Users/demo/memory/notes/antigravity-skills-path.md)。",
+			}, "\n"),
+			fallback: "Completed",
+			want:     "已为三台主机全局安装 lencx/skills 中的两个 skill。",
+		},
+		{
+			name:     "skips leading heading and picks first prose paragraph",
+			outputMD: "## 结论\n\n任务已完成，全部测试通过。\n\n## 附注\n\n次要信息。",
+			fallback: "Completed",
+			want:     "任务已完成，全部测试通过。",
+		},
+		{
+			name:     "skips leading fenced code block before prose",
+			outputMD: "```bash\necho debug\n```\n\n部署成功，版本 v0.3.1 已上线。",
+			fallback: "Completed",
+			want:     "部署成功，版本 v0.3.1 已上线。",
+		},
+		{
+			name:     "cleans local file links and bullet prefixes",
+			outputMD: "- 已更新 [adapters.go](file:///Volumes/demo/internal/runner/adapters.go) 中的摘要提取。",
+			fallback: "Completed",
+			want:     "已更新 adapters.go 中的摘要提取。",
+		},
+		{
+			name:     "heading only falls back to heading text",
+			outputMD: "# 部署完成",
+			fallback: "Completed",
+			want:     "部署完成",
+		},
+		{
+			name:     "empty output uses fallback",
+			outputMD: "   \n\n  ",
+			fallback: "Completed",
+			want:     "Completed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildSummary(tc.outputMD, tc.fallback)
+			if got != tc.want {
+				t.Fatalf("buildSummary() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

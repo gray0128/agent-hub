@@ -14,6 +14,7 @@ import {
   decryptNotifyChannelTarget,
   type ExternalNotifyEvent,
   type ExternalNotifyTarget,
+  extractLeadSummary,
   extractProjectBasename,
   getNotifyChannelWithSecret,
   recordNotifyChannelSendResult,
@@ -724,6 +725,45 @@ async function processDeliveryWebhook(
   message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
 }
 
+function buildRunNotificationBodies(
+  run: Pick<RunRow, "output_md" | "summary" | "error_message" | "prompt" | "workdir">,
+  trigger: string
+): { shortBody: string; discordBody: string } {
+  const outputText = (run.output_md ?? "").trim();
+  const summaryText = (run.summary ?? "").trim();
+  const errText = (run.error_message ?? "").trim();
+  const fallback = buildPromptPreview(run.prompt ?? "", 200).promptPreview || run.workdir;
+  const leadSummary = extractLeadSummary(outputText, 280);
+  const approvalNote = summaryText.includes("remote-control unavailable") ? summaryText : "";
+
+  let shortBody: string;
+  let discordBody: string;
+
+  if (trigger === "failed") {
+    shortBody = errText || leadSummary || summaryText || fallback;
+    if (errText && outputText) {
+      discordBody = outputText.includes(errText) ? outputText : `${errText}\n\n${outputText}`;
+    } else {
+      discordBody = outputText || errText || summaryText || fallback;
+    }
+  } else if (trigger === "needs_approval") {
+    shortBody = approvalNote || leadSummary || summaryText || errText || fallback;
+    if (approvalNote && outputText && !outputText.includes(approvalNote)) {
+      discordBody = `${approvalNote}\n\n${outputText}`;
+    } else {
+      discordBody = outputText || summaryText || errText || fallback;
+    }
+  } else {
+    shortBody = leadSummary || summaryText || errText || fallback;
+    discordBody = outputText || summaryText || errText || fallback;
+  }
+
+  return {
+    shortBody: redactSecrets(shortBody),
+    discordBody: redactSecrets(discordBody)
+  };
+}
+
 async function processDeliveryWebPush(
   message: Message<NotifyQueueMessage>,
   delivery: {
@@ -903,11 +943,7 @@ async function processDeliveryWebPush(
     };
     const statusLabel = labelMap[trigger] ?? run.status;
     const title = `[${run.node_id} · ${run.agent}] ${statusLabel}`;
-    const rawBody =
-      run.summary.trim() ||
-      run.error_message.trim() ||
-      buildPromptPreview(run.prompt ?? "", 200).promptPreview ||
-      run.workdir;
+    const { shortBody } = buildRunNotificationBodies(run, trigger);
     pushPayload = {
       v: 1,
       kind: "run",
@@ -915,7 +951,7 @@ async function processDeliveryWebPush(
       tag: `ahub-run-${run.id}`,
       urgent,
       title,
-      body: redactSecrets(rawBody),
+      body: shortBody,
       target_url: `/?run=${encodeURIComponent(run.id)}`,
       ts: now
     };
@@ -1215,11 +1251,7 @@ async function processDeliveryExternalChannel(
       cancelled: "任务已取消"
     };
     const statusLabel = labelMap[trigger] ?? run.status;
-    const rawBody =
-      run.summary.trim() ||
-      run.error_message.trim() ||
-      buildPromptPreview(run.prompt ?? "", 200).promptPreview ||
-      run.workdir;
+    const { shortBody, discordBody } = buildRunNotificationBodies(run, trigger);
     const projectLabel =
       (run.thread_project_key ?? "").trim() || extractProjectBasename(run.workdir) || run.workdir;
     event = {
@@ -1230,7 +1262,8 @@ async function processDeliveryExternalChannel(
       projectLabel,
       agentLabel: run.agent,
       title: `[${run.node_id} · ${run.agent}] ${statusLabel}`,
-      body: redactSecrets(rawBody),
+      body: shortBody,
+      discordBody,
       targetPath: `/?run=${encodeURIComponent(run.id)}`,
       urgent,
       color:

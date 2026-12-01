@@ -706,8 +706,9 @@ test("run requires confirmation, dispatches one depth-0 run per draft and stamps
   assert.equal(run.idempotency_key, `run:discord:${start.id}`);
   assert.deepEqual(JSON.parse(run.labels_json), { "ahub.source": "discord", "ahub.discord_app": APP_ADMIN });
   assert.equal(h.count("SELECT COUNT(*) AS n FROM discord_run_drafts"), 0, "draft deleted after dispatch");
-  const done = lastEdit(mock, clicks[0].token);
-  assert.equal(done.content, "已派发");
+  const edits = clicks.map((c) => lastEdit(mock, c.token)).filter(Boolean);
+  const done = edits.find((e) => e.content === "已派发");
+  assert.ok(done, `expected one of the 3 concurrent clicks to edit '已派发', got ${JSON.stringify(edits)}`);
   assert.ok(JSON.stringify(done).includes(run.id));
 
   // Replaying the original command and confirming again converges on the same run.
@@ -1645,4 +1646,210 @@ test("Bot channel /test, PATCH updates, §4.5 card buttons, URL fallbacks and 42
   const capped = await h.consumeQueue();
   assert.equal(capped.retried.length, 1);
   assert.equal(capped.retried[0].opts.delaySeconds, 43200);
+});
+
+test("Workdir autocomplete prioritizes recent activity, ranks matches, and isolates client visibility", async (t) => {
+  const { h, mock, send, tokens } = await setup(t);
+
+  // Seed 30 workspaces (> Discord's 25-item cap) with mixed ASCII case and relevance-test names.
+  const manyWorkspaces = [
+    { key: "ZetaUpper", path: "/Users/demo/workspace/ZetaUpper" },
+    { key: "AlphaUpper", path: "/Users/demo/workspace/AlphaUpper" },
+    { key: "alpha-lower", path: "/Users/demo/workspace/alpha-lower" },
+    { key: "beta-repo", path: "/Users/demo/workspace/beta-repo" },
+    { key: "path-only", path: "/Users/demo/workspace/hub/path-only" },
+    { key: "sub-hub-item", path: "/Users/demo/workspace/sub-hub-item" },
+    { key: "hub-worker", path: "/Users/demo/workspace/hub-worker" },
+    { key: "hub", path: "/Users/demo/workspace/hub" },
+    ...Array.from({ length: 20 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, "0");
+      return { key: `proj-${idx}`, path: `/Users/demo/workspace/proj-${idx}` };
+    }),
+    { key: "task-box", path: "/Users/demo/workspace/task-box" },
+    { key: "zebra", path: "/Users/demo/workspace/zebra" },
+    { key: "zulu", path: "/Users/demo/workspace/zulu" }
+  ];
+  await upsertNodeHello(h.db, "macmini", {
+    version: "0.3.0",
+    os: "darwin",
+    arch: "arm64",
+    max_concurrency: 4,
+    capabilities: {},
+    workspaces: manyWorkspaces
+  });
+
+  // 1) Admin creates a run in `zebra` (older) and a native event in a subdir of `zulu` (newer).
+  const zebraRun = await h.callApi("POST", "/api/v1/runs", tokens.webAdmin, {
+    node_id: "macmini",
+    workdir: "zebra",
+    agent: "agy",
+    prompt: "older run"
+  });
+  assert.equal(zebraRun.status, 202, zebraRun.text);
+  h.db.sqlite
+    .prepare("UPDATE threads SET updated_at = '2026-12-01T10:00:00.000Z' WHERE id = ?")
+    .run(zebraRun.json.run.thread_id);
+
+  // Client bot's own key creates a run in `task-box` (even older than zebra).
+  const clientRun = await h.callApi("POST", "/api/v1/runs", tokens.clientBot, {
+    node_id: "macmini",
+    workdir: "task-box",
+    agent: "agy",
+    prompt: "client run"
+  });
+  assert.equal(clientRun.status, 202, clientRun.text);
+  h.db.sqlite
+    .prepare("UPDATE threads SET updated_at = '2026-12-01T09:00:00.000Z' WHERE id = ?")
+    .run(clientRun.json.run.thread_id);
+  h.db.sqlite
+    .prepare("UPDATE runs SET updated_at = '2026-12-01T09:00:00.000Z' WHERE id = ?")
+    .run(clientRun.json.run.id);
+
+  const zuluNative = await h.callApi("POST", "/api/v1/nodes/macmini/native-events", tokens.macNode, {
+    event_id: "claude:sess_zulu:turn_1",
+    agent: "claude",
+    event_kind: "turn_summary",
+    native_session_id: "sess_zulu",
+    workdir: "/Users/demo/workspace/zulu/packages/api",
+    title: "Zulu update",
+    summary: "Worked in zulu subdir",
+    source: "claude-hook"
+  });
+  assert.equal(zuluNative.status, 200, zuluNative.text);
+  h.db.sqlite
+    .prepare("UPDATE native_events SET created_at = '2026-12-01T11:00:00.000Z' WHERE id = ?")
+    .run(zuluNative.json.event.id);
+
+  // Empty-query autocomplete for admin: zulu (#1 via native subdir), zebra (#2), task-box (#3),
+  // then case-insensitive alphabetical (alpha-lower, AlphaUpper, beta-repo, ...), capped at 25.
+  const adminEmpty = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", workdir: { value: "", focused: true } }) })
+  );
+  assert.equal(adminEmpty.json.type, 8);
+  const adminValues = adminEmpty.json.data.choices.map((c) => c.value);
+  assert.equal(adminValues.length, 25);
+  assert.deepEqual(adminValues.slice(0, 6), ["zulu", "zebra", "task-box", "alpha-lower", "AlphaUpper", "beta-repo"]);
+
+  // Empty-query autocomplete for client: ONLY its own run (`task-box`) is promoted;
+  // admin's `zebra` run and `zulu` native_event MUST NOT leak into client ranking.
+  const clientEmpty = await send(
+    APP_CLIENT,
+    interaction(APP_CLIENT, 4, { data: command("run", { node: "macmini", workdir: { value: "", focused: true } }) })
+  );
+  assert.equal(clientEmpty.json.type, 8);
+  const clientValues = clientEmpty.json.data.choices.map((c) => c.value);
+  assert.equal(clientValues.length, 25);
+  assert.deepEqual(clientValues.slice(0, 4), ["task-box", "alpha-lower", "AlphaUpper", "beta-repo"]);
+  assert.ok(!clientValues.includes("zulu"), "client ranking must not promote admin native_events");
+  assert.ok(!clientValues.includes("zebra"), "client ranking must not promote admin runs");
+
+  // 2) Typing query ranks exact > prefix > key-substring > path-substring even when path-only is active.
+  const pathOnlyNative = await h.callApi("POST", "/api/v1/nodes/macmini/native-events", tokens.macNode, {
+    event_id: "claude:sess_pathonly:turn_1",
+    agent: "claude",
+    event_kind: "turn_summary",
+    native_session_id: "sess_pathonly",
+    workdir: "/Users/demo/workspace/hub/path-only",
+    title: "Path only",
+    summary: "Most recent native event",
+    source: "claude-hook"
+  });
+  assert.equal(pathOnlyNative.status, 200, pathOnlyNative.text);
+  h.db.sqlite
+    .prepare("UPDATE native_events SET created_at = '2026-12-01T12:00:00.000Z' WHERE id = ?")
+    .run(pathOnlyNative.json.event.id);
+
+  const hubSearch = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", workdir: { value: "hub", focused: true } }) })
+  );
+  assert.deepEqual(
+    hubSearch.json.data.choices.map((c) => c.value),
+    ["hub", "hub-worker", "sub-hub-item", "path-only"]
+  );
+
+  // 3) Synced command definition includes the searchable 25-item hint on workdir option.
+  const syncRes = await h.callApi("POST", `/api/v1/discord/apps/${APP_ADMIN}/commands/sync`, tokens.webAdmin);
+  assert.equal(syncRes.status, 200, syncRes.text);
+  const syncPayload = mock.of("PUT", `/applications/${APP_ADMIN}/commands`).at(-1).body;
+  const runOpt = syncPayload[0].options.find((o) => o.name === "run");
+  const workdirOpt = runOpt.options.find((o) => o.name === "workdir");
+  assert.equal(workdirOpt.description, "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）");
+  assert.ok(workdirOpt.description.length <= 100);
+});
+
+test("Done run Discord card and /ahub status <run_id> render full formatted output_md instead of trailing summary line", async (t) => {
+  const { h, mock, send, tokens } = await setup(t);
+  const channel = (
+    await h.callApi("POST", "/api/v1/notify-channels", tokens.webAdmin, {
+      kind: "discord",
+      discord_transport: "bot",
+      name: "Admin Bot",
+      discord_app_id: APP_ADMIN,
+      channel_id: CHANNEL_ID
+    })
+  ).json.channel;
+  await h.callApi("POST", "/api/v1/notify-routes", tokens.webAdmin, {
+    name: "Done cards",
+    node_id: "macmini",
+    project_match: "",
+    channel_kind: "discord",
+    channel_id: channel.id,
+    event_filter: ["run_done"]
+  });
+
+  const created = await h.callApi("POST", "/api/v1/runs", tokens.webAdmin, {
+    node_id: "macmini",
+    workdir: "demo",
+    agent: "agy",
+    prompt: "install skills across hosts"
+  });
+  assert.equal(created.status, 202, created.text);
+  const runId = created.json.run.id;
+  const claim = await h.callApi("POST", "/api/v1/nodes/macmini/claim", tokens.macNode, {
+    conn_nonce: "nonce_full_output",
+    busy_workdirs: []
+  });
+  assert.equal(claim.status, 200, claim.text);
+
+  const fullOutput = [
+    "已为三台主机安装完成并验证通过。",
+    "",
+    "| 主机 | 状态 |",
+    "| --- | --- |",
+    "| MacMini | tracked |",
+    "| omarchy | tracked |",
+    "",
+    "- 详见 [notes.md](file:///Users/demo/memory/notes/notes.md)（不要泄露 token=ghp_123456789012345678901234567890123456）。"
+  ].join("\n");
+
+  const completed = await h.callApi("POST", `/api/v1/runs/${runId}/complete`, tokens.macNode, {
+    lease_owner: "macmini:nonce_full_output",
+    status: "done",
+    // Simulate an older ahub daemon that still only reported the trailing footnote as summary.
+    summary: "- 详见 [notes.md](file:///Users/demo/memory/notes/notes.md)。",
+    output_md: fullOutput,
+    output_bytes: Buffer.byteLength(fullOutput, "utf8"),
+    duration_ms: 1200
+  });
+  assert.equal(completed.status, 200, completed.text);
+  await h.consumeQueue();
+
+  const card = mock.of("POST", `/channels/${CHANNEL_ID}/messages`).at(-1).body;
+  const desc = card.embeds[0].description;
+  assert.ok(desc.includes("已为三台主机安装完成并验证通过。"), "card must include lead conclusion");
+  assert.ok(desc.includes("- **MacMini**：状态：tracked"), "card must format GFM table rows");
+  assert.ok(desc.includes("- **omarchy**：状态：tracked"));
+  assert.ok(desc.includes("`notes.md`"));
+  assert.equal(desc.includes("file:///Users/demo"), false);
+  assert.equal(desc.includes("ghp_123456789012345678901234567890123456"), false);
+
+  // /ahub status <run_id> also shows the formatted full output.
+  const statusCmd = interaction(APP_ADMIN, 2, { data: command("status", { run_id: runId }) });
+  await send(APP_ADMIN, statusCmd);
+  const statusDesc = lastEdit(mock, statusCmd.token).embeds[0].description;
+  assert.ok(statusDesc.includes("已为三台主机安装完成并验证通过。"));
+  assert.ok(statusDesc.includes("- **MacMini**：状态：tracked"));
+  assert.equal(statusDesc.includes("ghp_123456789012345678901234567890123456"), false);
 });

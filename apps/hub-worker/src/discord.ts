@@ -301,7 +301,13 @@ export function buildDiscordCommands(commandName: string): unknown[] {
           description: "派发受控任务",
           options: [
             { type: 3, name: "node", description: "目标节点", required: true, autocomplete: true },
-            { type: 3, name: "workdir", description: "工作区", required: true, autocomplete: true },
+            {
+              type: 3,
+              name: "workdir",
+              description: "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）",
+              required: true,
+              autocomplete: true
+            },
             {
               type: 3,
               name: "agent",

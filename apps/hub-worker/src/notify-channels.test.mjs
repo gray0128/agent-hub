@@ -52,7 +52,10 @@ const workerModule = await import("./index.ts");
 const worker = workerModule.default;
 const { upsertNodeHello } = await import("./db.ts");
 const {
+  buildDiscordEmbed,
+  extractLeadSummary,
   extractProjectBasename,
+  formatMarkdownForDiscord,
   matchesNotifyRoute,
   matchesProjectFilter,
   normalizeBarkConfig,
@@ -1020,4 +1023,70 @@ test("Device + Project route delivery, cross-machine matching, dedup, Bot Webhoo
     remainingRoutes.json.routes.some((r) => r.channel_id === barkCh.id),
     false
   );
+});
+
+test("extractLeadSummary and formatMarkdownForDiscord format tables, clean file:// links, and truncate safely", () => {
+  const report = [
+    "已为三台主机全局安装两个 skill，均已软链生效。",
+    "",
+    "### 安装与验证结果",
+    "",
+    "| 主机 | 状态 | 覆盖宿主数 |",
+    "| --- | --- | --- |",
+    "| MacMini | `tracked` | 54 |",
+    "| omarchy | `tracked` | 14 |",
+    "",
+    "```bash",
+    "| kept | raw | inside | fence |",
+    "echo [unchanged](file:///tmp/inside-fence.md)",
+    "```",
+    "",
+    "- 详见 [antigravity-skills-path.md](file:///Users/demo/memory/notes/antigravity-skills-path.md) 与 [Docs](https://example.com/docs)。"
+  ].join("\n");
+
+  assert.equal(extractLeadSummary(report, 280), "已为三台主机全局安装两个 skill，均已软链生效。");
+  assert.equal(extractLeadSummary("## 标题\n\n第一段正文。\n\n末尾备注。", 280), "第一段正文。");
+  assert.equal(extractLeadSummary("```sh\necho hi\n```\n\n正文结论。", 280), "正文结论。");
+  assert.equal(extractLeadSummary("# 只有标题", 280), "只有标题");
+
+  const formatted = formatMarkdownForDiscord(report, 3500);
+  assert.ok(formatted.includes("已为三台主机全局安装两个 skill，均已软链生效。"));
+  assert.ok(formatted.includes("- **MacMini**：状态：`tracked` · 覆盖宿主数：54"));
+  assert.ok(formatted.includes("- **omarchy**：状态：`tracked` · 覆盖宿主数：14"));
+  assert.ok(formatted.includes("| kept | raw | inside | fence |"), "fenced code block stays untouched");
+  assert.ok(formatted.includes("[unchanged](file:///tmp/inside-fence.md)"), "file link inside code fence stays untouched");
+  assert.ok(formatted.includes("`antigravity-skills-path.md`"), "file:// link outside fence converts to inline code");
+  assert.equal(formatted.includes("file:///Users/demo"), false, "local path must not leak outside fence");
+  assert.ok(formatted.includes("[Docs](https://example.com/docs)"), "https link stays clickable");
+
+  // Long fenced output truncates at line boundary, closes the open code fence, and stays within maxChars.
+  const longCode = "前言说明\n\n```ts\n" + Array.from({ length: 120 }, (_, i) => `const line_${i} = "${"x".repeat(40)}";`).join("\n") + "\n```";
+  const truncated = formatMarkdownForDiscord(longCode, 600);
+  assert.ok(truncated.length <= 600, `expected <= 600, got ${truncated.length}`);
+  assert.ok(truncated.includes("输出过长"));
+  const fenceCount = (truncated.match(/^```/gm) ?? []).length;
+  assert.equal(fenceCount % 2, 0, "truncated code fence must be balanced");
+
+  // buildDiscordEmbed prefers discordBody over short body and still redacts secrets.
+  const embed = buildDiscordEmbed(
+    {
+      sourceKind: "run",
+      sourceId: "run_01TEST",
+      triggerEvent: "done",
+      nodeId: "macmini",
+      projectLabel: "task-box",
+      agentLabel: "agy",
+      title: "[macmini · agy] 任务已完成",
+      body: "短摘要",
+      discordBody: "完整输出 token=sk-secret-value-1234567890",
+      targetPath: "/?run=run_01TEST",
+      urgent: false,
+      color: 0x10b981,
+      ts: "2026-12-01T12:00:00.000Z",
+      card: { kind: "run", runId: "run_01TEST", trigger: "done", remoteControlUrl: "" }
+    },
+    "https://ahub.bobocai.win"
+  );
+  assert.ok(embed.description.includes("完整输出"));
+  assert.equal(embed.description.includes("sk-secret-value-1234567890"), false);
 });

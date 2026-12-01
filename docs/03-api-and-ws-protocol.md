@@ -238,8 +238,8 @@
 | 确认原生活动 | `ackNativeEvent(evt_id, { scope: "single" })`；已确认视为成功 |
 
 - **结果映射**：领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND` 时，把原卡片更新为「已由其他入口处理」并移除动作按钮，不视为错误；返回 `403 FORBIDDEN_SCOPE` 时卡片不变，追加 `flags: 64`「当前 Bot 绑定的 Key 无权执行此动作」；其他 `HubError` 追加 `flags: 64` 提示 `error.code` 与脱敏后的 `error.message`。
-- **只读子命令输出**：`status` 无参数时列出最近 `10` 条可见任务，带 `run_id` 时展示单任务摘要与 Web 链接；`nodes` 列出可见节点的在线状态、`active_runs_count / max_concurrency` 与默认 Agent；`inbox` 列出最多 `5` 项待办（每项一行动作按钮，`admin` 包含协同板 `open` 提问、`needs_approval` 任务与 `open` 原生互动三类，`client` 仅包含本 Key 可见的 `needs_approval` 任务），超出部分以一个指向 `${HUB_PUBLIC_URL}/?workspace=inbox` 的 Link Button 汇总。
-- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`，按已输入文本做前缀与子串匹配；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
+- **只读子命令输出**：`status` 无参数时列出最近 `10` 条可见任务，带 `run_id` 时优先展示脱敏且经 Discord 可读化处理（GFM 表格转为条目、`file://` 本地链接去路径）的完整 `output_md`（按行边界截断至 `<= 3500` 字符，无 `output_md` 时回退 `summary` / `prompt` / `workdir`）与 Web 链接；`nodes` 列出可见节点的在线状态、`active_runs_count / max_concurrency` 与默认 Agent；`inbox` 列出最多 `5` 项待办（每项一行动作按钮，`admin` 包含协同板 `open` 提问、`needs_approval` 任务与 `open` 原生互动三类，`client` 仅包含本 Key 可见的 `needs_approval` 任务），超出部分以一个指向 `${HUB_PUBLIC_URL}/?workspace=inbox` 的 Link Button 汇总。
+- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符，单次返回最多 `25` 项）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`——空输入时优先置顶该节点最近活跃过的工作区（`admin` 综合 `threads` 与 `native_events`，`client` 仅取本 Key 创建的 `runs`），其余按忽略大小写字典序补齐至 `25` 项；输入筛选文本时按「`key` 精确 > `key` 前缀 > `key` 子串 > `path` 子串」排序，同级内按最近活跃倒序与忽略大小写字典序排列；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
 
 #### 2.8.4 命令注册载荷
 
@@ -258,7 +258,7 @@
         "type": 1, "name": "run", "description": "派发受控任务",
         "options": [
           { "type": 3, "name": "node", "description": "目标节点", "required": true, "autocomplete": true },
-          { "type": 3, "name": "workdir", "description": "工作区", "required": true, "autocomplete": true },
+          { "type": 3, "name": "workdir", "description": "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）", "required": true, "autocomplete": true },
           { "type": 3, "name": "agent", "description": "Agent", "required": true,
             "choices": [
               { "name": "agy", "value": "agy" }, { "name": "pi", "value": "pi" }, { "name": "omp", "value": "omp" },
@@ -469,8 +469,8 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 
 `bark` 与 `discord` 投递行由 `apps/hub-worker/src/notify-channels.ts` 解密渠道凭据并执行脱敏裁剪后直连上游服务：
 
-- **Bark Server v2（`POST <server_url>/push`）**：请求头含 `Content-Type: application/json; charset=utf-8`（若配置 `auth_header` 则附加 `Authorization: <auth_header>`）；请求体含 `device_key`、脱敏 `title`（`<= 120` 字符）、脱敏 `body`（`<= 1000` 字符）、`group`（默认 `"agent-hub"`）、`url`（`${HUB_PUBLIC_URL}${targetPath}`）、`icon`（`${HUB_PUBLIC_URL}/icons/icon-192.png`）、`level`（紧急事件 `"timeSensitive"`，其余 `"active"`）与可选 `sound`。HTTP `2xx` 且（无数字型 JSON `code` 或 `code === 200`）判为 `sent`；HTTP `429` / `5xx` / 网络超时按指数退避重试最多 `5` 次；HTTP `4xx`（非 `429`）或 JSON `code >= 400` 确定性失败并 `ack()`（`BARK_DELIVERY_FAILED`）。
-- **Discord Incoming Webhook（`POST <webhook_url>`）**：请求体 `{ username, embeds: [{ title (<= 256), description (<= 2000), url, color, fields (Node / Project / Event，单项 <= 256), footer, timestamp }] }`，全部文本字段发送前均经 `redactSecrets` 脱敏。HTTP `2xx`（含 `204`）判为 `sent`；HTTP `429` / `5xx` / 网络超时退避重试最多 `5` 次；HTTP `4xx`（非 `429`）确定性失败并 `ack()`（`DISCORD_DELIVERY_FAILED`）。
+- **Bark Server v2（`POST <server_url>/push`）**：请求头含 `Content-Type: application/json; charset=utf-8`（若配置 `auth_header` 则附加 `Authorization: <auth_header>`）；请求体含 `device_key`、脱敏 `title`（`<= 120` 字符）、脱敏短摘要 `body`（`<= 1000` 字符；受控任务优先取 `output_md` 首段有效正文约 `280` 字符而非末尾行）、`group`（默认 `"agent-hub"`）、`url`（`${HUB_PUBLIC_URL}${targetPath}`）、`icon`（`${HUB_PUBLIC_URL}/icons/icon-192.png`）、`level`（紧急事件 `"timeSensitive"`，其余 `"active"`）与可选 `sound`。HTTP `2xx` 且（无数字型 JSON `code` 或 `code === 200`）判为 `sent`；HTTP `429` / `5xx` / 网络超时按指数退避重试最多 `5` 次；HTTP `4xx`（非 `429`）或 JSON `code >= 400` 确定性失败并 `ack()`（`BARK_DELIVERY_FAILED`）。
+- **Discord Incoming Webhook（`POST <webhook_url>`）**：请求体 `{ username, embeds: [{ title (<= 256), description (<= 3500), url, color, fields (Node / Project / Event，单项 <= 256), footer, timestamp }] }`，全部文本字段发送前均经 `redactSecrets` 脱敏；受控任务 `description` 优先取完整 `output_md`（`failed` 附带未重复的 `error_message`），在代码块外自动将 GFM 表格转为可读列表行、将 `file://` 本地链接清理为行内代码标签，超长时按行边界截断（自动闭合未结束的代码围栏）并提示点击「在 Web 查看」。HTTP `2xx`（含 `204`）判为 `sent`；HTTP `429` / `5xx` / 网络超时退避重试最多 `5` 次；HTTP `4xx`（非 `429`）确定性失败并 `ack()`（`DISCORD_DELIVERY_FAILED`）。
 - 以上为 `discord_transport = "webhook"` 渠道；`discord_transport = "bot"` 渠道的格式见 §4.5。
 
 ### 4.5 Discord Bot 交互卡片出站格式与 `custom_id` v1 编码
@@ -511,7 +511,7 @@ Bot Webhook 重试策略：HTTP 非 `2xx` 时抛出异常由 Cloudflare Queues �
 }
 ```
 
-- **Embed**：与 §4.4 Webhook 一致（`title <= 256`、`description <= 2000`、单个 `field.value <= 256`，全部文本先经 `redactSecrets`），不携带 `username`。
+- **Embed**：与 §4.4 Webhook 一致（`title <= 256`、`description <= 3500`、单个 `field.value <= 256`，受控任务优先取完整 `output_md` 并做表格/本地链接可读化，全部文本先经 `redactSecrets`），不携带 `username`。
 - **组件**：`components` 为 Action Row（`type: 1`）数组，每行最多 `5` 个按钮（`type: 2`），整条消息最多 `5` 行；按钮 `label <= 80` 字符；动作按钮使用 `custom_id`，Link Button（`style: 5`）使用 `url` 且不带 `custom_id`。
 - **事件与按钮映射**（「需 `admin`」的按钮在所引用 Bot 绑定 `client` Key 时不渲染；领域层在点击时仍会重新鉴权）：
 

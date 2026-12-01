@@ -1,9 +1,16 @@
 import { isNodeVisibleToPrincipal } from "./auth";
 import { getNodeById, getRunById, listNativeEvents, listNodes, listRuns, parseStringArray } from "./db";
 import { actionButton, type DiscordButton, type DiscordMessage, discordText, linkButton, toActionRows } from "./discord";
-import { extractProjectBasename, normalizeHubPublicUrl, truncateChars } from "./notify-channels";
+import {
+  DISCORD_EMBED_DESCRIPTION_MAX,
+  extractProjectBasename,
+  formatMarkdownForDiscord,
+  normalizeHubPublicUrl,
+  normalizeWorkdirPath,
+  truncateChars
+} from "./notify-channels";
 import { redactSecrets } from "./redact";
-import type { AuthPrincipal, Env, RunRecord } from "./types";
+import type { AuthPrincipal, Env, RunRecord, WorkspaceEntry } from "./types";
 import { NODE_ID_RE } from "./validation";
 
 // Read-only Discord views (03 §2.8.3): `status`, `nodes`, `inbox` and autocomplete. Everything is read with the
@@ -44,12 +51,13 @@ export function runLine(run: RunRecord): string {
 
 export async function renderStatus(call: DiscordViewContext, runId: string | undefined): Promise<DiscordMessage> {
   if (runId) {
-    const run = await getRunById(call.env.DB, call.principal, runId, "summary", 1024);
+    const run = await getRunById(call.env.DB, call.principal, runId, "full", 4096);
+    const bodySource = (run.output_md ?? "").trim() || run.summary || run.prompt || run.workdir;
     return {
       embeds: [
         {
           title: discordText(`[${run.node_id} · ${run.agent}] ${run.status}`, 256),
-          description: discordText(run.summary || run.prompt || run.workdir, 2000),
+          description: formatMarkdownForDiscord(redactSecrets(bodySource), DISCORD_EMBED_DESCRIPTION_MAX),
           fields: [
             { name: "Run", value: run.id, inline: true },
             { name: "Workdir", value: discordText(run.workdir, 256) || "-", inline: true }
@@ -167,6 +175,131 @@ function matches(typed: string, ...haystack: string[]): boolean {
 
 const ACTIVE_STATUSES = new Set(["waiting", "queued", "claimed", "running", "needs_approval"]);
 const RETRYABLE_STATUSES = new Set(["failed", "cancelled"]);
+const RECENT_ACTIVITY_SCAN_LIMIT = 60;
+
+function matchWorkspaceKeyForActivity(
+  workspaces: ReadonlyArray<WorkspaceEntry>,
+  workdir: string,
+  projectKey = ""
+): string | null {
+  const normWorkdir = normalizeWorkdirPath(workdir);
+  if (normWorkdir) {
+    let bestKey: string | null = null;
+    let bestPathLen = -1;
+    for (const ws of workspaces) {
+      const wsPath = normalizeWorkdirPath(ws.path);
+      if (!wsPath) continue;
+      const isMatch =
+        normWorkdir === wsPath ||
+        (wsPath === "/" ? normWorkdir.startsWith("/") : normWorkdir.startsWith(`${wsPath}/`));
+      if (isMatch && wsPath.length > bestPathLen) {
+        bestKey = ws.key;
+        bestPathLen = wsPath.length;
+      }
+    }
+    if (bestKey) return bestKey;
+  }
+  const keyCandidate = projectKey.trim() || workdir.trim();
+  if (!keyCandidate) return null;
+  return workspaces.find((ws) => ws.key === keyCandidate)?.key ?? null;
+}
+
+async function loadRecentWorkspaceActivity(
+  call: DiscordViewContext,
+  nodeId: string,
+  workspaces: ReadonlyArray<WorkspaceEntry>
+): Promise<Map<string, string>> {
+  const recent = new Map<string, string>();
+  if (workspaces.length === 0) return recent;
+
+  const record = (workdir: string, ts: string, projectKey = "") => {
+    if (!ts) return;
+    const key = matchWorkspaceKeyForActivity(workspaces, workdir, projectKey);
+    if (!key) return;
+    const prev = recent.get(key);
+    if (!prev || ts > prev) recent.set(key, ts);
+  };
+
+  if (call.principal.scope === "admin") {
+    const [threadsRes, nativeRes] = await Promise.all([
+      call.env.DB
+        .prepare(
+          `SELECT project_key, workdir, updated_at AS ts
+           FROM threads
+           WHERE node_id = ?1
+           ORDER BY updated_at DESC
+           LIMIT ?2`
+        )
+        .bind(nodeId, RECENT_ACTIVITY_SCAN_LIMIT)
+        .all<{ project_key: string; workdir: string; ts: string }>(),
+      call.env.DB
+        .prepare(
+          `SELECT workdir, created_at AS ts
+           FROM native_events
+           WHERE node_id = ?1 AND workdir != ''
+           ORDER BY created_at DESC
+           LIMIT ?2`
+        )
+        .bind(nodeId, RECENT_ACTIVITY_SCAN_LIMIT)
+        .all<{ workdir: string; ts: string }>()
+    ]);
+    for (const row of threadsRes.results ?? []) record(row.workdir, row.ts, row.project_key);
+    for (const row of nativeRes.results ?? []) record(row.workdir, row.ts);
+    return recent;
+  }
+
+  if (call.principal.scope === "client" && call.principal.keyId) {
+    const runsRes = await call.env.DB
+      .prepare(
+        `SELECT workdir, updated_at AS ts
+         FROM runs
+         WHERE node_id = ?1 AND created_by_key_id = ?2
+         ORDER BY updated_at DESC
+         LIMIT ?3`
+      )
+      .bind(nodeId, call.principal.keyId, RECENT_ACTIVITY_SCAN_LIMIT)
+      .all<{ workdir: string; ts: string }>();
+    for (const row of runsRes.results ?? []) record(row.workdir, row.ts);
+  }
+  return recent;
+}
+
+function workspaceMatchTier(ws: WorkspaceEntry, q: string): number {
+  const keyLower = ws.key.toLowerCase();
+  if (keyLower === q) return 0;
+  if (keyLower.startsWith(q)) return 1;
+  if (keyLower.includes(q)) return 2;
+  if (ws.path.toLowerCase().includes(q)) return 3;
+  return -1;
+}
+
+function compareWorkspaceAlpha(a: WorkspaceEntry, b: WorkspaceEntry): number {
+  const ka = a.key.toLowerCase();
+  const kb = b.key.toLowerCase();
+  if (ka !== kb) return ka < kb ? -1 : 1;
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
+function rankWorkspaces(
+  workspaces: ReadonlyArray<WorkspaceEntry>,
+  recentTsByKey: ReadonlyMap<string, string>,
+  typed: string
+): WorkspaceEntry[] {
+  const q = typed.toLowerCase();
+  const scored: Array<{ ws: WorkspaceEntry; tier: number; recentTs: string }> = [];
+  for (const ws of workspaces) {
+    const tier = q === "" ? 0 : workspaceMatchTier(ws, q);
+    if (tier < 0) continue;
+    scored.push({ ws, tier, recentTs: recentTsByKey.get(ws.key) ?? "" });
+  }
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.recentTs !== b.recentTs) return a.recentTs > b.recentTs ? -1 : 1;
+    return compareWorkspaceAlpha(a.ws, b.ws);
+  });
+  return scored.slice(0, 25).map((item) => item.ws);
+}
 
 export async function autocompleteChoices(
   call: DiscordViewContext,
@@ -188,10 +321,9 @@ export async function autocompleteChoices(
     const nodeId = stringOption(sub.options, "node");
     if (!nodeId || !NODE_ID_RE.test(nodeId) || !isNodeVisibleToPrincipal(call.principal, nodeId)) return [];
     const node = await getNodeById(call.env.DB, nodeId);
-    return (node?.workspaces ?? [])
-      .filter((w) => matches(typed, w.key, w.path))
-      .slice(0, 25)
-      .map((w) => choice(`${w.key} · ${w.path}`, w.key));
+    const workspaces = node?.workspaces ?? [];
+    const recentTsByKey = await loadRecentWorkspaceActivity(call, nodeId, workspaces);
+    return rankWorkspaces(workspaces, recentTsByKey, typed).map((w) => choice(`${w.key} · ${w.path}`, w.key));
   }
   if (focused.name === "run_id") {
     const allowed =
