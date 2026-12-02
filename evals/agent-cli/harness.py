@@ -425,17 +425,23 @@ def seed_completed_run(
     node_id: str = "macmini",
     parent_run_id: str | None = None,
 ) -> dict:
+    substrate.queue_agent_plans([prompt_obj])
     payload: dict = {
         "node_id": node_id,
         "workdir": workdir,
         "agent": "agy",
-        "prompt": json.dumps(prompt_obj),
+        "prompt": str(prompt_obj.get("summary") or "seed diagnostic run"),
     }
     if parent_run_id:
         payload["parent_run_id"] = parent_run_id
     run = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?wait_ms=10000", "POST", payload)["run"]
     for _ in range(40):
         if run["status"] in ("done", "failed", "cancelled"):
+            if run["status"] != "done":
+                raise RuntimeError(
+                    f"Seeded run {run['id']} ended in {run['status']}: "
+                    f"{run.get('error_code')} {run.get('error_message')}"
+                )
             return run
         time.sleep(0.15)
         run = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{run['id']}")["run"]
