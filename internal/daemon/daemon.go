@@ -43,6 +43,15 @@ type Daemon struct {
 	workspaceScanFn      func(roots, skipDirs []string) []api.WorkspaceEntry
 	catalogProbeTimeout  time.Duration
 	catalogCacheTTL      time.Duration
+	orphanResultTempDir  string
+	orphanResultMaxAge   time.Duration
+
+	reconnectBaseBackoff    time.Duration
+	reconnectMaxBackoff     time.Duration
+	reconnectJitterDisabled bool
+	finishMaxAttempts       int
+	finishRetryBaseDelay    time.Duration
+	finishRetryMaxDelay     time.Duration
 
 	mu                  sync.Mutex
 	activeDirs          map[string]struct{}
@@ -103,7 +112,25 @@ func (d *Daemon) isDraining() bool {
 
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.batcher.Close()
-	backoff := time.Second
+	orphanMaxAge := d.orphanResultMaxAge
+	if orphanMaxAge <= 0 {
+		orphanMaxAge = runner.DefaultOrphanResultMaxAge
+	}
+	if removed, err := runner.CleanupOrphanResultDirs(d.orphanResultTempDir, orphanMaxAge); err != nil {
+		fmt.Fprintf(os.Stderr, "[ahub node] warning: orphan result dir cleanup failed: %v\n", err)
+	} else if removed > 0 {
+		fmt.Fprintf(os.Stderr, "[ahub node] cleaned %d stale orphan ahub-result-* temp dir(s)\n", removed)
+	}
+
+	baseBackoff := d.reconnectBaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = time.Second
+	}
+	maxBackoff := d.reconnectMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = 30 * time.Second
+	}
+	backoff := baseBackoff
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 
@@ -126,7 +153,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return ErrReloadRequested
 		}
 
-		err := d.connectAndServe(serveCtx)
+		handshaked, err := d.connectAndServeSession(serveCtx)
 		if ctx.Err() != nil {
 			d.runWaitGroup.Wait()
 			return nil
@@ -135,12 +162,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.runWaitGroup.Wait()
 			return ErrReloadRequested
 		}
+		if handshaked {
+			backoff = baseBackoff
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[ahub node] disconnected: %v\n", err)
 		}
 
-		jitterMs := randomInt(500)
-		wait := backoff + time.Duration(jitterMs)*time.Millisecond
+		var jitter time.Duration
+		if !d.reconnectJitterDisabled {
+			jitter = time.Duration(randomInt(500)) * time.Millisecond
+		}
+		wait := backoff + jitter
 		select {
 		case <-ctx.Done():
 			d.runWaitGroup.Wait()
@@ -150,9 +183,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return ErrReloadRequested
 		case <-time.After(wait):
 		}
-		backoff *= 2
-		if backoff > 30*time.Second {
-			backoff = 30 * time.Second
+		if !handshaked {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }
@@ -274,16 +309,28 @@ func (d *Daemon) scanWorkspacesBounded(ctx context.Context) ([]api.WorkspaceEntr
 	}
 }
 
+func (d *Daemon) invalidateCachedCapabilities() {
+	d.mu.Lock()
+	d.cachedAgentCaps = make(map[string]api.AgentCapability)
+	d.cachedCapsAt = time.Time{}
+	d.mu.Unlock()
+}
+
 func (d *Daemon) connectAndServe(ctx context.Context) error {
+	_, err := d.connectAndServeSession(ctx)
+	return err
+}
+
+func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 	workspaces, scanSeq, freshScan := d.scanWorkspacesBounded(ctx)
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	caps := d.probeCapabilities()
 
 	conn, err := d.client.DialWebSocket(ctx, "/ws/node")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "closing")
 
@@ -297,14 +344,16 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 	if err := d.writeJSON(hsCtx, conn, hello); err != nil {
 		cancelHS()
 		_ = conn.CloseNow()
-		return fmt.Errorf("send node.hello: %w", err)
+		d.invalidateCachedCapabilities()
+		return false, fmt.Errorf("send node.hello: %w", err)
 	}
 
 	_, rawWelcome, err := conn.Read(hsCtx)
 	cancelHS()
 	if err != nil {
 		_ = conn.CloseNow()
-		return fmt.Errorf("read hub.welcome: %w", err)
+		d.invalidateCachedCapabilities()
+		return false, fmt.Errorf("read hub.welcome: %w", err)
 	}
 	var welcome struct {
 		Type              string `json:"type"`
@@ -313,11 +362,13 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 	}
 	if err := json.Unmarshal(rawWelcome, &welcome); err != nil {
 		_ = conn.CloseNow()
-		return err
+		d.invalidateCachedCapabilities()
+		return false, err
 	}
 	if welcome.Type != "hub.welcome" {
 		_ = conn.CloseNow()
-		return fmt.Errorf("unexpected handshake frame type %q", welcome.Type)
+		d.invalidateCachedCapabilities()
+		return false, fmt.Errorf("unexpected handshake frame type %q", welcome.Type)
 	}
 
 	var lateWs []api.WorkspaceEntry
@@ -402,9 +453,9 @@ func (d *Daemon) connectAndServe(ctx context.Context) error {
 		if err != nil {
 			select {
 			case pingErr := <-pingErrCh:
-				return pingErr
+				return true, pingErr
 			default:
-				return err
+				return true, err
 			}
 		}
 		var frame struct {
@@ -546,14 +597,23 @@ func (d *Daemon) executeClaimedRun(runCtx, parentCtx context.Context, run api.Ru
 		return
 	}
 
-	res := runner.ExecuteRun(runCtx, run, d.cfg, agentCfg, runner.Callbacks{
+	driver := runner.DriverFor(run.Agent, agentCfg)
+	res := driver.Execute(runCtx, runner.RunSpec{
+		Run:             run,
+		AgentName:       run.Agent,
+		AgentConfig:     agentCfg,
+		Workdir:         run.Workdir,
+		HubURL:          d.cfg.HubURL,
+		DelegationToken: d.cfg.DelegationToken,
+		ClientVersion:   d.version,
+	}, runner.SinkFromCallbacks(runner.Callbacks{
 		OnEvent: func(kind string, payload map[string]interface{}) {
 			d.batcher.Add(run.ID, kind, redact.Map(payload))
 		},
 		OnState: func(status, remoteControlURL, resolvedModel, resolvedEffort string) {
 			d.sendRunState(run.ID, leaseOwner, status, remoteControlURL, resolvedModel, resolvedEffort)
 		},
-	})
+	}))
 	d.batcher.FlushRun(run.ID)
 
 	if res.Status == "needs_approval" {
@@ -644,16 +704,23 @@ func buildApprovalTimeoutResult(res runner.Result, totalElapsed time.Duration, t
 	}
 }
 
+func isPermanentCompleteError(err error) bool {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.HTTPStatus == 408 || apiErr.HTTPStatus == 429 {
+		return false
+	}
+	return apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500
+}
+
 func (d *Daemon) finishRun(parentCtx context.Context, runID, leaseOwner string, res runner.Result) {
-	finishCtx := parentCtx
-	if finishCtx.Err() != nil {
-		var cancel context.CancelFunc
-		finishCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-	} else {
-		var cancel context.CancelFunc
-		finishCtx, cancel = context.WithTimeout(parentCtx, 15*time.Second)
-		defer cancel()
+	baseCtx := parentCtx
+	var baseCancel context.CancelFunc
+	if baseCtx.Err() != nil {
+		baseCtx, baseCancel = context.WithTimeout(context.Background(), 20*time.Second)
+		defer baseCancel()
 	}
 
 	req := api.CompleteRunRequest{
@@ -670,13 +737,52 @@ func (d *Daemon) finishRun(parentCtx context.Context, runID, leaseOwner string, 
 		ErrorMessage:    redact.Text(res.ErrorMessage),
 	}
 	if res.Status == "done" {
-		req.Result = res.StructuredResult
+		req.Result = redact.RawJSON(res.StructuredResult)
 		req.ResultError = redact.Text(res.ResultError)
 	}
 
-	_, err := d.client.CompleteRun(finishCtx, runID, req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[ahub node] complete %s error: %v\n", runID, err)
+	maxAttempts := d.finishMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	delay := d.finishRetryBaseDelay
+	if delay <= 0 {
+		delay = 500 * time.Millisecond
+	}
+	maxDelay := d.finishRetryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = 8 * time.Second
+	}
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if baseCtx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "[ahub node] complete %s aborted before attempt %d/%d: %v\n", runID, attempt+1, maxAttempts, baseCtx.Err())
+			return
+		}
+		reqCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		_, err := d.client.CompleteRun(reqCtx, runID, req)
+		cancel()
+		if err == nil {
+			return
+		}
+		if isPermanentCompleteError(err) {
+			fmt.Fprintf(os.Stderr, "[ahub node] complete %s stopped (non-retryable): %v\n", runID, err)
+			return
+		}
+		if attempt == maxAttempts-1 {
+			fmt.Fprintf(os.Stderr, "[ahub node] complete %s error after %d attempts: %v\n", runID, maxAttempts, err)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "[ahub node] complete %s retry %d/%d in %s: %v\n", runID, attempt+1, maxAttempts, delay, err)
+		select {
+		case <-baseCtx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
 	}
 }
 

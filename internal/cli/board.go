@@ -102,10 +102,7 @@ func runBoardPost(g globalOpts, args []string) int {
 
 	valFlags := boardValueFlags("--ref", "--topic", "--title", "--kind", "--status", "--data", "--as", "--node", "--idempotency-key")
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return api.ExitOK
-		}
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	topicID = strings.TrimSpace(topicID)
@@ -230,10 +227,7 @@ func runBoardRead(g globalOpts, args []string) int {
 
 	valFlags := boardValueFlags("--ref", "--topic", "--status", "--after", "--limit")
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return api.ExitOK
-		}
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	afterSet := false
@@ -406,10 +400,7 @@ func runBoardAsk(g globalOpts, args []string) int {
 
 	valFlags := boardValueFlags("--ref", "--topic", "--title", "--option", "--expires", "--wait", "--data", "--as", "--node", "--idempotency-key")
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return api.ExitOK
-		}
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	waitExplicit := false
@@ -568,10 +559,7 @@ func runBoardWait(g globalOpts, args []string) int {
 
 	valFlags := boardValueFlags("--topic", "--ref", "--message", "--after", "--timeout")
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return api.ExitOK
-		}
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	afterSet := false

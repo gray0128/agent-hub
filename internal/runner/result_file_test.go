@@ -383,3 +383,66 @@ func TestReadResultFileRejectsInvalidJSONValue(t *testing.T) {
 		t.Fatalf("expected valid JSON object, got res=%s err=%q", string(res2), errStr2)
 	}
 }
+
+func TestCleanupOrphanResultDirsRespectsAgePrefixAndSymlinks(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	staleDir := filepath.Join(tmpDir, "ahub-result-stale-1")
+	freshDir := filepath.Join(tmpDir, "ahub-result-fresh-1")
+	otherDir := filepath.Join(tmpDir, "other-result-dir")
+	staleFile := filepath.Join(tmpDir, "ahub-result-plain-file")
+	targetDir := filepath.Join(tmpDir, "real-target-dir")
+	symlinkDir := filepath.Join(tmpDir, "ahub-result-symlink")
+
+	for _, d := range []string{staleDir, freshDir, otherDir, targetDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(staleDir, "result.json"), []byte(`{"stale":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(targetDir, symlinkDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldTime := time.Now().Add(-2 * time.Hour)
+	for _, p := range []string{staleDir, otherDir, staleFile, targetDir} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	removed, err := CleanupOrphanResultDirs(tmpDir, 1*time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupOrphanResultDirs error: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected exactly 1 stale orphan dir removed, got %d", removed)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale dir removed")
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("expected fresh ahub-result-* dir preserved: %v", err)
+	}
+	if _, err := os.Stat(otherDir); err != nil {
+		t.Fatalf("expected unrelated dir preserved: %v", err)
+	}
+	if _, err := os.Stat(staleFile); err != nil {
+		t.Fatalf("expected non-dir file preserved: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(targetDir); err != nil {
+			t.Fatalf("expected symlink target dir untouched: %v", err)
+		}
+		if _, err := os.Lstat(symlinkDir); err != nil {
+			t.Fatalf("expected symlink itself skipped: %v", err)
+		}
+	}
+}

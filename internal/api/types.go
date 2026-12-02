@@ -18,6 +18,7 @@ type ModelCapability struct {
 type AgentCapability struct {
 	Enabled       bool              `json:"enabled"`
 	Available     bool              `json:"available"`
+	Protocol      string            `json:"protocol,omitempty"`
 	DefaultModel  string            `json:"default_model"`
 	DefaultEffort string            `json:"default_effort,omitempty"`
 	CatalogStatus string            `json:"catalog_status,omitempty"`
@@ -25,23 +26,19 @@ type AgentCapability struct {
 }
 
 type NodeRecord struct {
-	ID                       string                 `json:"id"`
-	DisplayName              string                 `json:"display_name"`
-	OS                       string                 `json:"os"`
-	Arch                     string                 `json:"arch"`
-	Version                  string                 `json:"version"`
-	Capabilities             map[string]interface{} `json:"capabilities"`
-	Workspaces               []WorkspaceEntry       `json:"workspaces"`
-	Status                   string                 `json:"status"`
-	MaxConcurrency           int                    `json:"max_concurrency"`
-	ActiveRunsCount          int                    `json:"active_runs_count"`
-	DefaultNotifyKeyID       *string                `json:"default_notify_key_id,omitempty"`
-	DefaultNotifyKeyName     string                 `json:"default_notify_key_name,omitempty"`
-	DefaultNotifyWebhookHost string                 `json:"default_notify_webhook_host,omitempty"`
-	DefaultNotifyValid       *bool                  `json:"default_notify_valid,omitempty"`
-	LastSeenAt               *string                `json:"last_seen_at"`
-	CreatedAt                string                 `json:"created_at"`
-	UpdatedAt                string                 `json:"updated_at"`
+	ID              string                 `json:"id"`
+	DisplayName     string                 `json:"display_name"`
+	OS              string                 `json:"os"`
+	Arch            string                 `json:"arch"`
+	Version         string                 `json:"version"`
+	Capabilities    map[string]interface{} `json:"capabilities"`
+	Workspaces      []WorkspaceEntry       `json:"workspaces"`
+	Status          string                 `json:"status"`
+	MaxConcurrency  int                    `json:"max_concurrency"`
+	ActiveRunsCount int                    `json:"active_runs_count"`
+	LastSeenAt      *string                `json:"last_seen_at"`
+	CreatedAt       string                 `json:"created_at"`
+	UpdatedAt       string                 `json:"updated_at"`
 }
 
 type DeliveriesSummary struct {

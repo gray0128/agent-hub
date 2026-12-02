@@ -52,6 +52,9 @@ func Execute(args []string, version string) int {
 	g, rest := extractGlobalFlags(args)
 	if len(rest) == 0 {
 		printRootUsage()
+		if g.JSON {
+			return failUsage(true, "subcommand is required")
+		}
 		return api.ExitBadUsageOrInput
 	}
 
@@ -198,7 +201,7 @@ func runAuthLogin(g globalOpts, args []string) int {
 	fs.StringVar(&tokenFlag, "token", "", "api token")
 	fs.BoolVar(&tokenStdin, "token-stdin", false, "read api token from stdin")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--url": true, "--token": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if tokenStdin {
 		if strings.TrimSpace(tokenFlag) != "" || strings.TrimSpace(g.Token) != "" {
@@ -251,7 +254,7 @@ func runAuthStatus(g globalOpts, args []string) int {
 	var verify bool
 	fs.BoolVar(&verify, "verify", false, "verify connectivity against /api/v1/auth/me")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	cfgDir, err := config.ConfigDir()
@@ -329,7 +332,7 @@ func runNodes(g globalOpts, args []string) int {
 	var online bool
 	fs.BoolVar(&online, "online", false, "only online nodes")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	client, err := newClient(g)
 	if err != nil {
@@ -404,7 +407,7 @@ func runRun(g globalOpts, args []string) int {
 		"--timeout": true, "--wait": true,
 	}
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	var waitExplicit, resultSchemaSet bool
@@ -444,6 +447,10 @@ func runRun(g globalOpts, args []string) int {
 		return failUsage(g.JSON, "prompt cannot be empty")
 	}
 
+	agent = strings.TrimSpace(agent)
+	if agent != "" && !config.IsValidAgentName(agent) {
+		return failUsage(g.JSON, fmt.Sprintf("invalid --agent %q (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", agent))
+	}
 	if threadID == "" && (nodeID == "" || dir == "" || agent == "") {
 		return failUsage(g.JSON, "-n <node>, -d <dir>, and -a <agent> are required unless --thread is specified")
 	}
@@ -590,7 +597,7 @@ func runWait(g globalOpts, args []string) int {
 	var timeoutDur time.Duration
 	fs.DurationVar(&timeoutDur, "timeout", 15*time.Minute, "wait timeout")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--timeout": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() < 1 {
 		return failUsage(g.JSON, "usage: ahub wait <run_id> [--timeout 15m] [--json]")
@@ -795,7 +802,7 @@ func runResult(g globalOpts, args []string) int {
 	fs.BoolVar(&full, "full", false, "return full output_md")
 	fs.IntVar(&tail, "tail", 16384, "tail bytes for summary preview")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--tail": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() < 1 {
 		return failUsage(g.JSON, "usage: ahub result <run_id> [--data] [--full] [--tail 16384] [--json]")
@@ -839,7 +846,7 @@ func runRuns(g globalOpts, args []string) int {
 		"--node": true, "--status": true, "--plan": true, "--topic": true, "--label": true, "--limit": true,
 	}
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	status = strings.TrimSpace(status)
 	if status != "" && !isValidRunStatus(status) {
@@ -898,8 +905,8 @@ func runThreads(g globalOpts, args []string) int {
 	fs.StringVar(&nodeID, "node", "", "filter by node")
 	fs.StringVar(&keyword, "q", "", "keyword search")
 	fs.IntVar(&limit, "limit", 50, "limit")
-	if err := parseFlagsFlexible(fs, args, map[string]bool{"--node": true, "--q": true, "--limit": true}); err != nil {
-		return api.ExitBadUsageOrInput
+	if err := parseFlagsFlexible(fs, args, map[string]bool{"--node": true, "-q": true, "--q": true, "--limit": true}); err != nil {
+		return failFlagParse(g.JSON, err)
 	}
 	client, err := newClient(g)
 	if err != nil {
@@ -933,7 +940,7 @@ func runCancel(g globalOpts, args []string) int {
 	fs.BoolVar(&cascade, "cascade", false, "cascade cancel entire root_run_id tree")
 	fs.StringVar(&reason, "reason", "Cancelled by user", "cancel reason")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--reason": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() < 1 {
 		return failUsage(g.JSON, "usage: ahub cancel <run_id> [--cascade] [--reason <text>] [--json]")
@@ -970,7 +977,7 @@ func runResolve(g globalOpts, args []string) int {
 	var summary string
 	fs.StringVar(&summary, "summary", "", "resolution summary (or '-' to read from stdin)")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--summary": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() < 1 {
 		return failUsage(g.JSON, "usage: ahub resolve <run_id> [--summary <text>|-] [--json]")
@@ -1017,7 +1024,7 @@ func runSkill(g globalOpts, args []string) int {
 		var dir string
 		fs.StringVar(&dir, "dir", "", "target skill directory")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"--dir": true}); err != nil {
-			return api.ExitBadUsageOrInput
+			return failFlagParse(g.JSON, err)
 		}
 		if dir == "" {
 			home, err := os.UserHomeDir()
@@ -1056,7 +1063,7 @@ func runUpdate(g globalOpts, args []string, version string) int {
 	fs.StringVar(&target, "target", "", "override binary path")
 	fs.BoolVar(&noRestart, "no-restart", false, "skip automatic daemon reload after updating")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--target": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	client, err := newClient(g)
 	if err != nil {
@@ -1109,24 +1116,18 @@ func runNode(g globalOpts, args []string, version string) int {
 		var cfgPath string
 		fs.StringVar(&cfgPath, "config", "", "node.json config path")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"--config": true}); err != nil {
-			return api.ExitBadUsageOrInput
+			return failFlagParse(g.JSON, err)
 		}
 		cfg, err := config.LoadNodeConfig(cfgPath)
 		if err != nil {
 			return failErr(g.JSON, err)
 		}
 		_, cfgResolved, _, _ := config.LoadNodeConfigRaw(cfgPath)
-		if g.URL != "" {
-			cfg.HubURL = strings.TrimRight(g.URL, "/")
-		} else if envURL := strings.TrimSpace(os.Getenv("AHUB_URL")); envURL != "" {
-			cfg.HubURL = strings.TrimRight(envURL, "/")
-		}
-		_, resolvedToken, _ := config.ResolveCredentials(g.URL, g.Token)
+		// Strictly isolate node daemon credentials from caller-side AHUB_URL/AHUB_TOKEN and client credentials file.
+		cfg.HubURL = strings.TrimRight(firstNonEmpty(g.URL, cfg.HubURL, config.DefaultHubURL), "/")
+		resolvedToken := strings.TrimSpace(firstNonEmpty(g.Token, cfg.Token))
 		if resolvedToken == "" {
-			resolvedToken = cfg.Token
-		}
-		if resolvedToken == "" {
-			return failUsage(g.JSON, "node token missing (set AHUB_TOKEN, --token, or node.json token)")
+			return failUsage(g.JSON, "node token missing (set --token or node.json token)")
 		}
 
 		if _, err := daemon.WritePIDFile(cfgResolved); err != nil {
@@ -1169,7 +1170,7 @@ func runNode(g globalOpts, args []string, version string) int {
 		fs.StringVar(&cfgPath, "config", "", "node.json config path")
 		fs.BoolVar(&selfTest, "self-test", false, "verify shim executable invocation and exit")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"--bin": true, "--config": true}); err != nil {
-			return api.ExitBadUsageOrInput
+			return failFlagParse(g.JSON, err)
 		}
 		if strings.TrimSpace(cfgPath) == "" {
 			if defCfg, err := config.DefaultNodeConfigPath(); err == nil {
@@ -1217,7 +1218,7 @@ func runNode(g globalOpts, args []string, version string) int {
 		fs.BoolVar(&activate, "activate", false, "register with launchctl/systemctl")
 		fs.BoolVar(&recreateApp, "recreate-app", false, "force rebuild & re-sign macOS AhubDaemon.app wrapper")
 		if err := parseFlagsFlexible(fs, args[2:], map[string]bool{"--config": true, "--target-dir": true, "--bin": true}); err != nil {
-			return api.ExitBadUsageOrInput
+			return failFlagParse(g.JSON, err)
 		}
 
 		switch sub {
@@ -1304,7 +1305,7 @@ func runNodeInit(g globalOpts, args []string) int {
 		"--root": true, "--max-concurrency": true, "--config": true,
 	}
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	if tokenStdin {
@@ -1406,7 +1407,7 @@ func runNodeStatus(g globalOpts, args []string) int {
 	fs.StringVar(&cfgPath, "config", "", "node.json config path")
 	fs.StringVar(&targetDir, "target-dir", "", "override service directory")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"--config": true, "--target-dir": true}); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	cfg, cfgResolved, cfgExists, loadErr := config.LoadNodeConfigRaw(cfgPath)
@@ -1485,28 +1486,7 @@ func clearEmptyPtr(p *string) *string {
 }
 
 func redactRawJSON(raw json.RawMessage) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var decoded interface{}
-	if err := dec.Decode(&decoded); err != nil {
-		return nil
-	}
-	var trailing interface{}
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil
-	}
-	redacted := redact.Value(decoded)
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(redacted); err != nil {
-		return nil
-	}
-	return json.RawMessage(bytes.TrimSpace(buf.Bytes()))
+	return redact.RawJSON(raw)
 }
 
 func sanitizeThreadRecord(t api.ThreadRecord) api.ThreadRecord {
@@ -1646,6 +1626,16 @@ func outputRunResult(asJSON bool, run *api.RunRecord, full bool) {
 	if sanitized.ErrorCode != "" {
 		fmt.Fprintf(os.Stderr, "Error [%s]: %s\n", sanitized.ErrorCode, sanitized.ErrorMessage)
 	}
+}
+
+func failFlagParse(asJSON bool, err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return api.ExitOK
+	}
+	if asJSON {
+		return failUsage(true, err.Error())
+	}
+	return api.ExitBadUsageOrInput
 }
 
 func failUsage(asJSON bool, msg string) int {

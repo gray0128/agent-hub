@@ -31,7 +31,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 
 	fs.StringVar(&fromHook, "from-hook", "cli", "official hook adapter: claude|codex|agy|pi|omp|grok|cli")
 	fs.StringVar(&cfgPath, "config", "", "node.json config path")
-	fs.StringVar(&agentFlag, "agent", "", "agent name (agy|pi|omp|codex|claude|grok)")
+	fs.StringVar(&agentFlag, "agent", "", "agent name (^[a-z0-9][a-z0-9_-]{0,31}$)")
 	fs.StringVar(&kindFlag, "kind", "", "event kind (interaction_needed|turn_summary|progress)")
 	fs.StringVar(&eventIDFlag, "event-id", "", "idempotent event id")
 	fs.StringVar(&sessionIDFlag, "session-id", "", "native session id")
@@ -47,7 +47,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 		"--summary": true, "--source": true,
 	}
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 
 	// Anti-loop & anti-double-push: runs spawned by ahub node serve receive AHUB_RUN_ID / AHUB_DEPTH
@@ -137,7 +137,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 			}
 			summaryText = raw
 		}
-		trimmedAgent := strings.ToLower(strings.TrimSpace(agentFlag))
+		trimmedAgent := strings.TrimSpace(agentFlag)
 		trimmedKind := strings.TrimSpace(kindFlag)
 		trimmedSession := strings.TrimSpace(sessionIDFlag)
 		trimmedWorkdir := strings.TrimSpace(workdirFlag)
@@ -148,7 +148,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 			return failUsage(g.JSON, "--agent, --kind, and --summary are required in cli mode")
 		}
 		if !isValidNativeEventAgent(trimmedAgent) {
-			return failUsage(g.JSON, fmt.Sprintf("unsupported --agent %q (expected agy|pi|omp|codex|claude|grok)", trimmedAgent))
+			return failUsage(g.JSON, fmt.Sprintf("invalid --agent %q (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", trimmedAgent))
 		}
 		if !isValidNativeEventKind(trimmedKind) {
 			return failUsage(g.JSON, fmt.Sprintf("unsupported --kind %q (expected interaction_needed|turn_summary|progress)", trimmedKind))
@@ -221,12 +221,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 }
 
 func isValidNativeEventAgent(agent string) bool {
-	switch agent {
-	case "agy", "pi", "omp", "codex", "claude", "grok":
-		return true
-	default:
-		return false
-	}
+	return config.IsValidAgentName(agent)
 }
 
 func isValidNativeEventKind(kind string) bool {

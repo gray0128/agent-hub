@@ -2,6 +2,9 @@ package config
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,9 +25,83 @@ func TestDetectAgentsDefaultsAgyToHydrogenHigh(t *testing.T) {
 	}
 
 	preserved := DetectAgents(map[string]AgentConfig{
-		"agy": {Enabled: true, Command: "agy", DefaultModel: "carbon"},
+		"agy":       {Enabled: true, Command: "agy", DefaultModel: "carbon"},
+		"acp_pilot": {Enabled: true, Protocol: AgentProtocolACP, Command: "opencode", Args: []string{"acp"}},
 	}, lookPath)
 	if preserved["agy"].DefaultModel != "carbon" {
 		t.Fatalf("expected explicit agy DefaultModel preserved, got %q", preserved["agy"].DefaultModel)
+	}
+	if preserved["acp_pilot"].Protocol != AgentProtocolACP || !preserved["acp_pilot"].Enabled || preserved["acp_pilot"].Command != "opencode" {
+		t.Fatalf("expected custom ACP agent preserved by DetectAgents, got %+v", preserved["acp_pilot"])
+	}
+}
+
+func TestAgentNameAndProtocolValidation(t *testing.T) {
+	for _, valid := range []string{"a", "agy", "opencode", "acp_pilot", "my-agent-01", "x1_2-3"} {
+		if !IsValidAgentName(valid) {
+			t.Fatalf("expected valid agent name %q", valid)
+		}
+	}
+	for _, invalid := range []string{"", "AGY", "-bad", "_bad", "bad agent", "bad/agent", strings.Repeat("a", 33)} {
+		if IsValidAgentName(invalid) {
+			t.Fatalf("expected invalid agent name %q to be rejected", invalid)
+		}
+	}
+
+	if got, err := NormalizeAgentProtocol(""); err != nil || got != AgentProtocolCLI {
+		t.Fatalf("empty protocol => (%q, %v), want (%q, nil)", got, err, AgentProtocolCLI)
+	}
+	if got, err := NormalizeAgentProtocol("cli"); err != nil || got != AgentProtocolCLI {
+		t.Fatalf("cli protocol => (%q, %v), want (%q, nil)", got, err, AgentProtocolCLI)
+	}
+	if got, err := NormalizeAgentProtocol("ACP"); err != nil || got != AgentProtocolACP {
+		t.Fatalf("ACP protocol => (%q, %v), want (%q, nil)", got, err, AgentProtocolACP)
+	}
+	if _, err := NormalizeAgentProtocol("grpc"); err == nil {
+		t.Fatalf("expected invalid protocol grpc to fail")
+	}
+}
+
+func TestLoadNodeConfigValidatesDynamicAgentsAndProtocols(t *testing.T) {
+	tmp := t.TempDir()
+
+	validPath := filepath.Join(tmp, "valid-node.json")
+	validJSON := `{
+  "node_id": "macmini",
+  "hub_url": "https://ahub.bobocai.win",
+  "agents": {
+    "agy": { "enabled": true, "command": "agy" },
+    "opencode": { "enabled": true, "protocol": "acp", "command": "opencode", "args": ["acp"] },
+    "custom_cli-1": { "enabled": true, "protocol": "cli", "command": "my-agent" }
+  }
+}`
+	if err := os.WriteFile(validPath, []byte(validJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadNodeConfig(validPath)
+	if err != nil {
+		t.Fatalf("LoadNodeConfig valid failed: %v", err)
+	}
+	if cfg.Agents["agy"].EffectiveProtocol() != AgentProtocolCLI {
+		t.Fatalf("expected agy effective protocol cli, got %q", cfg.Agents["agy"].EffectiveProtocol())
+	}
+	if cfg.Agents["opencode"].EffectiveProtocol() != AgentProtocolACP {
+		t.Fatalf("expected opencode effective protocol acp, got %q", cfg.Agents["opencode"].EffectiveProtocol())
+	}
+
+	badNamePath := filepath.Join(tmp, "bad-name.json")
+	if err := os.WriteFile(badNamePath, []byte(`{"node_id":"macmini","agents":{"BadAgent":{"enabled":true,"command":"x"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadNodeConfig(badNamePath); err == nil {
+		t.Fatalf("expected LoadNodeConfig to reject invalid agent name BadAgent")
+	}
+
+	badProtoPath := filepath.Join(tmp, "bad-proto.json")
+	if err := os.WriteFile(badProtoPath, []byte(`{"node_id":"macmini","agents":{"opencode":{"enabled":true,"protocol":"mcp","command":"opencode"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadNodeConfig(badProtoPath); err == nil {
+		t.Fatalf("expected LoadNodeConfig to reject unsupported protocol mcp")
 	}
 }

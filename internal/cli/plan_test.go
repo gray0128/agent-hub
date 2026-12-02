@@ -194,6 +194,7 @@ func TestPlanCommandFileStdinOverridesSanitizationAndErrors(t *testing.T) {
 		{name: "invalid_topic", args: []string{"--json", "plan", "--file", planPath, "--topic", "bad_topic"}},
 		{name: "invalid_as", args: []string{"--json", "plan", "--file", planPath, "--as", "INVALID PROFILE"}},
 		{name: "short_idempotency_key", args: []string{"--json", "plan", "--file", planPath, "--idempotency-key", "short"}},
+		{name: "invalid_node_agent", args: []string{"--json", "plan", "--file", "-"}, stdin: `{"nodes":[{"key":"a","node_id":"m","workdir":"/w","agent":"Bad/Agent","prompt":"hi"}]}`},
 	}
 	for _, tc := range badCases {
 		c, o, _ := captureExecuteFull(t, tc.args, tc.stdin)
@@ -521,8 +522,23 @@ func TestRunSlice2FlagsAndWaitingBehavior(t *testing.T) {
 		t.Fatalf("expected exit 24 on waiting wait timeout, got %d (out=%s err=%s)", codeWaitTO, outWaitTO, errWaitTO)
 	}
 
+	// Dynamic custom agent matching ^[a-z0-9][a-z0-9_-]{0,31}$ is accepted by ahub run
+	codeDynAgent, outDynAgent, errDynAgent := captureExecuteFull(t, []string{
+		"--url", srv.URL, "--token", "tok_test", "--json",
+		"run", "-n", "macmini", "-d", "/w", "-a", "opencode_acp-1",
+		"--in", "2m", "run custom agent",
+	}, "")
+	if codeDynAgent != api.ExitOK {
+		t.Fatalf("dynamic agent run exit=%d out=%s err=%s", codeDynAgent, outDynAgent, errDynAgent)
+	}
+	if seenCreateReq.Agent != "opencode_acp-1" {
+		t.Fatalf("expected dynamic agent opencode_acp-1 sent to hub, got %q", seenCreateReq.Agent)
+	}
+
 	// 5. Validation errors -> exit 64
 	badRunCases := [][]string{
+		{"--json", "run", "-n", "macmini", "-d", "/w", "-a", "BadAgent", "hello"},
+		{"--json", "run", "-n", "macmini", "-d", "/w", "-a", "-bad", "hello"},
 		{"--json", "run", "-n", "macmini", "-d", "/w", "-a", "agy", "--in", "30s", "hello"},
 		{"--json", "run", "-n", "macmini", "-d", "/w", "-a", "agy", "--in", "8d", "hello"},
 		{"--json", "run", "-n", "macmini", "-d", "/w", "-a", "agy", "--in", "-5m", "hello"},

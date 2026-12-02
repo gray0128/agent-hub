@@ -27,8 +27,8 @@
     },
     "agent": {
       "type": "string",
-      "enum": ["agy", "pi", "omp", "codex", "claude"],
-      "description": "Local agent adapter to execute the prompt."
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Dynamic agent identifier admitted against the target node's reported capabilities.agents allowlist."
     },
     "model": {
       "type": "string",

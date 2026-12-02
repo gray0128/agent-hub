@@ -12,9 +12,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gray0128/agent-hub/internal/api"
+	"github.com/gray0128/agent-hub/internal/config"
+	"github.com/gray0128/agent-hub/internal/daemon"
 )
 
 func TestExtractGlobalFlagsAndFlexibleParse(t *testing.T) {
@@ -691,5 +694,261 @@ func TestThreadsRedactsTitleInJSONAndPlainOutput(t *testing.T) {
 	}
 	if !strings.Contains(outPlain, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] in plain threads output: %s", outPlain)
+	}
+}
+
+func TestNodeServeCredentialIsolation(t *testing.T) {
+	const (
+		nodeTok = "ahub_nod_from_node_json_1111"
+		flagTok = "ahub_nod_from_flag_2222"
+		envTok  = "ahub_cli_from_env_3333"
+		fileTok = "ahub_cli_from_credentials_4444"
+	)
+
+	makeWSSpy := func(cfgPath *string) (*httptest.Server, func() []string, func()) {
+		var mu sync.Mutex
+		var authHeaders []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			mu.Unlock()
+			if cfgPath != nil && *cfgPath != "" {
+				_ = daemon.WriteReloadSentinel(*cfgPath)
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		getHits := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), authHeaders...)
+		}
+		resetHits := func() {
+			mu.Lock()
+			authHeaders = nil
+			mu.Unlock()
+		}
+		return srv, getHits, resetHits
+	}
+
+	var activeCfgPath string
+	nodeSrv, nodeHits, resetNodeHits := makeWSSpy(&activeCfgPath)
+	defer nodeSrv.Close()
+	overrideSrv, overrideHits, resetOverrideHits := makeWSSpy(&activeCfgPath)
+	defer overrideSrv.Close()
+	trapSrv, trapHits, resetTrapHits := makeWSSpy(&activeCfgPath)
+	defer trapSrv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("AHUB_CONFIG_DIR", cfgDir)
+	if err := config.SaveCredentials(trapSrv.URL, fileTok); err != nil {
+		t.Fatalf("SaveCredentials failed: %v", err)
+	}
+
+	cfgPath := filepath.Join(cfgDir, "node.json")
+	if _, err := config.SaveNodeConfig(cfgPath, &config.NodeConfig{
+		NodeID:         "macmini",
+		DisplayName:    "macmini",
+		HubURL:         nodeSrv.URL,
+		Token:          nodeTok,
+		MaxConcurrency: 1,
+		ProjectRoots:   []string{cfgDir},
+		Agents:         map[string]config.AgentConfig{},
+	}); err != nil {
+		t.Fatalf("SaveNodeConfig failed: %v", err)
+	}
+
+	// 1. AHUB_URL, AHUB_TOKEN, and ~/.config/ahub/credentials must all be ignored in favor of node.json.
+	t.Run("ignores_env_and_credentials_file", func(t *testing.T) {
+		resetNodeHits()
+		resetTrapHits()
+		activeCfgPath = cfgPath
+		t.Setenv("AHUB_URL", trapSrv.URL)
+		t.Setenv("AHUB_TOKEN", envTok)
+
+		code, _ := captureExecute(t, []string{"node", "serve", "--config", cfgPath}, "")
+		if code != daemon.ExitReload {
+			t.Fatalf("expected ExitReload (%d), got %d", daemon.ExitReload, code)
+		}
+		if hits := trapHits(); len(hits) != 0 {
+			t.Fatalf("node serve must ignore AHUB_URL/AHUB_TOKEN/credentials, but trapSrv got hits: %v", hits)
+		}
+		hits := nodeHits()
+		if len(hits) == 0 || hits[0] != "Bearer "+nodeTok {
+			t.Fatalf("expected nodeSrv to receive Bearer %s, got %v", nodeTok, hits)
+		}
+	})
+
+	// 2. With AHUB_URL/AHUB_TOKEN unset, credentials file (from ahub auth login) must still be ignored.
+	t.Run("ignores_credentials_file_when_env_unset", func(t *testing.T) {
+		resetNodeHits()
+		resetTrapHits()
+		activeCfgPath = cfgPath
+		t.Setenv("AHUB_URL", "")
+		t.Setenv("AHUB_TOKEN", "")
+
+		code, _ := captureExecute(t, []string{"node", "serve", "--config", cfgPath}, "")
+		if code != daemon.ExitReload {
+			t.Fatalf("expected ExitReload (%d), got %d", daemon.ExitReload, code)
+		}
+		if hits := trapHits(); len(hits) != 0 {
+			t.Fatalf("node serve must ignore credentials file, but trapSrv got hits: %v", hits)
+		}
+		hits := nodeHits()
+		if len(hits) == 0 || hits[0] != "Bearer "+nodeTok {
+			t.Fatalf("expected nodeSrv to receive Bearer %s, got %v", nodeTok, hits)
+		}
+	})
+
+	// 3. Explicit --url and --token flags take precedence over node.json while still ignoring env/credentials.
+	t.Run("explicit_flags_override_node_json", func(t *testing.T) {
+		resetNodeHits()
+		resetOverrideHits()
+		resetTrapHits()
+		activeCfgPath = cfgPath
+		t.Setenv("AHUB_URL", trapSrv.URL)
+		t.Setenv("AHUB_TOKEN", envTok)
+
+		code, _ := captureExecute(t, []string{
+			"--url", overrideSrv.URL,
+			"--token", flagTok,
+			"node", "serve", "--config", cfgPath,
+		}, "")
+		if code != daemon.ExitReload {
+			t.Fatalf("expected ExitReload (%d), got %d", daemon.ExitReload, code)
+		}
+		if hits := trapHits(); len(hits) != 0 {
+			t.Fatalf("trapSrv should receive 0 hits, got %v", hits)
+		}
+		if hits := nodeHits(); len(hits) != 0 {
+			t.Fatalf("nodeSrv should receive 0 hits when --url overrides, got %v", hits)
+		}
+		hits := overrideHits()
+		if len(hits) == 0 || hits[0] != "Bearer "+flagTok {
+			t.Fatalf("expected overrideSrv to receive Bearer %s, got %v", flagTok, hits)
+		}
+	})
+
+	// 4. Empty node.json token must fail usage (64) even if AHUB_TOKEN and credentials file are set.
+	t.Run("missing_node_token_does_not_fallback_to_env_or_credentials", func(t *testing.T) {
+		resetTrapHits()
+		noTokDir := t.TempDir()
+		noTokCfgPath := filepath.Join(noTokDir, "node.json")
+		if _, err := config.SaveNodeConfig(noTokCfgPath, &config.NodeConfig{
+			NodeID:         "macmini",
+			DisplayName:    "macmini",
+			HubURL:         nodeSrv.URL,
+			Token:          "",
+			MaxConcurrency: 1,
+			ProjectRoots:   []string{noTokDir},
+			Agents:         map[string]config.AgentConfig{},
+		}); err != nil {
+			t.Fatalf("SaveNodeConfig failed: %v", err)
+		}
+		activeCfgPath = noTokCfgPath
+		t.Setenv("AHUB_URL", trapSrv.URL)
+		t.Setenv("AHUB_TOKEN", envTok)
+
+		code, out := captureExecute(t, []string{"--json", "node", "serve", "--config", noTokCfgPath}, "")
+		if code != api.ExitBadUsageOrInput {
+			t.Fatalf("expected ExitBadUsageOrInput (64) when node.json token is empty, got %d out=%s", code, out)
+		}
+		if hits := trapHits(); len(hits) != 0 {
+			t.Fatalf("node serve must not connect using AHUB_TOKEN/credentials, trapSrv hits=%v", hits)
+		}
+		var env api.ErrorEnvelope
+		if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK || env.Error.Code != "BAD_REQUEST" {
+			t.Fatalf("expected BAD_REQUEST JSON envelope, got err=%v out=%s", err, out)
+		}
+		if strings.Contains(env.Error.Message, "AHUB_TOKEN") {
+			t.Fatalf("error message should not instruct setting AHUB_TOKEN for node serve: %q", env.Error.Message)
+		}
+	})
+}
+
+func TestThreadsShortQFlagWithOtherFlags(t *testing.T) {
+	var gotQ, gotNode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/threads" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQ = r.URL.Query().Get("q")
+		gotNode = r.URL.Query().Get("node_id")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"threads":[]}`))
+	}))
+	defer srv.Close()
+
+	code, out := captureExecute(t, []string{
+		"--url", srv.URL,
+		"--token", "tok_test",
+		"--json",
+		"threads", "-q", "deploy", "--node", "macmini",
+	}, "")
+	if code != 0 {
+		t.Fatalf("threads -q deploy --node macmini failed: exit=%d out=%s", code, out)
+	}
+	if gotQ != "deploy" || gotNode != "macmini" {
+		t.Fatalf("expected q=deploy and node_id=macmini, got q=%q node_id=%q", gotQ, gotNode)
+	}
+}
+
+func TestJSONSubcommandsEmitSingleValidErrorJSONOnFlagParseFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"root_no_subcommand", []string{"--json"}},
+		{"auth_login", []string{"--json", "auth", "login", "--unknown-flag"}},
+		{"auth_status", []string{"--json", "auth", "status", "--unknown-flag"}},
+		{"nodes", []string{"--json", "nodes", "--unknown-flag"}},
+		{"run", []string{"--json", "run", "--timeout", "not-a-duration"}},
+		{"plan", []string{"--json", "plan", "--unknown-flag"}},
+		{"retry", []string{"--json", "retry", "--timeout", "bad"}},
+		{"wait", []string{"--json", "wait", "--timeout", "bad"}},
+		{"result", []string{"--json", "result", "--tail", "notanint"}},
+		{"runs", []string{"--json", "runs", "--limit", "notanint"}},
+		{"runs_trailing_json", []string{"runs", "--limit", "notanint", "--json"}},
+		{"threads", []string{"--json", "threads", "--limit", "notanint"}},
+		{"activity", []string{"--json", "activity", "--limit", "notanint"}},
+		{"board_post", []string{"--json", "board", "post", "--unknown-flag"}},
+		{"board_read", []string{"--json", "board", "read", "--limit", "notanint"}},
+		{"board_ask", []string{"--json", "board", "ask", "--expires", "bad"}},
+		{"board_wait", []string{"--json", "board", "wait", "--timeout", "bad"}},
+		{"cancel", []string{"--json", "cancel", "--unknown-flag"}},
+		{"resolve", []string{"--json", "resolve", "--unknown-flag"}},
+		{"native_emit", []string{"--json", "native-emit", "--unknown-flag"}},
+		{"skill_install", []string{"--json", "skill", "install", "--unknown-flag"}},
+		{"update", []string{"--json", "update", "--unknown-flag"}},
+		{"node_init", []string{"--json", "node", "init", "--max-concurrency", "notanint"}},
+		{"node_status", []string{"--json", "node", "status", "--unknown-flag"}},
+		{"node_serve", []string{"--json", "node", "serve", "--unknown-flag"}},
+		{"node_shim", []string{"--json", "node", "shim", "--unknown-flag"}},
+		{"node_service", []string{"--json", "node", "service", "status", "--unknown-flag"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out := captureExecute(t, tc.args, "")
+			if code != api.ExitBadUsageOrInput {
+				t.Fatalf("expected ExitBadUsageOrInput (64), got %d out=%q", code, out)
+			}
+			trimmed := strings.TrimSpace(out)
+			if trimmed == "" {
+				t.Fatalf("expected single valid error JSON object on stdout, got empty stdout")
+			}
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			var env api.ErrorEnvelope
+			if err := dec.Decode(&env); err != nil {
+				t.Fatalf("stdout is not valid JSON ErrorEnvelope: %v (out=%q)", err, out)
+			}
+			var trailing interface{}
+			if err := dec.Decode(&trailing); err != io.EOF {
+				t.Fatalf("stdout emitted multiple JSON values (err=%v, out=%q)", err, out)
+			}
+			if env.OK || env.Error.Code != "BAD_REQUEST" || strings.TrimSpace(env.Error.Message) == "" {
+				t.Fatalf("unexpected ErrorEnvelope: %+v", env)
+			}
+		})
 	}
 }

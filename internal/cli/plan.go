@@ -52,7 +52,7 @@ func runPlan(g globalOpts, args []string) int {
 
 	valFlags := boardValueFlags("--file", "--topic", "--idempotency-key", "--as")
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() > 0 {
 		return failUsage(g.JSON, "usage: ahub plan --file <path|-> [--topic <top_id>] [--idempotency-key <k>] [--as <profile>] [--json]")
@@ -111,6 +111,11 @@ func runPlan(g globalOpts, args []string) int {
 
 	totalEdges := 0
 	for i, n := range req.Nodes {
+		trimmedAgent := strings.TrimSpace(n.Agent)
+		if trimmedAgent != "" && !config.IsValidAgentName(trimmedAgent) {
+			return failUsage(g.JSON, fmt.Sprintf("plan node %q: invalid agent %q (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", n.Key, n.Agent))
+		}
+		req.Nodes[i].Agent = trimmedAgent
 		if len(n.DependsOn) > planMaxNodeDeps {
 			return failUsage(g.JSON, fmt.Sprintf("plan node %q exceeds max %d depends_on entries", n.Key, planMaxNodeDeps))
 		}
@@ -229,7 +234,7 @@ func runRetry(g globalOpts, args []string) int {
 	valFlags := boardValueFlags("--model", "--effort", "--timeout", "--as", "--idempotency-key")
 	valFlags["-m"] = true
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
 		return failUsage(g.JSON, "usage: ahub retry <run_id> [--model <m@e>] [--effort <e>] [--timeout <dur>] [--as <profile>] [--idempotency-key <k>] [--json]")

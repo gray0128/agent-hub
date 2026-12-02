@@ -20,7 +20,7 @@ func runActivity(g globalOpts, args []string) int {
 	var limit int
 
 	fs.StringVar(&nodeID, "node", "", "filter by node id")
-	fs.StringVar(&agent, "agent", "", "filter by agent (agy|pi|omp|codex|claude|grok)")
+	fs.StringVar(&agent, "agent", "", "filter by agent (^[a-z0-9][a-z0-9_-]{0,31}$)")
 	fs.StringVar(&kind, "kind", "", "filter by event kind (interaction_needed|turn_summary|progress)")
 	fs.BoolVar(&unacked, "unacked", false, "only unacked open interaction_needed events")
 	fs.IntVar(&limit, "limit", 20, "max events (1..100)")
@@ -29,18 +29,18 @@ func runActivity(g globalOpts, args []string) int {
 		"--node": true, "--agent": true, "--kind": true, "--limit": true,
 	}
 	if err := parseFlagsFlexible(fs, args, valFlags); err != nil {
-		return api.ExitBadUsageOrInput
+		return failFlagParse(g.JSON, err)
 	}
 	if fs.NArg() > 0 {
 		return failUsage(g.JSON, "usage: ahub activity [--node <node_id>] [--agent <agent>] [--kind <interaction_needed|turn_summary|progress>] [--unacked] [--limit 20] [--json]")
 	}
 
 	nodeID = strings.TrimSpace(nodeID)
-	agent = strings.ToLower(strings.TrimSpace(agent))
+	agent = strings.TrimSpace(agent)
 	kind = strings.TrimSpace(kind)
 
 	if agent != "" && !isValidNativeEventAgent(agent) {
-		return failUsage(g.JSON, fmt.Sprintf("unsupported --agent %q (expected agy|pi|omp|codex|claude|grok)", agent))
+		return failUsage(g.JSON, fmt.Sprintf("invalid --agent %q (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", agent))
 	}
 	if kind != "" && !isValidNativeEventKind(kind) {
 		return failUsage(g.JSON, fmt.Sprintf("unsupported --kind %q (expected interaction_needed|turn_summary|progress)", kind))

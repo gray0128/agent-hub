@@ -3,20 +3,33 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/coder/websocket"
 
 	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
+	"github.com/gray0128/agent-hub/internal/runner"
 )
+
+func testSliceContains(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
 
 func TestParseAgyModelsOutput(t *testing.T) {
 	raw := `Fetching available models...
@@ -27,7 +40,7 @@ gemini-4-hydrogen-xhigh	Gemini 4 Hydrogen (XHigh)
 gpt-oss-120b-medium	GPT-OSS 120B (Medium)
 gemini-pro-orchestrator	Gemini Pro Orchestrator
 `
-	models := parseAgyModelsOutput(raw)
+	models := runner.ParseAgyModelsOutput(raw)
 	if len(models) != 4 {
 		t.Fatalf("expected 4 grouped models, got %d: %+v", len(models), models)
 	}
@@ -55,7 +68,7 @@ func TestParseOmpAndPiModels(t *testing.T) {
 		{"provider":"anthropic","id":"claude-sonnet-4-5","selector":"anthropic/claude-sonnet-4-5","name":"Claude Sonnet 4.5","reasoning":true,"thinking":["off","low","high","xhigh"]},
 		{"provider":"openai","id":"gpt-4o-mini","selector":"openai/gpt-4o-mini","name":"GPT-4o Mini","reasoning":false,"thinking":[]}
 	]}`)
-	ompModels := parseOmpModelsJSON(ompRaw)
+	ompModels := runner.ParseOmpModelsJSON(ompRaw)
 	if len(ompModels) != 2 {
 		t.Fatalf("expected 2 omp models, got %d", len(ompModels))
 	}
@@ -70,11 +83,11 @@ func TestParseOmpAndPiModels(t *testing.T) {
 openai     gpt-5.4             200K      64K       yes        yes
 anthropic  claude-haiku-4-5    200K      16K       no         no
 `
-	piModels := parsePiListModelsOutput(piRaw)
+	piModels := runner.ParsePiListModelsOutput(piRaw)
 	if len(piModels) != 2 {
 		t.Fatalf("expected 2 pi models, got %d", len(piModels))
 	}
-	if piModels[0].ID != "openai/gpt-5.4" || !sliceContains(piModels[0].Efforts, "xhigh") {
+	if piModels[0].ID != "openai/gpt-5.4" || !testSliceContains(piModels[0].Efforts, "xhigh") {
 		t.Fatalf("unexpected first pi model: %+v", piModels[0])
 	}
 	if piModels[1].ID != "anthropic/claude-haiku-4-5" || piModels[1].Efforts == nil || len(piModels[1].Efforts) != 0 {
@@ -120,14 +133,14 @@ base_url = "https://private.example.invalid"
 		t.Fatalf("write models_cache.json: %v", err)
 	}
 
-	models, cfgModel, cfgEffort, ok := loadCodexModels(config.AgentConfig{Enabled: true})
+	models, cfgModel, cfgEffort, ok := runner.LoadCodexModels(config.AgentConfig{Enabled: true})
 	if !ok {
-		t.Fatalf("expected loadCodexModels ok=true")
+		t.Fatalf("expected LoadCodexModels ok=true")
 	}
 	if cfgModel != "gpt-5.6-sol" || cfgEffort != "ultra" {
 		t.Fatalf("unexpected codex defaults: model=%q effort=%q", cfgModel, cfgEffort)
 	}
-	if len(models) != 1 || models[0].ID != "gpt-5.6-sol" || !sliceContains(models[0].Efforts, "ultra") {
+	if len(models) != 1 || models[0].ID != "gpt-5.6-sol" || !testSliceContains(models[0].Efforts, "ultra") {
 		t.Fatalf("expected visibility=hide filtered and ultra preserved, got %+v", models)
 	}
 }
@@ -149,7 +162,7 @@ func TestLoadClaudeModelsRedactsSecrets(t *testing.T) {
 		t.Fatalf("write settings.json: %v", err)
 	}
 
-	models, defModel, ok := loadClaudeModels(config.AgentConfig{Enabled: true})
+	models, defModel, ok := runner.LoadClaudeModels(config.AgentConfig{Enabled: true})
 	if !ok || defModel != "claude-opus-4-6" || len(models) != 2 {
 		t.Fatalf("unexpected claude parse: ok=%v defModel=%q models=%+v", ok, defModel, models)
 	}
@@ -269,18 +282,454 @@ func TestNonBlockingHandshakeAndBoundedCapabilityRefresh(t *testing.T) {
 }
 
 func TestAgyDefaultCapabilitiesFallback(t *testing.T) {
-	defModel, defEffort := resolveConfiguredDefaults("agy", config.AgentConfig{})
+	defModel, defEffort := runner.ResolveConfiguredDefaults("agy", config.AgentConfig{})
 	if defModel != "gemini-4-hydrogen" || defEffort != "high" {
 		t.Fatalf("expected agy defaults (gemini-4-hydrogen, high), got (%q, %q)", defModel, defEffort)
 	}
 
-	explicitModel, explicitEffort := resolveConfiguredDefaults("agy", config.AgentConfig{DefaultModel: "carbon"})
+	explicitModel, explicitEffort := runner.ResolveConfiguredDefaults("agy", config.AgentConfig{DefaultModel: "carbon"})
 	if explicitModel != "gemini-4-carbon" || explicitEffort != "high" {
 		t.Fatalf("expected explicit agy defaults (gemini-4-carbon, high), got (%q, %q)", explicitModel, explicitEffort)
 	}
 
-	fallback := fallbackModelsForAgent("agy", "")
+	fallback := runner.FallbackModelsForAgent("agy", "")
 	if len(fallback) == 0 || fallback[0].ID != "gemini-4-hydrogen" {
 		t.Fatalf("expected first fallback agy model gemini-4-hydrogen, got %+v", fallback)
+	}
+}
+
+func TestCapabilitySanitization(t *testing.T) {
+	allowedEfforts := map[string]bool{
+		"off": true, "minimal": true, "low": true, "medium": true,
+		"high": true, "xhigh": true, "max": true, "ultra": true, "auto": true,
+	}
+
+	// 1. OMP JSON with unknown efforts, oversized id/label (including multi-byte / surrogate runes), and >500 models.
+	type ompItem struct {
+		Provider  string   `json:"provider"`
+		ID        string   `json:"id"`
+		Selector  string   `json:"selector"`
+		Name      string   `json:"name"`
+		Reasoning bool     `json:"reasoning"`
+		Thinking  []string `json:"thinking"`
+	}
+	items := make([]ompItem, 0, 520)
+	longID := "prov/" + strings.Repeat("m", 180)
+	longLabel := strings.Repeat("L", 200)
+	items = append(items, ompItem{
+		Selector:  longID,
+		Name:      longLabel,
+		Reasoning: true,
+		Thinking:  []string{"low", "turbo", "SUPER_MAX", "", "high", "ultra", "warp"},
+	})
+	items = append(items, ompItem{
+		Selector:  "prov/only-unknown",
+		Name:      strings.Repeat("😀", 100), // 200 UTF-16 code units
+		Reasoning: true,
+		Thinking:  []string{"warp", "ludicrous"},
+	})
+	for i := 0; i < 518; i++ {
+		items = append(items, ompItem{
+			Selector:  fmt.Sprintf("prov/model-%04d", i),
+			Name:      fmt.Sprintf("Model %04d", i),
+			Reasoning: false,
+		})
+	}
+	rawOmp, err := json.Marshal(map[string]interface{}{"models": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ompModels := runner.ParseOmpModelsJSON(rawOmp)
+	if len(ompModels) != 500 {
+		t.Fatalf("expected omp models capped at 500, got %d", len(ompModels))
+	}
+	if len(utf16.Encode([]rune(ompModels[0].ID))) > 128 {
+		t.Fatalf("expected model id <= 128 UTF-16 units, got %d", len(utf16.Encode([]rune(ompModels[0].ID))))
+	}
+	if len(utf16.Encode([]rune(ompModels[0].Label))) > 160 {
+		t.Fatalf("expected model label <= 160 UTF-16 units, got %d", len(utf16.Encode([]rune(ompModels[0].Label))))
+	}
+	if strings.Join(ompModels[0].Efforts, ",") != "low,high,ultra" {
+		t.Fatalf("expected unknown efforts filtered to [low high ultra], got %v", ompModels[0].Efforts)
+	}
+	if len(ompModels[1].Efforts) != 0 || ompModels[1].DefaultEffort != "" {
+		t.Fatalf("expected model with only unknown efforts to have empty efforts and default_effort, got %+v", ompModels[1])
+	}
+	if len(utf16.Encode([]rune(ompModels[1].Label))) > 160 {
+		t.Fatalf("expected emoji label <= 160 UTF-16 units, got %d", len(utf16.Encode([]rune(ompModels[1].Label))))
+	}
+
+	// 2. Codex catalog with unknown reasoning effort, invalid default_reasoning_level, >500 models, oversized strings.
+	tmpDir := t.TempDir()
+	t.Setenv("CODEX_HOME", tmpDir)
+	tomlBody := fmt.Sprintf("model = %q\nmodel_reasoning_effort = \"warp\"\n", strings.Repeat("x", 160))
+	if err := os.WriteFile(filepath.Join(tmpDir, "config.toml"), []byte(tomlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	type codexLevel struct {
+		Effort string `json:"effort"`
+	}
+	type codexModel struct {
+		Slug                     string       `json:"slug"`
+		DisplayName              string       `json:"display_name"`
+		Visibility               string       `json:"visibility"`
+		DefaultReasoningLevel    string       `json:"default_reasoning_level"`
+		SupportedReasoningLevels []codexLevel `json:"supported_reasoning_levels"`
+	}
+	codexList := make([]codexModel, 0, 510)
+	codexList = append(codexList, codexModel{
+		Slug:                     "codex-" + strings.Repeat("s", 160),
+		DisplayName:              "Codex " + strings.Repeat("d", 200),
+		Visibility:               "list",
+		DefaultReasoningLevel:    "godmode",
+		SupportedReasoningLevels: []codexLevel{{Effort: "low"}, {Effort: "godmode"}, {Effort: "high"}, {Effort: "bogus"}},
+	})
+	for i := 0; i < 509; i++ {
+		codexList = append(codexList, codexModel{
+			Slug:       fmt.Sprintf("gpt-codex-%04d", i),
+			Visibility: "list",
+		})
+	}
+	rawCodex, err := json.Marshal(map[string]interface{}{"models": codexList})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "models_cache.json"), rawCodex, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	codexCap, err := runner.DriverFor("codex", config.AgentConfig{Enabled: true, Command: "sh"}).Probe(context.Background(), config.AgentConfig{Enabled: true, Command: "sh"})
+	if err != nil {
+		t.Fatalf("codex probe failed: %v", err)
+	}
+	if len(codexCap.Models) != 500 {
+		t.Fatalf("expected codex models capped at 500, got %d", len(codexCap.Models))
+	}
+	if len(utf16.Encode([]rune(codexCap.DefaultModel))) > 128 {
+		t.Fatalf("expected codex default_model <= 128 chars, got %d", len(utf16.Encode([]rune(codexCap.DefaultModel))))
+	}
+	if codexCap.DefaultEffort != "" && !allowedEfforts[codexCap.DefaultEffort] {
+		t.Fatalf("expected valid or empty codex default_effort, got %q", codexCap.DefaultEffort)
+	}
+	if len(utf16.Encode([]rune(codexCap.Models[0].ID))) > 128 || len(utf16.Encode([]rune(codexCap.Models[0].Label))) > 160 {
+		t.Fatalf("expected codex model[0] id<=128 and label<=160, got id=%d label=%d", len(codexCap.Models[0].ID), len(codexCap.Models[0].Label))
+	}
+	if strings.Join(codexCap.Models[0].Efforts, ",") != "low,high" {
+		t.Fatalf("expected codex unknown efforts filtered to [low high], got %v", codexCap.Models[0].Efforts)
+	}
+	if codexCap.Models[0].DefaultEffort != "" && !allowedEfforts[codexCap.Models[0].DefaultEffort] {
+		t.Fatalf("expected valid model default_effort, got %q", codexCap.Models[0].DefaultEffort)
+	}
+
+	// 3. probeCapabilities itself sanitizes cached entries and configured defaults before sending upward.
+	d := New(&config.NodeConfig{
+		NodeID:         "macmini",
+		HubURL:         "https://ahub.bobocai.win",
+		MaxConcurrency: 1,
+		Agents: map[string]config.AgentConfig{
+			"codex": {Enabled: true, Command: "sh", DefaultModel: strings.Repeat("a", 150) + "@invalid_effort"},
+		},
+	}, "tok", "test")
+	tooMany := make([]api.ModelCapability, 0, 505)
+	for i := 0; i < 505; i++ {
+		tooMany = append(tooMany, api.ModelCapability{
+			ID:            fmt.Sprintf("m-%04d-%s", i, strings.Repeat("z", 140)),
+			Label:         strings.Repeat("b", 200),
+			Efforts:       []string{"medium", "not_real", ""},
+			DefaultEffort: "not_real",
+		})
+	}
+	d.cachedAgentCaps["codex"] = api.AgentCapability{
+		Enabled:       true,
+		Available:     true,
+		DefaultModel:  strings.Repeat("q", 150),
+		DefaultEffort: "bogus_effort",
+		CatalogStatus: "corrupted_status",
+		Models:        tooMany,
+	}
+	caps := d.probeCapabilities()
+	agents := caps["agents"].(map[string]api.AgentCapability)
+	sanitized := agents["codex"]
+	if len(sanitized.Models) != 500 {
+		t.Fatalf("expected probeCapabilities models <= 500, got %d", len(sanitized.Models))
+	}
+	if len(utf16.Encode([]rune(sanitized.DefaultModel))) > 128 {
+		t.Fatalf("expected probeCapabilities default_model <= 128, got %d", len(sanitized.DefaultModel))
+	}
+	if sanitized.DefaultEffort != "" && !allowedEfforts[sanitized.DefaultEffort] {
+		t.Fatalf("expected probeCapabilities default_effort sanitized, got %q", sanitized.DefaultEffort)
+	}
+	if sanitized.CatalogStatus != "pending" && sanitized.CatalogStatus != "ready" && sanitized.CatalogStatus != "fallback" {
+		t.Fatalf("expected valid catalog_status, got %q", sanitized.CatalogStatus)
+	}
+	for i, m := range sanitized.Models {
+		if len(utf16.Encode([]rune(m.ID))) < 1 || len(utf16.Encode([]rune(m.ID))) > 128 {
+			t.Fatalf("model[%d] invalid id length %d", i, len(m.ID))
+		}
+		if len(utf16.Encode([]rune(m.Label))) > 160 {
+			t.Fatalf("model[%d] invalid label length %d", i, len(m.Label))
+		}
+		for _, eff := range m.Efforts {
+			if !allowedEfforts[eff] {
+				t.Fatalf("model[%d] retained invalid effort %q", i, eff)
+			}
+		}
+		if m.DefaultEffort != "" && !allowedEfforts[m.DefaultEffort] {
+			t.Fatalf("model[%d] retained invalid default_effort %q", i, m.DefaultEffort)
+		}
+	}
+}
+
+func TestHandshakeFailureInvalidatesCachedCapabilities(t *testing.T) {
+	var attempts atomic.Int32
+	attempt2Hello := make(chan map[string]interface{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/claim") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"claimed_runs":[]}`))
+			return
+		}
+		if r.URL.Path != "/ws/node" {
+			http.NotFound(w, r)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+
+		_, raw, err := c.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var frame map[string]interface{}
+		if err := json.Unmarshal(raw, &frame); err != nil {
+			return
+		}
+
+		n := attempts.Add(1)
+		if n == 1 {
+			// Simulate Worker rejecting node.hello due to invalid cached capabilities (closes before hub.welcome).
+			_ = c.Close(websocket.StatusPolicyViolation, "invalid capabilities")
+			return
+		}
+
+		select {
+		case attempt2Hello <- frame:
+		default:
+		}
+		welcome, _ := json.Marshal(map[string]interface{}{
+			"type":                  "hub.welcome",
+			"node_id":               "macmini",
+			"heartbeat_interval_ms": 25000,
+			"has_pending_runs":      false,
+		})
+		_ = c.Write(r.Context(), websocket.MessageText, welcome)
+		// Keep open until client closes.
+		_, _, _ = c.Read(r.Context())
+	}))
+	defer srv.Close()
+
+	d := New(&config.NodeConfig{
+		NodeID:         "macmini",
+		HubURL:         srv.URL,
+		MaxConcurrency: 1,
+		Agents: map[string]config.AgentConfig{
+			"codex": {Enabled: true, Command: "sh"},
+		},
+	}, "ahub_nod_test", "0.3.1")
+	d.handshakeTimeout = time.Second
+	d.workspaceScanFn = func(roots, skipDirs []string) []api.WorkspaceEntry {
+		return []api.WorkspaceEntry{}
+	}
+	// Seed cachedAgentCaps as if a previous probe cached a rejected catalog.
+	d.cachedAgentCaps["codex"] = api.AgentCapability{
+		Enabled:       true,
+		Available:     true,
+		DefaultModel:  "gpt-5",
+		CatalogStatus: "ready",
+		Models: []api.ModelCapability{
+			{ID: "gpt-5", Label: "GPT-5", Efforts: []string{"high"}},
+		},
+	}
+	d.cachedCapsAt = time.Now()
+
+	// Attempt 1 fails handshake -> must clear cachedAgentCaps.
+	err := d.connectAndServe(context.Background())
+	if err == nil {
+		t.Fatal("expected attempt 1 handshake to fail")
+	}
+	d.mu.Lock()
+	cachedLen := len(d.cachedAgentCaps)
+	cachedAtZero := d.cachedCapsAt.IsZero()
+	d.mu.Unlock()
+	if cachedLen != 0 || !cachedAtZero {
+		t.Fatalf("expected cachedAgentCaps cleared after handshake failure, got len=%d cachedAtZero=%v", cachedLen, cachedAtZero)
+	}
+
+	// Attempt 2 must downgrade to basic capabilities (catalog_status=pending, empty models) and succeed.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- d.connectAndServe(ctx2)
+	}()
+
+	var second map[string]interface{}
+	select {
+	case second = <-attempt2Hello:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for attempt 2 node.hello")
+	}
+	cancel2()
+	<-done2
+
+	agents := second["capabilities"].(map[string]interface{})["agents"].(map[string]interface{})
+	codex := agents["codex"].(map[string]interface{})
+	if codex["catalog_status"] != "pending" {
+		t.Fatalf("expected retry to downgrade to catalog_status=pending, got %v", codex["catalog_status"])
+	}
+	if models, ok := codex["models"].([]interface{}); ok && len(models) != 0 {
+		t.Fatalf("expected retry to downgrade to empty models, got %v", models)
+	}
+}
+
+func TestDaemonProbesACPCapabilityAndCleansOrphanResultDirsOnStartup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test runs on unix")
+	}
+
+	tmpDir := t.TempDir()
+	// Create one stale orphan ahub-result-* dir (2h old) and one fresh dir (now) + one unrelated dir.
+	staleOrphan := filepath.Join(tmpDir, "ahub-result-stale001")
+	freshOrphan := filepath.Join(tmpDir, "ahub-result-fresh001")
+	otherDir := filepath.Join(tmpDir, "unrelated-dir")
+	for _, p := range []string{staleOrphan, freshOrphan, otherDir} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(staleOrphan, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Minimal POSIX mock ACP server supporting initialize.
+	acpBin := filepath.Join(tmpDir, "fake-acp.sh")
+	acpScript := `#!/usr/bin/env bash
+while IFS= read -r line; do
+  if [[ "$line" == *'"method":"initialize"'* ]]; then
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"FakeACP","version":"1.0.0"},"agentCapabilities":{"loadSession":true},"models":{"currentModelId":"fake/model-1","availableModels":[{"id":"fake/model-1","name":"Fake Model 1"}]}}}\n'
+    exit 0
+  fi
+done
+`
+	if err := os.WriteFile(acpBin, []byte(acpScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	helloFrames := make(chan map[string]interface{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/claim") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"claimed_runs":[]}`))
+			return
+		}
+		if r.URL.Path != "/ws/node" {
+			http.NotFound(w, r)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+
+		for {
+			_, raw, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var frame map[string]interface{}
+			if json.Unmarshal(raw, &frame) != nil {
+				continue
+			}
+			if frame["type"] == "node.hello" {
+				helloFrames <- frame
+				welcome, _ := json.Marshal(map[string]interface{}{
+					"type":                  "hub.welcome",
+					"node_id":               "macmini",
+					"heartbeat_interval_ms": 25000,
+					"has_pending_runs":      false,
+				})
+				_ = c.Write(r.Context(), websocket.MessageText, welcome)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &config.NodeConfig{
+		NodeID:         "macmini",
+		DisplayName:    "macmini",
+		HubURL:         srv.URL,
+		Token:          "ahub_nod_acp_test",
+		MaxConcurrency: 2,
+		ProjectRoots:   []string{tmpDir},
+		Agents: map[string]config.AgentConfig{
+			"acp_pilot": {Enabled: true, Protocol: config.AgentProtocolACP, Command: acpBin},
+		},
+	}
+	d := New(cfg, cfg.Token, "0.4.0")
+	d.catalogProbeTimeout = 2 * time.Second
+	d.orphanResultTempDir = tmpDir
+	d.orphanResultMaxAge = 1 * time.Hour
+	d.workspaceScanFn = func(roots, skipDirs []string) []api.WorkspaceEntry {
+		return []api.WorkspaceEntry{}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- d.Run(ctx)
+	}()
+
+	var first, second map[string]interface{}
+	select {
+	case first = <-helloFrames:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial node.hello")
+	}
+	select {
+	case second = <-helloFrames:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for refreshed ACP node.hello")
+	}
+	cancel()
+	<-doneCh
+
+	// Verify startup orphan sweep deleted stale dir and kept fresh/unrelated dirs.
+	if _, err := os.Stat(staleOrphan); !os.IsNotExist(err) {
+		t.Fatalf("expected stale orphan dir %s removed on daemon startup", staleOrphan)
+	}
+	if _, err := os.Stat(freshOrphan); err != nil {
+		t.Fatalf("expected fresh dir %s preserved, err=%v", freshOrphan, err)
+	}
+	if _, err := os.Stat(otherDir); err != nil {
+		t.Fatalf("expected unrelated dir %s preserved, err=%v", otherDir, err)
+	}
+
+	firstCap := first["capabilities"].(map[string]interface{})["agents"].(map[string]interface{})["acp_pilot"].(map[string]interface{})
+	if firstCap["protocol"] != "acp" || firstCap["catalog_status"] != "pending" {
+		t.Fatalf("unexpected initial ACP capability: %+v", firstCap)
+	}
+	secondCap := second["capabilities"].(map[string]interface{})["agents"].(map[string]interface{})["acp_pilot"].(map[string]interface{})
+	if secondCap["protocol"] != "acp" || secondCap["available"] != true || secondCap["catalog_status"] != "ready" {
+		t.Fatalf("unexpected refreshed ACP capability: %+v", secondCap)
+	}
+	if secondCap["default_model"] != "fake/model-1" {
+		t.Fatalf("expected ACP default_model fake/model-1, got %v", secondCap["default_model"])
 	}
 }

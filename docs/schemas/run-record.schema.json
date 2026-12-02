@@ -67,7 +67,7 @@
     },
     "agent": {
       "type": "string",
-      "enum": ["agy", "pi", "omp", "codex", "claude"]
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "model": {
       "type": "string"

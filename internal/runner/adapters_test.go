@@ -51,8 +51,8 @@ func TestBuildCommandSpecAdapters(t *testing.T) {
 		t.Fatalf("unexpected codex bin=%q stdin=%q", bin, stdinPrompt)
 	}
 	joined := strings.Join(args, " ")
-	if joined != `exec resume --json -m gpt-5 -c model_reasoning_effort="high" sess-123 -` {
-		t.Fatalf("expected codex resume syntax with reasoning effort, got %q", joined)
+	if joined != `exec resume --json -m gpt-5 -c model_reasoning_effort="high" --dangerously-bypass-approvals-and-sandbox sess-123 -` {
+		t.Fatalf("expected codex resume syntax with reasoning effort and bypass flag, got %q", joined)
 	}
 
 	_, freshCodexArgs, _, err := BuildCommandSpec(api.RunRecord{
@@ -909,6 +909,395 @@ func TestBuildSummaryExtractsLeadParagraph(t *testing.T) {
 			got := buildSummary(tc.outputMD, tc.fallback)
 			if got != tc.want {
 				t.Fatalf("buildSummary() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildCommandSpecSandboxFlags(t *testing.T) {
+	sess := "sess-resume-42"
+
+	t.Run("omp_sandbox_true_omits_auto_approve", func(t *testing.T) {
+		_, args, _, err := BuildCommandSpec(api.RunRecord{
+			Agent:   "omp",
+			Model:   "anthropic/claude-sonnet-4-5",
+			Effort:  "high",
+			Sandbox: true,
+			Prompt:  "check status",
+		}, config.AgentConfig{Command: "omp"})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec omp sandbox=true err: %v", err)
+		}
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "--auto-approve") {
+			t.Fatalf("omp with Sandbox=true must NOT include --auto-approve, got: %q", joined)
+		}
+		if !strings.Contains(joined, "--mode=json") || !strings.Contains(joined, "-p") {
+			t.Fatalf("omp args missing required flags: %q", joined)
+		}
+	})
+
+	t.Run("omp_sandbox_false_includes_auto_approve", func(t *testing.T) {
+		_, args, _, err := BuildCommandSpec(api.RunRecord{
+			Agent:   "omp",
+			Model:   "anthropic/claude-sonnet-4-5",
+			Sandbox: false,
+			Prompt:  "deploy",
+		}, config.AgentConfig{Command: "omp"})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec omp sandbox=false err: %v", err)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "--auto-approve") {
+			t.Fatalf("omp with Sandbox=false must include --auto-approve, got: %q", joined)
+		}
+	})
+
+	t.Run("codex_resume_sandbox_true_uses_workspace_write", func(t *testing.T) {
+		_, args, stdinPrompt, err := BuildCommandSpec(api.RunRecord{
+			Agent:           "codex",
+			Model:           "gpt-5",
+			Effort:          "high",
+			Sandbox:         true,
+			NativeSessionID: &sess,
+			Prompt:          "continue safely",
+		}, config.AgentConfig{Command: "codex"})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec codex resume sandbox=true err: %v", err)
+		}
+		if stdinPrompt != "continue safely" {
+			t.Fatalf("unexpected stdinPrompt: %q", stdinPrompt)
+		}
+		joined := strings.Join(args, " ")
+		want := `exec resume --json -m gpt-5 -c model_reasoning_effort="high" -s workspace-write sess-resume-42 -`
+		if joined != want {
+			t.Fatalf("codex resume sandbox=true args = %q, want %q", joined, want)
+		}
+	})
+
+	t.Run("codex_resume_sandbox_false_uses_bypass", func(t *testing.T) {
+		_, args, _, err := BuildCommandSpec(api.RunRecord{
+			Agent:           "codex",
+			Model:           "gpt-5",
+			Effort:          "high",
+			Sandbox:         false,
+			NativeSessionID: &sess,
+			Prompt:          "continue unrestricted",
+		}, config.AgentConfig{Command: "codex"})
+		if err != nil {
+			t.Fatalf("BuildCommandSpec codex resume sandbox=false err: %v", err)
+		}
+		joined := strings.Join(args, " ")
+		want := `exec resume --json -m gpt-5 -c model_reasoning_effort="high" --dangerously-bypass-approvals-and-sandbox sess-resume-42 -`
+		if joined != want {
+			t.Fatalf("codex resume sandbox=false args = %q, want %q", joined, want)
+		}
+	})
+}
+
+func TestProbeRemoteControlURLRestrictedToAgy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	probeSentinel := filepath.Join(tmpDir, "rc-probed.sentinel")
+	fakeClaude := filepath.Join(tmpDir, "fake-claude")
+	script := `#!/usr/bin/env bash
+if [[ "${1:-}" == "remote-control" ]]; then
+  echo "probed" > "` + probeSentinel + `"
+  printf 'Daemon state = running\nhttps://example.invalid/rc\n'
+  exit 0
+fi
+printf '{"type":"approval_needed"}\n'
+printf '{"status":"NEEDS_HUMAN_APPROVAL"}\n'
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := ExecuteRun(
+		context.Background(),
+		api.RunRecord{
+			ID:         "run_non_agy_rc",
+			Agent:      "claude",
+			Workdir:    tmpDir,
+			Prompt:     "test",
+			TimeoutSec: 15,
+		},
+		&config.NodeConfig{HubURL: "https://ahub.bobocai.win"},
+		config.AgentConfig{Command: fakeClaude},
+		Callbacks{},
+	)
+
+	if _, err := os.Stat(probeSentinel); !os.IsNotExist(err) {
+		t.Fatalf("probeRemoteControlURL must ONLY run for run.Agent == \"agy\", but was invoked for claude")
+	}
+	if res.Status != "needs_approval" {
+		t.Fatalf("expected needs_approval status, got %q", res.Status)
+	}
+	if res.RemoteControlURL != "" {
+		t.Fatalf("expected empty RemoteControlURL for non-agy agent, got %q", res.RemoteControlURL)
+	}
+}
+
+func TestExecuteRunStderrCaptureBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+	tmpDir := t.TempDir()
+	fakeBin := filepath.Join(tmpDir, "noisy-stderr")
+	// Emit ~200 KB of stderr (200 lines x 1024 bytes) and zero stdout so OutputMD falls back to rawStderrLines.
+	script := `#!/usr/bin/env bash
+line="$(printf '%01024d' 0)"
+for i in $(seq 1 200); do
+  printf '%s\n' "$line" >&2
+done
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := ExecuteRun(
+		context.Background(),
+		api.RunRecord{
+			ID:         "run_stderr_cap",
+			Agent:      "claude",
+			Workdir:    tmpDir,
+			Prompt:     "noisy",
+			TimeoutSec: 15,
+		},
+		&config.NodeConfig{HubURL: "https://ahub.bobocai.win"},
+		config.AgentConfig{Command: fakeBin},
+		Callbacks{},
+	)
+
+	const maxAllowed = 64 * 1024
+	if res.Status != "done" {
+		t.Fatalf("expected done status, got %q (%s)", res.Status, res.ErrorMessage)
+	}
+	if len(res.OutputMD) == 0 {
+		t.Fatalf("expected non-empty stderr fallback OutputMD")
+	}
+	if len(res.OutputMD) > maxAllowed || res.OutputBytes > maxAllowed {
+		t.Fatalf("expected rawStderrLines capped at <= %d bytes, got len=%d OutputBytes=%d", maxAllowed, len(res.OutputMD), res.OutputBytes)
+	}
+}
+
+func TestExecuteRunReleasesMutexBeforeOnEvent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+	tmpDir := t.TempDir()
+	triggerPath := filepath.Join(tmpDir, "go-stderr")
+	fakeBin := filepath.Join(tmpDir, "mutex-check")
+	script := `#!/usr/bin/env bash
+printf '{"type":"status","stage":"working"}\n'
+for i in $(seq 1 200); do
+  if [[ -f "` + triggerPath + `" ]]; then
+    break
+  fi
+  sleep 0.01
+done
+printf 'stderr-unblocked\n' >&2
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stderrSeen := make(chan struct{})
+	var closeOnce sync.Once
+	var blockedTimedOut bool
+
+	res := ExecuteRun(
+		context.Background(),
+		api.RunRecord{
+			ID:         "run_mutex_release",
+			Agent:      "claude",
+			Workdir:    tmpDir,
+			Prompt:     "mutex test",
+			TimeoutSec: 15,
+		},
+		&config.NodeConfig{HubURL: "https://ahub.bobocai.win"},
+		config.AgentConfig{Command: fakeBin},
+		Callbacks{
+			OnEvent: func(kind string, payload map[string]interface{}) {
+				if kind == "status" {
+					_ = os.WriteFile(triggerPath, []byte("go"), 0o600)
+					select {
+					case <-stderrSeen:
+					case <-time.After(1 * time.Second):
+						blockedTimedOut = true
+					}
+				} else if kind == "stderr_warn" {
+					closeOnce.Do(func() { close(stderrSeen) })
+				}
+			},
+		},
+	)
+
+	if res.Status != "done" {
+		t.Fatalf("expected done status, got %q (%s)", res.Status, res.ErrorMessage)
+	}
+	if blockedTimedOut {
+		t.Fatalf("DEADLOCK: parser mutex was still held while invoking OnEvent callback, blocking concurrent stderr goroutine")
+	}
+}
+
+func TestSplitCLIAdaptersStdinPromptDeliveryAndGenericAdapter(t *testing.T) {
+	longSecretPrompt := "multiline prompt\nline 2\n" + strings.Repeat("p", 4096)
+
+	// 1. Verify stdin-capable adapters (codex, claude, pi, omp, generic custom) put prompt on stdin and NOT in argv.
+	for _, agentName := range []string{"codex", "claude", "pi", "omp", "custom_cli-1"} {
+		t.Run("stdin_off_argv_"+agentName, func(t *testing.T) {
+			_, args, stdinPrompt, err := BuildCommandSpec(api.RunRecord{
+				Agent:   agentName,
+				Sandbox: true,
+				Prompt:  longSecretPrompt,
+			}, config.AgentConfig{Command: agentName})
+			if err != nil {
+				t.Fatalf("BuildCommandSpec(%s) error: %v", agentName, err)
+			}
+			if stdinPrompt != longSecretPrompt {
+				t.Fatalf("%s expected prompt delivered via stdin, got len=%d want len=%d", agentName, len(stdinPrompt), len(longSecretPrompt))
+			}
+			for _, a := range args {
+				if strings.Contains(a, "multiline prompt") || strings.Contains(a, "pppppp") {
+					t.Fatalf("%s leaked prompt into argv: %q", agentName, a)
+				}
+			}
+		})
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. End-to-end execution via CLIDriver verifying child receives exact prompt on stdin for claude, pi, omp, and custom_cli.
+	tmpDir := t.TempDir()
+	stdinDump := filepath.Join(tmpDir, "stdin.txt")
+	argvDump := filepath.Join(tmpDir, "argv.txt")
+
+	makeEchoScript := func(name, stdoutJSON string) string {
+		p := filepath.Join(tmpDir, name)
+		script := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			`printf '%s\n' "$@" > "` + argvDump + `"` + "\n" +
+			`cat > "` + stdinDump + `"` + "\n" +
+			stdoutJSON + "\n"
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	cases := []struct {
+		agent       string
+		stdoutCmd   string
+		wantOutput  string
+		wantSession string
+	}{
+		{
+			agent:       "claude",
+			stdoutCmd:   `printf '{"type":"result","session_id":"cl_sess_1","result":"claude stdin ok"}\n'`,
+			wantOutput:  "claude stdin ok",
+			wantSession: "cl_sess_1",
+		},
+		{
+			agent:       "pi",
+			stdoutCmd:   `printf '{"type":"session","id":"pi_sess_1"}\n{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"pi stdin ok"}]}]}\n'`,
+			wantOutput:  "pi stdin ok",
+			wantSession: "pi_sess_1",
+		},
+		{
+			agent:       "omp",
+			stdoutCmd:   `printf '{"type":"session","id":"omp_sess_1"}\n{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"omp stdin ok"}]}]}\n'`,
+			wantOutput:  "omp stdin ok",
+			wantSession: "omp_sess_1",
+		},
+		{
+			agent:       "custom_cli-1",
+			stdoutCmd:   `printf 'plain custom stdout line 1\nplain custom stdout line 2\n'`,
+			wantOutput:  "plain custom stdout line 1\nplain custom stdout line 2",
+			wantSession: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("execute_stdin_"+tc.agent, func(t *testing.T) {
+			bin := makeEchoScript("fake-"+tc.agent+".sh", tc.stdoutCmd)
+			prompt := "exact stdin payload for " + tc.agent + "\nline2"
+			driver := DriverFor(tc.agent, config.AgentConfig{Enabled: true, Command: bin})
+			res := driver.Execute(context.Background(), RunSpec{
+				Run: api.RunRecord{
+					ID:         "run_stdin_" + tc.agent,
+					ThreadID:   "thr_stdin",
+					RootRunID:  "run_stdin_" + tc.agent,
+					Agent:      tc.agent,
+					Workdir:    tmpDir,
+					Sandbox:    true,
+					Prompt:     prompt,
+					TimeoutSec: 15,
+				},
+				AgentName:   tc.agent,
+				AgentConfig: config.AgentConfig{Enabled: true, Command: bin},
+				Workdir:     tmpDir,
+				HubURL:      "https://ahub.bobocai.win",
+			}, SinkFromCallbacks(Callbacks{}))
+
+			if res.Status != "done" {
+				t.Fatalf("%s expected done, got %+v", tc.agent, res)
+			}
+			if res.OutputMD != tc.wantOutput {
+				t.Fatalf("%s OutputMD = %q, want %q", tc.agent, res.OutputMD, tc.wantOutput)
+			}
+			if res.NativeSessionID != tc.wantSession {
+				t.Fatalf("%s NativeSessionID = %q, want %q", tc.agent, res.NativeSessionID, tc.wantSession)
+			}
+			gotStdin, err := os.ReadFile(stdinDump)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotStdin) != prompt {
+				t.Fatalf("%s child stdin = %q, want %q", tc.agent, string(gotStdin), prompt)
+			}
+			gotArgv, _ := os.ReadFile(argvDump)
+			if strings.Contains(string(gotArgv), "exact stdin payload") {
+				t.Fatalf("%s prompt leaked into child argv: %q", tc.agent, string(gotArgv))
+			}
+		})
+	}
+}
+
+func TestCLIDriverApprovalLifecycleAcrossAdapters(t *testing.T) {
+	for _, agent := range []string{"pi", "omp", "codex", "claude", "custom-cli"} {
+		t.Run(agent, func(t *testing.T) {
+			adapter := cliAdapterFor(agent)
+			if adapter == nil {
+				t.Fatalf("missing adapter for %s", agent)
+			}
+			parser := adapter.NewParser()
+			var state cliOutputState
+
+			events1, upd1, needProbe := parser.ParseLine(
+				`{"type":"approval_needed","session_id":"sess_app_1","remote_control_url":"https://claude.ai/code/session_app_1"}`,
+				&state,
+			)
+			if needProbe {
+				t.Fatalf("%s must not request agy remote-control probe", agent)
+			}
+			if upd1 == nil || upd1.Status != "needs_approval" || upd1.RemoteControlURL != "https://claude.ai/code/session_app_1" {
+				t.Fatalf("%s expected needs_approval state update with URL, got %+v", agent, upd1)
+			}
+			if len(events1) != 1 || events1[0].Kind != "approval_needed" {
+				t.Fatalf("%s expected approval_needed event, got %+v", agent, events1)
+			}
+
+			events2, upd2, _ := parser.ParseLine(`{"type":"resumed","session_id":"sess_app_1"}`, &state)
+			if upd2 == nil || upd2.Status != "running" {
+				t.Fatalf("%s expected running state update after resumed, got %+v", agent, upd2)
+			}
+			if len(events2) != 1 || events2[0].Kind != "status" || events2[0].Payload["stage"] != "resumed" {
+				t.Fatalf("%s expected resumed status event, got %+v", agent, events2)
 			}
 		})
 	}

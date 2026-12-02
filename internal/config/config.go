@@ -3,16 +3,38 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
 
 const (
-	DefaultHubURL   = "https://ahub.bobocai.win"
-	DefaultAgyModel = "gemini-4-hydrogen-high"
+	DefaultHubURL    = "https://ahub.bobocai.win"
+	DefaultAgyModel  = "gemini-4-hydrogen-high"
+	AgentProtocolCLI = "cli"
+	AgentProtocolACP = "acp"
 )
+
+var AgentNameRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+func IsValidAgentName(name string) bool {
+	return AgentNameRegexp.MatchString(name)
+}
+
+func NormalizeAgentProtocol(protocol string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(protocol))
+	switch trimmed {
+	case "", AgentProtocolCLI:
+		return AgentProtocolCLI, nil
+	case AgentProtocolACP:
+		return AgentProtocolACP, nil
+	default:
+		return "", fmt.Errorf("unsupported agent protocol %q (expected cli|acp)", protocol)
+	}
+}
 
 type Credentials struct {
 	URL   string `json:"url"`
@@ -21,10 +43,18 @@ type Credentials struct {
 
 type AgentConfig struct {
 	Enabled      bool     `json:"enabled"`
+	Protocol     string   `json:"protocol,omitempty"`
 	Command      string   `json:"command"`
 	Args         []string `json:"args,omitempty"`
 	DefaultModel string   `json:"default_model,omitempty"`
 	Models       []string `json:"models,omitempty"`
+}
+
+func (c AgentConfig) EffectiveProtocol() string {
+	if strings.EqualFold(strings.TrimSpace(c.Protocol), AgentProtocolACP) {
+		return AgentProtocolACP
+	}
+	return AgentProtocolCLI
 }
 
 type NativeNotifyConfig struct {
@@ -310,6 +340,21 @@ func EnabledAgentNames(agents map[string]AgentConfig) []string {
 	return names
 }
 
+func ValidateNodeConfig(cfg *NodeConfig) error {
+	if cfg == nil {
+		return errors.New("node config is nil")
+	}
+	for name, agentCfg := range cfg.Agents {
+		if !IsValidAgentName(name) {
+			return fmt.Errorf("invalid agent name %q in node.json (must match ^[a-z0-9][a-z0-9_-]{0,31}$)", name)
+		}
+		if _, err := NormalizeAgentProtocol(agentCfg.Protocol); err != nil {
+			return fmt.Errorf("agent %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func LoadNodeConfig(path string) (*NodeConfig, error) {
 	resolved, err := resolveNodeConfigPath(path)
 	if err != nil {
@@ -324,6 +369,16 @@ func LoadNodeConfig(path string) (*NodeConfig, error) {
 		return nil, err
 	}
 	normalizeNodeConfig(&cfg)
+	if err := ValidateNodeConfig(&cfg); err != nil {
+		return nil, err
+	}
+	for name, agentCfg := range cfg.Agents {
+		if strings.TrimSpace(agentCfg.Protocol) != "" {
+			normProto, _ := NormalizeAgentProtocol(agentCfg.Protocol)
+			agentCfg.Protocol = normProto
+			cfg.Agents[name] = agentCfg
+		}
+	}
 	for i, r := range cfg.ProjectRoots {
 		cfg.ProjectRoots[i] = ExpandPath(r)
 	}

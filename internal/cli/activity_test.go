@@ -80,6 +80,18 @@ func TestActivityJSONAndFilterParams(t *testing.T) {
 			t.Fatalf("expected query %q to contain %q", capturedQuery, want)
 		}
 	}
+
+	// Dynamic agent filter matching ^[a-z0-9][a-z0-9_-]{0,31}$ is accepted (A1)
+	codeDyn, outDyn := captureExecute(t, []string{
+		"--json", "activity",
+		"--agent", "opencode_acp-1",
+	}, "")
+	if codeDyn != api.ExitOK {
+		t.Fatalf("expected ExitOK for dynamic agent filter, got %d out=%s", codeDyn, outDyn)
+	}
+	if !strings.Contains(capturedQuery, "agent=opencode_acp-1") {
+		t.Fatalf("expected query %q to contain agent=opencode_acp-1", capturedQuery)
+	}
 }
 
 func TestActivityForbiddenScopeReturns78AndBadUsageReturns64(t *testing.T) {
@@ -119,7 +131,9 @@ func TestActivityForbiddenScopeReturns78AndBadUsageReturns64(t *testing.T) {
 	// Validation errors -> exit 64
 	for _, args := range [][]string{
 		{"--json", "activity", "--kind", "tool_use"},
-		{"--json", "activity", "--agent", "unknown"},
+		{"--json", "activity", "--agent", "-bad-agent"},
+		{"--json", "activity", "--agent", "BAD_UPPER"},
+		{"--json", "activity", "--agent", "bad/agent"},
 		{"--json", "activity", "--limit", "0"},
 		{"--json", "activity", "--limit", "101"},
 		{"--json", "activity", "extra_arg"},
