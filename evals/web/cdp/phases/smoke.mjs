@@ -145,6 +145,20 @@ export async function runSmokePhase(ctx) {
       `Smoke Runs UI!=D1 parity mismatch: nodes(${runsState.nodes.length}/${d1Nodes.length}) threads(${runsState.threads.length}/${d1Threads.length}) runs(${runsState.runs.length}/${d1Runs.length})`
     );
   }
+  const timestampCheck = await cdpClient.evalJS(`({
+    threadText: document.querySelector('[data-testid="thread-item-${doneRunRes.run.thread_id}"]')?.textContent ?? "",
+    runText: document.querySelector('[data-testid="run-row-${doneRunId}"]')?.textContent ?? "",
+    threadHasFullTs: /\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(
+      document.querySelector('[data-testid="thread-item-${doneRunRes.run.thread_id}"]')?.textContent ?? ""
+    ),
+    runHasFullTs: /\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(
+      document.querySelector('[data-testid="run-row-${doneRunId}"]')?.textContent ?? ""
+    )
+  })`);
+  if (!timestampCheck.threadHasFullTs || !timestampCheck.runHasFullTs) {
+    throw new Error(`Smoke expected full YYYY-MM-DD HH:mm:ss timestamps in thread list and run header: ${JSON.stringify(timestampCheck)}`);
+  }
+
   await assertViewportContainment(cdpClient, "smoke-desktop-1440x900-runs");
   const runsCls = await cdpClient.evalJS(`window.__AHUB_CLS__ ?? 0`);
   if (runsCls > 0.001) {

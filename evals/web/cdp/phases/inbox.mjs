@@ -97,7 +97,7 @@ export async function runInboxPhase(ctx) {
   const beforeFilterCheck = await cdpClient.evalJS(`({
     hasOptionBtn: Boolean(document.querySelector('[data-testid="inbox-question-option-0"]')),
     detailText: document.querySelector('[data-testid="inbox-detail-pane"]')?.textContent ?? "",
-    hasExpiryDate: /截止\\s+\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}/.test(
+    hasExpiryDate: /截止\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(
       document.querySelector('[data-testid="inbox-detail-pane"]')?.textContent ?? ""
     )
   })`);

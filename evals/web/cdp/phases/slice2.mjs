@@ -396,12 +396,12 @@ export async function runSlice2Phase(ctx) {
         return {
           waitingBadge,
           hasScheduledCopy: rowText.includes("等待定时时间到达后自动唤醒。"),
-          rowHasScheduledDate: /定时唤醒：\\s*\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}/.test(rowText),
+          rowHasScheduledDate: /定时唤醒：\\s*\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(rowText),
           tabularCount: tabularEls.length,
           activeTab,
           inspHasScheduledLabel: inspText.includes("定时唤醒"),
           inspHasScheduledAtTabular: Boolean(inspSchedEl),
-          inspHasScheduledDate: /\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}\\s*\\(/.test(inspSchedEl?.textContent ?? "")
+          inspHasScheduledDate: /\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\s*\\(/.test(inspSchedEl?.textContent ?? "")
         };
       })()
     `);

@@ -77,7 +77,7 @@ export async function runBoardPhase(ctx) {
       return {
         hasReviewer: tlText.includes("codex-reviewer") && tlText.includes("mbp"),
         hasWorker: tlText.includes("agy-worker") && tlText.includes("macmini"),
-        hasQuestionExpiryDate: /截止\\s+\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}/.test(qBannerText),
+        hasQuestionExpiryDate: /截止\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(qBannerText),
         qBannerText: qBannerText.slice(0, 120),
         hasBranch: snapText.includes("feat/rfc-0001") && snapText.includes("a1b2c3d"),
         hasNextAction: snapText.includes("请在 macmini 执行端到端验证"),
