@@ -21,7 +21,7 @@ import {
   PUSH_EVENT_FILTER_OPTIONS,
   suggestDeviceLabel
 } from "@/lib/browser-notify";
-import { cn, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import { useFleetStore } from "@/stores/fleet-store";
 import { useNativeActivityStore } from "@/stores/native-activity-store";
 import { type NotifyDialogTab, useWorkbenchStore } from "@/stores/workbench-store";
@@ -594,7 +594,7 @@ export function BrowserNotifyDialog() {
                           <span>网关：{sub.endpoint_host}</span>
                           <span>指纹：{sub.endpoint_sha256_prefix}</span>
                           <span>失败计数：{sub.failure_count}</span>
-                          <span>最近送达：{formatShortTime(sub.last_sent_at)}</span>
+                          <span>最近送达：{formatTimestamp(sub.last_sent_at)}</span>
                         </div>
 
                         {sub.last_error_code ? (

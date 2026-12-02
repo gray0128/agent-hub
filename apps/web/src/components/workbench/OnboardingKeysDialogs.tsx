@@ -19,7 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiClient, ApiClientError } from "@/lib/api-client";
-import { formatShortTime } from "@/lib/utils";
+import { formatTimestamp } from "@/lib/utils";
 import { useFleetStore } from "@/stores/fleet-store";
 import type { ApiKeyRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
@@ -837,7 +837,7 @@ export function KeysDialog({
                           </div>
                           <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
                             <span>{item.key_prefix}…</span>
-                            <span>创建于 {formatShortTime(item.created_at)}</span>
+                            <span>创建于 {formatTimestamp(item.created_at)}</span>
                           </div>
                         </div>
                         {!item.revoked_at && (

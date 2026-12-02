@@ -48,8 +48,7 @@ import {
   formatBytes,
   formatDurationMs,
   formatNotifyBadgeMeta,
-  formatShortDateTime,
-  formatShortTime
+  formatTimestamp
 } from "@/lib/utils";
 import {
   cancelRun,
@@ -1202,10 +1201,10 @@ export function ConversationPane() {
                     ) : null}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground font-mono tabular-nums">
+                  <div className="flex shrink-0 items-center gap-3 text-[11px] text-muted-foreground font-mono tabular-nums">
                     <span className="min-w-[3.5rem] text-right">{formatDurationMs(run.duration_ms)}</span>
                     <span className="min-w-[3.75rem] text-right">{formatBytes(run.output_bytes)}</span>
-                    <span className="min-w-[4.25rem] text-right">{formatShortTime(run.created_at)}</span>
+                    <span className="whitespace-nowrap text-right">{formatTimestamp(run.created_at)}</span>
                   </div>
                 </div>
 
@@ -1481,7 +1480,7 @@ export function ConversationPane() {
                         <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                         <span>定时唤醒：</span>
                         <span className="text-foreground" title={run.scheduled_at}>
-                          {formatShortDateTime(run.scheduled_at)}
+                          {formatTimestamp(run.scheduled_at)}
                         </span>
                       </div>
                     ) : null}

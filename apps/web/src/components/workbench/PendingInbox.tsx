@@ -18,7 +18,7 @@ import {
   shouldIgnoreActivationShortcut,
   shouldIgnoreGlobalShortcut
 } from "@/lib/keyboard";
-import { cn, formatShortDateTime, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import {
   ackNativeEvent,
   answerBoardQuestion,
@@ -560,8 +560,8 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <Badge variant="approval">协同提问</Badge>
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {formatShortTime(item.createdAt)}
+                    <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {formatTimestamp(item.createdAt)}
                     </span>
                   </div>
                   <div className="truncate text-xs font-medium text-foreground">{title}</div>
@@ -591,8 +591,8 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <Badge variant="approval">受控审批</Badge>
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {formatShortTime(item.createdAt)}
+                    <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {formatTimestamp(item.createdAt)}
                     </span>
                   </div>
                   <div className="truncate font-mono text-xs font-medium text-foreground">
@@ -619,8 +619,8 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
               >
                 <div className="flex items-center justify-between gap-2">
                   <Badge variant="approval">原生互动</Badge>
-                  <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                    {formatShortTime(item.createdAt)}
+                  <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                    {formatTimestamp(item.createdAt)}
                   </span>
                 </div>
                 <div className="truncate text-xs font-medium text-foreground">
@@ -705,10 +705,10 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
                     {message.source_node ? `@${message.source_node}` : ""}
                   </span>
                   <span>#{message.seq}</span>
-                  <span>{formatShortTime(message.created_at)}</span>
+                  <span>{formatTimestamp(message.created_at)}</span>
                   {message.question_expires_at ? (
                     <span title={message.question_expires_at}>
-                      截止 {formatShortDateTime(message.question_expires_at)}
+                      截止 {formatTimestamp(message.question_expires_at)}
                     </span>
                   ) : null}
                 </div>
@@ -946,7 +946,7 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
                   <span>节点：{event.node_id}</span>
                   <span>Agent：{event.agent}</span>
                   <span>目录：{event.workdir}</span>
-                  <span>{formatShortTime(event.created_at)}</span>
+                  <span>{formatTimestamp(event.created_at)}</span>
                 </div>
                 <div className="rounded-[6px] border border-border bg-card p-3 ahub-markdown">
                   <MarkdownContent content={event.summary || "需要本机终端人工确认。"} />

@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getAgentProtocol, getReadyAgentEntries } from "@/lib/capabilities";
-import { cn, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import {
   addWorkbenchLabelFilter,
   clearWorkbenchLabelFilters,
@@ -202,30 +202,28 @@ function SortableThreadRow({
         onClick={onSelect}
         className="min-h-11 py-1 md:min-h-0 md:py-0 min-w-0 flex-1 text-left cursor-pointer"
       >
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              className={cn("h-2 w-2 shrink-0 rounded-full", statusDotClass(latestRunStatus))}
-              aria-hidden="true"
-            />
-            <span className="truncate text-xs font-medium text-foreground">
-              {thread.title || thread.project_key || thread.id}
-            </span>
-          </div>
-          <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-            {formatShortTime(thread.updated_at)}
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={cn("h-2 w-2 shrink-0 rounded-full", statusDotClass(latestRunStatus))}
+            aria-hidden="true"
+          />
+          <span className="truncate text-xs font-medium text-foreground">
+            {thread.title || thread.project_key || thread.id}
           </span>
         </div>
-        <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] font-mono text-muted-foreground">
-          <span className="inline-flex min-w-0 items-center gap-1 truncate">
-            <span className="truncate">
-              {thread.node_id} / {thread.project_key} · {thread.agent}
+        <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[11px] font-mono text-muted-foreground">
+          <span className="truncate">
+            {thread.node_id} / {thread.project_key} · {thread.agent}
+          </span>
+          {agentProtocol === "acp" ? (
+            <span className="shrink-0 rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+              ACP
             </span>
-            {agentProtocol === "acp" ? (
-              <span className="shrink-0 rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
-                ACP
-              </span>
-            ) : null}
+          ) : null}
+        </div>
+        <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[10px] text-muted-foreground tabular-nums">
+          <span className="font-mono whitespace-nowrap">
+            {formatTimestamp(thread.updated_at)}
           </span>
           {stateHint ? (
             <span
@@ -966,40 +964,39 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
                           : "hover:bg-accent/40"
                       )}
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className={cn(
-                              "h-2 w-2 shrink-0 rounded-full",
-                              group.openInteractionCount > 0
-                                ? "bg-[var(--status-approval)]"
-                                : group.failedDeliveryCount > 0
-                                  ? "bg-[var(--status-failed)]"
-                                  : "bg-[var(--status-done)]"
-                            )}
-                            aria-hidden="true"
-                          />
-                          <span className="truncate text-xs font-medium text-foreground">
-                            {group.latestEvent.title || dirTail || group.agent}
-                          </span>
-                        </div>
-                        <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-                          {formatShortTime(group.latestEvent.created_at)}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "h-2 w-2 shrink-0 rounded-full",
+                            group.openInteractionCount > 0
+                              ? "bg-[var(--status-approval)]"
+                              : group.failedDeliveryCount > 0
+                                ? "bg-[var(--status-failed)]"
+                                : "bg-[var(--status-done)]"
+                          )}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {group.latestEvent.title || dirTail || group.agent}
                         </span>
                       </div>
 
-                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] font-mono text-muted-foreground">
-                        <span className="min-w-0 truncate">
-                          {group.nodeId} · {group.agent}
-                          {dirTail ? ` / ${dirTail}` : ""}
+                      <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground">
+                        {group.nodeId} · {group.agent}
+                        {dirTail ? ` / ${dirTail}` : ""}
+                      </div>
+
+                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[10px] text-muted-foreground tabular-nums">
+                        <span className="font-mono whitespace-nowrap">
+                          {formatTimestamp(group.latestEvent.created_at)}
                         </span>
-                        <span className="flex shrink-0 items-center gap-1 font-sans text-[10px] tabular-nums">
+                        <span className="flex shrink-0 items-center gap-1 font-sans">
                           {group.openInteractionCount > 0 ? (
                             <span className="font-medium text-[var(--status-approval)]">
                               待互动 {group.openInteractionCount}
                             </span>
                           ) : null}
-                          <span className="text-muted-foreground">{group.events.length} 条</span>
+                          <span>{group.events.length} 条</span>
                         </span>
                       </div>
                     </button>
@@ -1025,30 +1022,28 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
                           : "hover:bg-accent/40"
                       )}
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {ev.attention_state === "open" ? (
-                            <Badge variant="approval" className="text-[10px]">
-                              待互动
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="font-mono text-[10px]">
-                              {ev.event_kind}
-                            </Badge>
-                          )}
-                          <span className="truncate text-xs font-medium text-foreground">
-                            {ev.title || ev.id}
-                          </span>
-                        </div>
-                        <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
-                          {formatShortTime(ev.created_at)}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {ev.attention_state === "open" ? (
+                          <Badge variant="approval" className="text-[10px]">
+                            待互动
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {ev.event_kind}
+                          </Badge>
+                        )}
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {ev.title || ev.id}
                         </span>
                       </div>
-                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] font-mono text-muted-foreground tabular-nums">
-                        <span className="truncate">
-                          {ev.node_id} · {ev.agent}
+                      <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground">
+                        {ev.node_id} · {ev.agent}
+                      </div>
+                      <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[10px] font-mono text-muted-foreground tabular-nums">
+                        <span className="whitespace-nowrap">
+                          {formatTimestamp(ev.created_at)}
                         </span>
-                        <span className="inline-flex shrink-0 items-center gap-1 text-[10px]">
+                        <span className="inline-flex shrink-0 items-center gap-1">
                           <Bell className="h-2.5 w-2.5" strokeWidth={1.75} aria-hidden="true" />
                           {ev.notify_status}
                         </span>

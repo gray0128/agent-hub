@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { apiClient, ApiClientError } from "@/lib/api-client";
-import { cn, formatShortDateTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import type { ApiKeyRecord, DiscordAppRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
 
@@ -459,7 +459,7 @@ export function DiscordAppsPanel({ token, keys, refreshVersion, registerKeyId, o
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-muted-foreground tabular-nums">
                       <span>{app.application_id}</span>
                       <span>白名单 {app.allowed_user_ids.length} 人</span>
-                      <span>最近使用 {formatShortDateTime(app.last_used_at)}</span>
+                      <span>最近使用 {formatTimestamp(app.last_used_at)}</span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">

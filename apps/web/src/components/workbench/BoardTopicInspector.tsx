@@ -16,7 +16,7 @@ import {
   matchWorkspacePathForTopic,
   resolveBoardTopicDispatchTarget
 } from "@/lib/capabilities";
-import { formatBlockedReason, formatShortTime } from "@/lib/utils";
+import { formatBlockedReason, formatTimestamp } from "@/lib/utils";
 import type {
   AgentName,
   BoardMessage,
@@ -329,8 +329,8 @@ export function BoardTopicInspector({
 
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-muted-foreground">最近更新</span>
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {formatShortTime(topic.updated_at)}
+                <span className="whitespace-nowrap font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {formatTimestamp(topic.updated_at)}
                 </span>
               </div>
             </div>
@@ -364,8 +364,8 @@ export function BoardTopicInspector({
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-foreground">最新交接快照</span>
               {handoff ? (
-                <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {formatShortTime(handoff.created_at)}
+                <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {formatTimestamp(handoff.created_at)}
                 </span>
               ) : null}
             </div>
@@ -710,7 +710,7 @@ export function BoardTopicInspector({
                             </span>
                           ) : null}
                         </span>
-                        <span className="shrink-0">{formatShortTime(r.created_at)}</span>
+                        <span className="shrink-0 whitespace-nowrap">{formatTimestamp(r.created_at)}</span>
                       </div>
                       {blocked ? (
                         <div className="text-[11px] text-muted-foreground text-pretty">

@@ -11,7 +11,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { buildNativeResumeCommand, cn, formatBytes, formatShortTime } from "@/lib/utils";
+import { buildNativeResumeCommand, cn, formatBytes, formatTimestamp } from "@/lib/utils";
 import {
   ackNativeEvent,
   createControlledRunFromNative,
@@ -202,8 +202,8 @@ export function NativeActivityPane() {
                   session:{anchorEvent.native_session_id.slice(0, 12)}
                 </span>
               ) : null}
-              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                {formatShortTime(anchorEvent.created_at)}
+              <span className="whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                {formatTimestamp(anchorEvent.created_at)}
               </span>
             </div>
 
@@ -319,14 +319,14 @@ export function NativeActivityPane() {
                         </span>
                       ) : null}
                     </button>
-                    <span>{formatShortTime(ev.created_at)}</span>
+                    <span className="whitespace-nowrap">{formatTimestamp(ev.created_at)}</span>
                   </div>
                 </div>
 
                 <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                   <span className="font-mono truncate tabular-nums">
                     {ev.node_id} · {ev.agent} · {ev.source || "hook"}
-                    {ev.ack_at ? ` · 确认于 ${formatShortTime(ev.ack_at)}` : ""}
+                    {ev.ack_at ? ` · 确认于 ${formatTimestamp(ev.ack_at)}` : ""}
                   </span>
                   <div
                     className="flex shrink-0 items-center gap-1.5"

@@ -33,8 +33,7 @@ import {
   type EventTone,
   formatBlockedReason,
   formatLeaseRemainingSec,
-  formatShortDateTime,
-  formatShortTime,
+  formatTimestamp,
   summarizeRunEvent
 } from "@/lib/utils";
 import {
@@ -621,8 +620,8 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                             {info.badge}
                           </span>
                         </div>
-                        <span className="shrink-0 text-[10px] text-muted-foreground">
-                          {formatShortTime(ev.ts ?? ev.created_at)}
+                        <span className="shrink-0 whitespace-nowrap text-[10px] text-muted-foreground">
+                          {formatTimestamp(ev.ts ?? ev.created_at)}
                         </span>
                       </div>
                       <div className="mt-0.5 truncate pl-4 text-foreground/90">
@@ -715,8 +714,8 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                 ) : null}
 
                 {selectedRun.scheduled_at ? (
-                  <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                    <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                    <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground">
                       <Clock className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                       定时唤醒
                     </span>
@@ -724,7 +723,7 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                       className="font-mono text-foreground"
                       title={selectedRun.scheduled_at}
                     >
-                      {formatShortDateTime(selectedRun.scheduled_at)} ({selectedRun.scheduled_at})
+                      {formatTimestamp(selectedRun.scheduled_at)} ({selectedRun.scheduled_at})
                     </span>
                   </div>
                 ) : null}
@@ -894,7 +893,7 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-xs text-foreground">{retryRun.id}</div>
                           <div className="truncate font-mono text-[10px] text-muted-foreground tabular-nums">
-                            {retryRun.node_id} · {formatShortTime(retryRun.created_at)}
+                            {retryRun.node_id} · {formatTimestamp(retryRun.created_at)}
                           </div>
                         </div>
                         <RunStatusBadge status={retryRun.status} blockedReason={retryRun.blocked_reason} />
@@ -1012,7 +1011,7 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                       ? `${selectedNode.id} · `
                       : ""}
                     {selectedNode.os}/{selectedNode.arch} · {selectedNode.version || "dev"} · 心跳{" "}
-                    {formatShortTime(selectedNode.last_seen_at)}
+                    {formatTimestamp(selectedNode.last_seen_at)}
                   </div>
                 </div>
                 <NodeStatusDot status={selectedNode.status} />
@@ -1304,7 +1303,7 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                       data-route-mode={d.route_mode}
                       className="space-y-1.5 px-3 py-2.5 text-xs"
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <Badge variant={statusVariant}>{d.status}</Badge>
                           <Badge variant="secondary" className="text-[10px]">
@@ -1314,8 +1313,8 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                             {d.channel_label || d.channel_id || formatDeliveryChannelKind(d.channel_kind)}
                           </span>
                         </div>
-                        <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                          {formatShortTime(d.sent_at ?? d.updated_at)}
+                        <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {formatTimestamp(d.sent_at ?? d.updated_at)}
                         </span>
                       </div>
 

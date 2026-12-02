@@ -5,7 +5,7 @@ import { CSS } from "@dnd-kit/utilities";
 import { GripVertical, Lock, Pin, Plus, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cn, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import {
   type BoardKanbanColumnStatus,
   type BoardTopicFilter,
@@ -127,7 +127,7 @@ function SortableKanbanCard({
           </span>
         ) : null}
 
-        <span className="flex w-full items-center justify-between gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+        <span className="flex w-full flex-wrap items-center justify-between gap-x-1.5 gap-y-1 font-mono text-[10px] text-muted-foreground tabular-nums">
           <span className="flex min-w-0 items-center gap-1">
             {showChannel ? (
               <span className="truncate rounded border border-border bg-background/60 px-1 py-px">
@@ -146,7 +146,7 @@ function SortableKanbanCard({
                 提问 {openCount}
               </span>
             ) : null}
-            <span>{formatShortTime(topic.updated_at)}</span>
+            <span className="whitespace-nowrap">{formatTimestamp(topic.updated_at)}</span>
           </span>
         </span>
       </button>

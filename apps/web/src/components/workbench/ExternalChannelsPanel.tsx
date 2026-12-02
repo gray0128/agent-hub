@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { apiClient, ApiClientError } from "@/lib/api-client";
-import { cn, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import type {
   CreateNotifyChannelPayload,
   DiscordAppRecord,
@@ -851,7 +851,7 @@ export function ExternalChannelsPanel({
                       <span>发送名：{ch.discord_username}</span>
                     ) : null}
                     <span>失败计数：{ch.failure_count}</span>
-                    <span>最近送达：{formatShortTime(ch.last_sent_at)}</span>
+                    <span>最近送达：{formatTimestamp(ch.last_sent_at)}</span>
                   </div>
 
                   {ch.last_error_code ? (

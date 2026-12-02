@@ -23,7 +23,7 @@ import {
   SelectValue
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { cn, formatShortDateTime, formatShortTime } from "@/lib/utils";
+import { cn, formatTimestamp } from "@/lib/utils";
 import {
   type BoardTopicFilter,
   type BoardViewMode,
@@ -139,7 +139,7 @@ const BoardMessageRow = memo(function BoardMessageRow({
 
         <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted-foreground tabular-nums">
           <span>#{msg.seq}</span>
-          <span>{formatShortTime(msg.created_at)}</span>
+          <span className="whitespace-nowrap">{formatTimestamp(msg.created_at)}</span>
         </div>
       </div>
 
@@ -448,7 +448,7 @@ export function BoardTopicTimeline({
                   </div>
                   <BoardTopicStatusBadge status={topic.status} />
                 </div>
-                <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 font-mono text-[10px] text-muted-foreground tabular-nums">
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate">{topic.channel}</span>
                     {topic.external_ref ? (
@@ -463,7 +463,7 @@ export function BoardTopicTimeline({
                         提问 {openCount}
                       </span>
                     ) : null}
-                    <span>{formatShortTime(topic.updated_at)}</span>
+                    <span className="whitespace-nowrap">{formatTimestamp(topic.updated_at)}</span>
                   </div>
                 </div>
               </button>
@@ -496,10 +496,10 @@ export function BoardTopicTimeline({
           </div>
           {q.question_expires_at ? (
             <span
-              className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums"
+              className="shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground tabular-nums"
               title={q.question_expires_at}
             >
-              截止 {formatShortDateTime(q.question_expires_at)}
+              截止 {formatTimestamp(q.question_expires_at)}
             </span>
           ) : null}
         </div>
@@ -1088,7 +1088,7 @@ export function BoardTopicTimeline({
                       </span>
                     ) : null}
                   </div>
-                  <span className="shrink-0">{formatShortTime(topic.updated_at)}</span>
+                  <span className="shrink-0 whitespace-nowrap">{formatTimestamp(topic.updated_at)}</span>
                 </div>
               </button>
             );
