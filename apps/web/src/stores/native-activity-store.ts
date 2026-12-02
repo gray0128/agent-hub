@@ -1,6 +1,7 @@
+import { deriveNativeAttentionState, INTERACTION_STALE_MS } from "@ahub/contracts";
 import { create } from "zustand";
+import { readInPageFallbackPref, writeInPageFallbackPref } from "@/lib/browser-notify";
 import type {
-  AttentionState,
   DeliverySourceKind,
   NativeEventView,
   NotificationDeliveryRecord,
@@ -8,7 +9,7 @@ import type {
   WebPushSubscriptionRecord
 } from "@/types";
 
-export const INTERACTION_STALE_MS = 86_400_000;
+export { deriveNativeAttentionState, INTERACTION_STALE_MS };
 
 export function getNativeSessionKey(
   ev: Pick<NativeEventView, "node_id" | "agent" | "native_session_id" | "workdir">
@@ -19,38 +20,6 @@ export function getNativeSessionKey(
 
 export function getDeliverySourceKey(sourceKind: DeliverySourceKind, sourceId: string): string {
   return `${sourceKind}:${sourceId}`;
-}
-
-export function deriveNativeAttentionState(
-  event: NativeEventView,
-  allEvents: NativeEventView[],
-  nowMs = Date.now()
-): AttentionState | null {
-  if (event.event_kind !== "interaction_needed") {
-    return null;
-  }
-  if (event.ack_at !== null) {
-    return "acked";
-  }
-  if (event.native_session_id !== "") {
-    const hasLaterEvent = allEvents.some(
-      (other) =>
-        other.id !== event.id &&
-        other.node_id === event.node_id &&
-        other.agent === event.agent &&
-        other.native_session_id === event.native_session_id &&
-        (other.created_at > event.created_at ||
-          (other.created_at === event.created_at && other.id > event.id))
-    );
-    if (hasLaterEvent || event.attention_state === "superseded") {
-      return "superseded";
-    }
-  }
-  const createdMs = Date.parse(event.created_at);
-  if (Number.isFinite(createdMs) && nowMs - createdMs > INTERACTION_STALE_MS) {
-    return "stale";
-  }
-  return "open";
 }
 
 function compareEventsDesc(a: NativeEventView, b: NativeEventView): number {
@@ -140,6 +109,8 @@ export interface NativeActivityState {
   deliveriesBySourceKey: Record<string, NotificationDeliveryRecord[]>;
   pushConfig: PushConfigRecord | null;
   subscriptions: WebPushSubscriptionRecord[];
+  localEndpointShaPrefix: string | null;
+  inPageFallbackEnabled: boolean;
   hydrateNativeEvents: (events: NativeEventView[], openCount?: number) => void;
   upsertNativeEvent: (event: NativeEventView, openCount?: number) => void;
   applySessionAck: (event: NativeEventView, scope: "single" | "session", openCount?: number) => void;
@@ -147,6 +118,8 @@ export interface NativeActivityState {
   upsertDelivery: (delivery: NotificationDeliveryRecord) => void;
   setPushConfig: (config: PushConfigRecord | null) => void;
   setSubscriptions: (subscriptions: WebPushSubscriptionRecord[]) => void;
+  setLocalEndpointShaPrefix: (prefix: string | null) => void;
+  setInPageFallbackEnabled: (enabled: boolean) => void;
   selectSession: (sessionKey: string | null) => void;
   selectEvent: (eventId: string | null) => void;
   setViewMode: (mode: NativeActivityState["viewMode"]) => void;
@@ -168,6 +141,8 @@ export const useNativeActivityStore = create<NativeActivityState>((set) => ({
   deliveriesBySourceKey: {},
   pushConfig: null,
   subscriptions: [],
+  localEndpointShaPrefix: null,
+  inPageFallbackEnabled: readInPageFallbackPref(),
 
   hydrateNativeEvents: (incoming, openCount) =>
     set((state) => {
@@ -306,6 +281,11 @@ export const useNativeActivityStore = create<NativeActivityState>((set) => ({
 
   setPushConfig: (pushConfig) => set({ pushConfig }),
   setSubscriptions: (subscriptions) => set({ subscriptions }),
+  setLocalEndpointShaPrefix: (localEndpointShaPrefix) => set({ localEndpointShaPrefix }),
+  setInPageFallbackEnabled: (inPageFallbackEnabled) => {
+    writeInPageFallbackPref(inPageFallbackEnabled);
+    set({ inPageFallbackEnabled });
+  },
   selectSession: (selectedSessionKey) => set({ selectedSessionKey }),
   selectEvent: (selectedEventId) => set({ selectedEventId }),
   setViewMode: (viewMode) => set({ viewMode }),

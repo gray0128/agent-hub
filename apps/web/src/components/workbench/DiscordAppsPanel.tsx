@@ -1,3 +1,4 @@
+import { MAX_ALLOWED_USERS } from "@ahub/contracts";
 import { useEffect, useRef, useState } from "react";
 import { KeyRound, ListChecks, RefreshCw, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +26,6 @@ export interface DiscordAppsPanelProps {
 
 type RowEditor = { appId: string; kind: "whitelist" | "token" };
 
-const MAX_ALLOWED_USERS = 10;
 const DELETE_CONFIRM_TEXT =
   "确认删除此 Discord Bot？删除后其入站地址立即返回 404，引用它的 Discord 渠道将转为失效。";
 

@@ -1,3 +1,4 @@
+import { SNOWFLAKE_RE } from "@ahub/contracts";
 import { useMemo, useState } from "react";
 import { Pencil, Plus, RefreshCw, Send, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -35,8 +36,6 @@ export interface ExternalChannelsPanelProps {
   onRefresh: () => void;
   onChannelMutated: () => void;
 }
-
-const SNOWFLAKE_RE = /^[0-9]{17,20}$/;
 
 function formatChannelKindLabel(kind: ExternalNotifyChannelKind): string {
   switch (kind) {

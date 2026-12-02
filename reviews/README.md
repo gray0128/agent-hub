@@ -11,4 +11,4 @@
 
 | 报告 ID | 日期 | 报告文件 | 状态 | 转化后的正式文档 | 闭环进度说明 |
 | --- | --- | --- | --- | --- | --- |
-| `REV-20261201-KEEL` | 2026-12-01 | [2026-12-01-keel-architecture-health-audit.md](pending/2026-12-01-keel-architecture-health-audit.md) | `pending`（已转化待实施） | [RFC-0003-architecture-consolidation.md](../docs/rfcs/RFC-0003-architecture-consolidation.md) | 全部 5 项承重决策（D1–D5）与 6 项子裁决已确认并转化为 Accepted RFC；待 Wave 0–4 全部分波实施与验证闭环后迁入 `resolved/` |
+| `REV-20261201-KEEL` | 2026-12-01 | [2026-12-01-keel-architecture-health-audit.md](resolved/2026-12-01-keel-architecture-health-audit.md) | `resolved` | [RFC-0003-architecture-consolidation.md](../docs/rfcs/RFC-0003-architecture-consolidation.md) | Wave 0–4 本地实施与全量回归门禁（`make test-unit` / `eval-fast` / `eval-ui-smoke` / `eval-ui` / `eval-agent` / `build-web` / `build-cross`）全部闭环并迁入 `resolved/`；远端 D1 `0013`/`0014` 迁移与发版部署待用户显式确认后按 RFC-0003 §6 执行 |

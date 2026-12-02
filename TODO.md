@@ -2,13 +2,31 @@
 
 ## Todo
 
-- [ ] 使用 ACP 协议与 Agent 通信
+- [ ] `RFC-0003` 提交推送与生产发布：待用户显式确认后执行 `git commit`/`push`、按 [RFC-0003 §6](./docs/rfcs/RFC-0003-architecture-consolidation.md#6-迁移与回滚风险控制) 依次应用远端 D1 `0013_retire_node_default_notify.sql` / `0014_relax_agent_enum.sql` 迁移并完成 Worker/Web 部署与三机 `ahub` 升级
 
 ## Doing
 
-- [ ] `RFC-0001 Slice 3`（[Issue #4](https://github.com/gray0128/agent-hub/issues/4)）：交付受控任务 `labels` 筛选与可选结构化产物校验（[0010_labels_and_structured_result.sql](./apps/hub-worker/migrations/0010_labels_and_structured_result.sql)、无 `eval` 受限 Draft 2020-12 校验器 `json-schema-subset.ts`、`AHUB_RESULT_FILE` 隔离注入与清理、`RESULT_SCHEMA_MISMATCH` 保留 `output_md`、`ahub run --label --result-schema` / `ahub runs --label` / `ahub result --data`、Web 标签筛选与结构化结果视图及 `I-16`–`I-17` / `E-15` / Phase 4d / `MG-6`–`MG-7`）
+（当前无本地进行中编码事项；`RFC-0003` Wave 0–4 本地实施与全量门禁已闭环，等待用户显式确认提交与生产发版）
 
 ## Done
+
+- [x] `RFC-0003 Wave 4`（本地完成，[RFC-0003](./docs/rfcs/RFC-0003-architecture-consolidation.md) §4.5.1）：拆解 Web `App.tsx`（`3,339` → `141` 行）为 `useHubSession`/`useUrlSync`、面板细粒度直订 Zustand、`React.lazy` 按需拆包（清洁生产入口包 `index-CLzHS6Xh.js` `356.93 kB` / gzip `105.43 kB`，`0` 处 `__AHUB_EVAL__`）、Markdown `React.memo` 渲染隔离及移除 `@radix-ui/react-scroll-area`/`@radix-ui/react-separator`/`@dnd-kit/modifiers`/`motion`，全量 `make eval-ui-smoke`（`13.74s`）与 10 阶段 `make eval-ui`（`156.8s`）全绿
+
+- [x] `RFC-0003 Wave 3`（本地完成，[RFC-0003](./docs/rfcs/RFC-0003-architecture-consolidation.md) §4.4）：Go `runner.Driver` 协议接缝、拆分 `CLIDriver` 与 Prompt 迁 `stdin`、[0014_relax_agent_enum.sql](./apps/hub-worker/migrations/0014_relax_agent_enum.sql) SQLite `GLOB` 松绑 `agent` 枚举与节点能力白名单、首个受控执行面 `ACPDriver`（ACP 协议）试点与进程组防孤儿加固（`TestInvariant_Wave3_CustomAgentAndACPPilot` 与 5 平台 `make build-cross` 全绿；远端 D1 `0014` 待发版确认后应用）
+
+- [x] `RFC-0003 Wave 2`（本地完成，[RFC-0003](./docs/rfcs/RFC-0003-architecture-consolidation.md) §4.2 / §4.3）：Worker 按限界上下文垂直切域断环（`apps/hub-worker/src/domains/` 9 域零环）、Cron 三项兜底、`webhook-crypto` `v1`/`v2` 密钥轮换、`planNotificationDeliveries` 单一路由决策引擎、[0013_retire_node_default_notify.sql](./apps/hub-worker/migrations/0013_retire_node_default_notify.sql) 退役 `nodes.default_notify_*` 与 `global_legacy`，以及 `RFC-0002 Slice D`（M1）跨入口 Discord 卡片异步反向刷新（远端 D1 `0013` 待发版确认后应用）
+
+- [x] `RFC-0003 Wave 1`（本地完成，[RFC-0003](./docs/rfcs/RFC-0003-architecture-consolidation.md) §4.1 / §4.5.2 / §4.5.3）：共享 `@ahub/contracts`（`packages/contracts`）+ `7/7` 运行时 JSON Schema Ajv 门禁、退役 `.tla` 改用真实 `db.ts` 随机状态机属性测试、模块化 `evals/web/cdp/` + `make eval-ui-smoke` 接入 PR/Push CI、`cli-contract-replay` 诚实命名与真实 `I-2`/`I-4`/`I-7`、升级 `lint-hygiene.mjs` 及 `docs/` 架构记录分层
+
+- [x] `RFC-0003 Wave 0`（本地完成，[RFC-0003](./docs/rfcs/RFC-0003-architecture-consolidation.md) §3）：全部 P0/P1 安全边界与负路径止血（无 D1 迁移）、`release.yml` 发布前置门禁、清理 `tsconfig.tsbuildinfo` 与 150 行零生产者旧队列消费者
+
+- [x] `v0.3.1`（`21df72b`）：优化 Discord `/ahub run` 工作区按活跃置顶自动补全、外部通知与 `/ahub status` 按载体分流正文（Discord Embed 升至 3500 字符并可读化 GFM 表格与去路径 `file://`），以及统一提取首段有效摘要
+
+- [x] `v0.3.0` / `RFC-0002 Slice A–C`（`d0eebb0` / `925b3af` / `886cefd`，[RFC-0002](./docs/rfcs/RFC-0002-discord-interactions.md)）：交付 Worker 原生 Discord Interactions 移动指令台（[0012_discord_apps.sql](./apps/hub-worker/migrations/0012_discord_apps.sql)、每 Bot 独立入站 Ed25519 验签与非空白名单 Fail-Closed、`AuthPrincipal.kind = "discord_app"`、Bot Token AES-GCM 加密、`run`/`cancel` 二次确认与防重、`discord_transport = "bot"` 交互卡片、Web Bot 管理与 Phase 4e CDP 门禁；Slice D 归入 `RFC-0003 Wave 2` M1）
+
+- [x] `0011` 外部通知渠道与设备+项目路由（`df22f36` / `121322b`）：收敛节点默认 Bot 事件为 4 项受控任务事件，上线自建 Bark Server v2 / Discord Incoming Webhook 外部渠道与按设备+项目粒度的 `notification_routes` 路由规则（[0011_notify_channels_and_routes.sql](./apps/hub-worker/migrations/0011_notify_channels_and_routes.sql)）
+
+- [x] `v0.2.0` / `RFC-0001 Slice 3`（`c8bf4bf`，PR `#5`，[Issue #4](https://github.com/gray0128/agent-hub/issues/4)）：交付受控任务 `labels` 筛选与可选结构化产物校验（[0010_labels_and_structured_result.sql](./apps/hub-worker/migrations/0010_labels_and_structured_result.sql)、无 `eval` 受限 Draft 2020-12 校验器 `json-schema-subset.ts`、`AHUB_RESULT_FILE` 隔离注入与清理、`RESULT_SCHEMA_MISMATCH` 保留 `output_md`、`ahub run --label --result-schema` / `ahub runs --label` / `ahub result --data`、Web 标签筛选与结构化结果视图及 `I-16`–`I-17` / `E-15` / Phase 4d / `MG-6`–`MG-7`）
 
 - [x] `RFC-0001 Slice 2`（`c202358`，PR `#3`，[Issue #2](https://github.com/gray0128/agent-hub/issues/2)）：交付受控 `Run` `waiting` 8 态 DAG 生命周期（[0009_waiting_dag_and_schedule.sql](./apps/hub-worker/migrations/0009_waiting_dag_and_schedule.sql)、`run_dependencies`、`POST /api/v1/plans`、定时唤醒 `scheduled_at`、`POST /api/v1/runs/:id/retry` 终态不可变与下游重绑、`board_topic_id` 终态自动 `handoff` 回写、Go CLI `ahub plan` / `ahub retry` / `ahub run --after/--in/--topic/--as`、Web 控制台 DAG `lineage` / Retry / Board-Run 桥接与 `I-12`–`I-15` / `E-12`–`E-14` / `RunLifecycle.tla`）
 

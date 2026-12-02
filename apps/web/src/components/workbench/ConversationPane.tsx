@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useDroppable } from "@dnd-kit/core";
 import {
   Activity,
@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   GitBranch,
   GitFork,
+  Info,
   Link2,
   Lock,
   RotateCcw,
@@ -21,18 +22,18 @@ import {
   Shield,
   SlidersHorizontal,
   Square,
-  Terminal,
   X
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { apiClient } from "@/lib/api-client";
 import {
+  getAgentProtocol,
   getAvailableAgents,
   reconcileComposerDraft,
   resolveAgentCatalog,
@@ -40,7 +41,8 @@ import {
   resolveInitialComposerModelAndEffort
 } from "@/lib/capabilities";
 import {
-  buildRunCliPreview,
+  AUTO_FULL_OUTPUT_MAX_BYTES,
+  buildRunExecutionMetadata,
   cn,
   formatBlockedReason,
   formatBytes,
@@ -49,10 +51,30 @@ import {
   formatShortDateTime,
   formatShortTime
 } from "@/lib/utils";
-import type { ComposerDraft } from "@/stores/workbench-store";
-import type { AgentName, EffortLevel, NodeRecord, RunEventItem, RunRecord, ThreadRecord } from "@/types";
+import {
+  cancelRun,
+  forkThread,
+  jumpToBoardTopic,
+  loadFullOutput,
+  openLineageInspector,
+  openRunDeliveries,
+  openRunEvents,
+  resolveRun,
+  retryRun,
+  selectRunFromInspector,
+  submitComposerPrompt,
+  toggleWorkbenchLabelFilter
+} from "@/lib/workbench-actions";
+import { useFleetStore } from "@/stores/fleet-store";
+import { useTaskStore } from "@/stores/task-store";
+import {
+  type ComposerDraft,
+  hasAuthenticatedSession,
+  useWorkbenchStore
+} from "@/stores/workbench-store";
+import type { RunRecord, ThreadRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
-import { MARKDOWN_COMPONENTS } from "./markdown-components";
+import { MarkdownContent } from "./MarkdownContent";
 import { RunStatusBadge } from "./StatusBadge";
 
 const DEFAULT_OPTION_VALUE = "__default__";
@@ -91,87 +113,130 @@ function formatStructuredResult(value: unknown): {
   return { formatted, bytes, metricLabel };
 }
 
-export interface ConversationPaneProps {
-  nodes: NodeRecord[];
-  allRuns?: RunRecord[];
-  selectedThread: ThreadRecord | null;
-  threadRuns: RunRecord[];
-  selectedRunId: string | null;
-  hasLineage?: boolean;
-  fullOutputByRunId: Record<string, string>;
-  eventsByRunId: Record<string, RunEventItem[]>;
-  composer: ComposerDraft;
-  composerNotice?: string | null;
-  submitting: boolean;
-  retryingRunIds?: Record<string, boolean>;
-  activeLabelFilters?: string[];
-  onToggleLabelFilter?: (kv: string) => void;
-  onPatchComposer: (patch: Partial<ComposerDraft>) => void;
-  onDismissComposerNotice?: () => void;
-  onSelectRun: (runId: string) => void;
-  onJumpToRun?: (runId: string) => void;
-  onOpenBoardTopic?: (topicId: string) => void;
-  onLoadFullOutput: (runId: string) => void;
-  onCancelRun: (runId: string, cascade: boolean) => void;
-  onRetryRun?: (runId: string) => void;
-  onResolveRun?: (runId: string) => void;
-  onForkThread: (thread: ThreadRecord) => void;
-  onOpenLineage?: () => void;
-  onOpenRunEvents?: (runId: string) => void;
-  onOpenRunDeliveries?: (runId: string) => void;
-  onSubmitPrompt: () => void;
-}
+const RunEventCountText = memo(function RunEventCountText({ runId }: { runId: string }) {
+  const count = useTaskStore((s) => s.eventsByRunId[runId]?.length ?? 0);
+  return <>{count}</>;
+});
 
-export function ConversationPane({
-  nodes,
-  allRuns = [],
+const ThreadOutputHydrator = memo(function ThreadOutputHydrator({
+  threadRuns
+}: {
+  threadRuns: RunRecord[];
+}) {
+  const { token, authRevision, authStatus } = useWorkbenchStore(
+    useShallow((s) => ({
+      token: s.token,
+      authRevision: s.authRevision,
+      authStatus: s.authStatus
+    }))
+  );
+  const fullOutputByRunId = useTaskStore((s) => s.fullOutputByRunId);
+  const hasSession = hasAuthenticatedSession(authStatus);
+  const hydrationGenRef = useRef<number>(0);
+  const inFlightHydrationRef = useRef<Set<string>>(new Set());
+  const completedHydrationRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    hydrationGenRef.current += 1;
+    inFlightHydrationRef.current.clear();
+    completedHydrationRef.current.clear();
+  }, [authRevision, token]);
+
+  useEffect(() => {
+    if (!hasSession || threadRuns.length === 0) return;
+    const gen = hydrationGenRef.current;
+
+    for (const run of [...threadRuns].reverse()) {
+      const canHaveOutput =
+        run.status === "done" ||
+        run.status === "failed" ||
+        run.status === "cancelled" ||
+        run.status === "needs_approval";
+      if (!canHaveOutput || run.output_bytes <= 0) {
+        continue;
+      }
+
+      const targetView: "full" | "summary" =
+        run.output_bytes <= AUTO_FULL_OUTPUT_MAX_BYTES ? "full" : "summary";
+
+      const alreadyHydrated =
+        targetView === "full"
+          ? fullOutputByRunId[run.id] !== undefined ||
+            run.output_md !== undefined ||
+            (run.output_preview !== undefined && run.truncated === false)
+          : fullOutputByRunId[run.id] !== undefined ||
+            run.output_md !== undefined ||
+            run.output_preview !== undefined;
+
+      if (alreadyHydrated) {
+        continue;
+      }
+
+      const key = `${run.id}:${run.status}:${run.output_bytes}:${targetView}`;
+      if (inFlightHydrationRef.current.has(key) || completedHydrationRef.current.has(key)) {
+        continue;
+      }
+
+      inFlightHydrationRef.current.add(key);
+      void apiClient
+        .fetchRunDetail(token, run.id, targetView)
+        .then((res) => {
+          if (hydrationGenRef.current !== gen) return;
+          completedHydrationRef.current.add(key);
+          const task = useTaskStore.getState();
+          task.upsertRun(res.run);
+          if (res.run.output_md !== undefined) {
+            task.setFullOutput(run.id, res.run.output_md);
+          }
+        })
+        .catch(() => {
+          // non-fatal background sync; keeping key out of completedHydrationRef allows retry
+        })
+        .finally(() => {
+          inFlightHydrationRef.current.delete(key);
+        });
+    }
+  }, [fullOutputByRunId, hasSession, threadRuns, token]);
+
+  return null;
+});
+
+const ConversationComposer = memo(function ConversationComposer({
   selectedThread,
-  threadRuns,
-  selectedRunId,
-  hasLineage = false,
-  fullOutputByRunId,
-  eventsByRunId,
-  composer,
-  composerNotice,
-  submitting,
-  retryingRunIds = {},
-  activeLabelFilters = [],
-  onToggleLabelFilter,
-  onPatchComposer,
-  onDismissComposerNotice,
-  onSelectRun,
-  onJumpToRun,
-  onOpenBoardTopic,
-  onLoadFullOutput,
-  onCancelRun,
-  onRetryRun,
-  onResolveRun,
-  onForkThread,
-  onOpenLineage,
-  onOpenRunEvents,
-  onOpenRunDeliveries,
-  onSubmitPrompt
-}: ConversationPaneProps) {
+  hasThreadRuns
+}: {
+  selectedThread: ThreadRecord | null;
+  hasThreadRuns: boolean;
+}) {
+  const nodes = useFleetStore((s) => s.nodes);
+  const { composer, composerNotice, submitting, onPatchComposer, setComposerNotice } =
+    useWorkbenchStore(
+      useShallow((s) => ({
+        composer: s.composer,
+        composerNotice: s.composerNotice,
+        submitting: s.submittingRun,
+        onPatchComposer: s.patchComposer,
+        setComposerNotice: s.setComposerNotice
+      }))
+    );
+
   const { setNodeRef: setDropRef, isOver } = useDroppable({
     id: "composer-workdir-dropzone"
   });
 
   const lastCompositionEndRef = useRef<number>(0);
   const [composing, setComposing] = useState(false);
-  const [expandedCmdRuns, setExpandedCmdRuns] = useState<Record<string, boolean>>({});
-  const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
-  const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
   const [mobileParamsOpen, setMobileParamsOpen] = useState(false);
   const [mobileComposerCollapsed, setMobileComposerCollapsed] = useState(false);
   const [customModelMode, setCustomModelMode] = useState(false);
 
-  const selectedNode = nodes.find((n) => n.id === composer.nodeId);
+  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const selectedNode = nodesById.get(composer.nodeId);
   const workspaces = selectedNode?.workspaces ?? [];
-  const approvalRun = threadRuns.find((r) => r.status === "needs_approval") ?? null;
 
   const isReplyMode = composer.mode === "reply" && selectedThread !== null;
   const targetNodeId = isReplyMode ? selectedThread.node_id : composer.nodeId;
-  const targetNode = nodes.find((n) => n.id === targetNodeId);
+  const targetNode = nodesById.get(targetNodeId);
 
   const availableAgents = useMemo(() => getAvailableAgents(targetNode), [targetNode]);
   const agentOptions = useMemo(
@@ -181,6 +246,9 @@ export function ConversationPane({
         : availableAgents,
     [availableAgents, isReplyMode, selectedThread]
   );
+  const selectedThreadProtocol = selectedThread
+    ? getAgentProtocol(nodesById.get(selectedThread.node_id), selectedThread.agent)
+    : undefined;
   const catalog = useMemo(
     () => resolveAgentCatalog(targetNode, composer.agent),
     [targetNode, composer.agent]
@@ -189,6 +257,8 @@ export function ConversationPane({
     () => resolveEffortState(targetNode, composer.agent, composer.model),
     [targetNode, composer.agent, composer.model]
   );
+  const hasAvailableAgents = availableAgents.length > 0;
+  const canSubmit = !submitting && Boolean(composer.prompt.trim()) && (isReplyMode || Boolean(composer.agent));
 
   useEffect(() => {
     const patch = reconcileComposerDraft(composer, targetNode, isReplyMode);
@@ -198,12 +268,12 @@ export function ConversationPane({
   }, [composer.agent, composer.model, composer.effort, targetNode, isReplyMode, onPatchComposer]);
 
   useEffect(() => {
-    if (threadRuns.length === 0 || composer.mode === "new" || composer.prompt.trim() !== "") {
+    if (!hasThreadRuns || composer.mode === "new" || composer.prompt.trim() !== "") {
       setMobileComposerCollapsed(false);
     }
-  }, [composer.mode, composer.prompt, threadRuns.length]);
+  }, [composer.mode, composer.prompt, hasThreadRuns]);
 
-  const showMobileComposerToggle = threadRuns.length > 0;
+  const showMobileComposerToggle = hasThreadRuns;
   const isMobileComposerCompact = showMobileComposerToggle && mobileComposerCollapsed;
 
   const modelInCatalog = catalog.models.some((m) => m.id === composer.model);
@@ -229,16 +299,594 @@ export function ConversationPane({
       return;
     }
     e.preventDefault();
-    if (!submitting && composer.prompt.trim()) {
-      onSubmitPrompt();
+    if (canSubmit) {
+      void submitComposerPrompt();
     }
   }
+
+  return (
+    <form
+      ref={setDropRef}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (canSubmit) {
+          void submitComposerPrompt();
+        }
+      }}
+      data-testid="prompt-composer"
+      className={cn(
+        "relative shrink-0 border-t border-border bg-surface-elevated pt-2.5 pb-[max(0.75rem,var(--safe-bottom))] pl-[max(0.75rem,var(--safe-left))] pr-[max(0.75rem,var(--safe-right))] sm:p-3 sm:pb-[max(0.75rem,var(--safe-bottom))] transition-colors duration-150",
+        isOver && "bg-[var(--status-running)]/10 border-[var(--status-running)]"
+      )}
+    >
+      {isMobileComposerCompact ? (
+        <div className="flex items-center justify-between gap-2 md:hidden">
+          <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+            {isReplyMode
+              ? `续聊 ${selectedThread.node_id}:${selectedThread.project_key} · ${selectedThread.agent}`
+              : `新建 ${composer.nodeId || "节点"} · ${composer.agent || "无可用 Agent"}`}
+          </span>
+          <button
+            type="button"
+            data-testid="toggle-mobile-composer"
+            aria-expanded={false}
+            onClick={() => {
+              setMobileComposerCollapsed(false);
+              window.requestAnimationFrame(() => {
+                document.getElementById("prompt-input")?.focus();
+              });
+            }}
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[5px] border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-accent cursor-pointer"
+          >
+            <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            展开输入指令
+          </button>
+        </div>
+      ) : null}
+
+      <div className={cn(isMobileComposerCompact && "hidden md:block")}>
+        {composerNotice ? (
+          <div
+            role="status"
+            data-testid="composer-notice"
+            className="mb-2 flex items-center justify-between gap-2 rounded-[5px] border border-[var(--status-running)]/35 bg-[var(--status-running)]/10 px-2.5 py-1.5 text-[11px] text-foreground text-pretty"
+          >
+            <span>{composerNotice}</span>
+            <button
+              type="button"
+              onClick={() => setComposerNotice(null)}
+              aria-label="关闭提示"
+              className="inline-flex min-h-11 px-2 md:min-h-0 md:px-0 shrink-0 items-center text-xs md:text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              关闭
+            </button>
+          </div>
+        ) : null}
+        {targetNode?.status === "offline" ? (
+          <div className="mb-2 rounded-[5px] border border-[var(--status-approval)]/40 bg-[var(--status-approval)]/10 px-2.5 py-1 text-[11px] text-[var(--status-approval)] text-pretty">
+            目标节点当前离线。现在提交的任务将安全进入排队队列，并在节点上线后自动开始执行。
+          </div>
+        ) : null}
+        {!isReplyMode && targetNode && !hasAvailableAgents ? (
+          <div
+            data-testid="composer-no-agents-notice"
+            className="mb-2 rounded-[5px] border border-border bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground text-pretty"
+          >
+            目标节点未上报可用 Agent 能力，暂不可派发新任务。
+          </div>
+        ) : null}
+
+        {composer.boardTopicId ? (
+          <div
+            data-testid="composer-board-topic-badge"
+            className="mb-2 flex items-center justify-between gap-2 rounded-[5px] border border-border bg-background/70 px-2.5 py-1 text-[11px]"
+          >
+            <span className="truncate font-mono text-muted-foreground">
+              关联协同板主题：<span className="text-foreground">{composer.boardTopicId}</span>
+            </span>
+            <button
+              type="button"
+              aria-label="取消关联协同板主题"
+              onClick={() => onPatchComposer({ boardTopicId: null })}
+              className="inline-flex min-h-11 px-2 md:min-h-0 md:px-1 items-center gap-0.5 text-xs md:text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+            >
+              <X className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+              解绑
+            </button>
+          </div>
+        ) : null}
+
+        {/* Target binding mode strip: Reply (locked) vs New (selectable) */}
+        {isReplyMode ? (
+          <div className="mb-2 flex items-center justify-between gap-1.5 rounded-[6px] border border-border bg-background/60 px-2.5 py-1 md:py-1.5">
+            <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+              <Lock className="h-3 w-3 shrink-0 text-[var(--status-running)]" strokeWidth={1.75} aria-hidden="true" />
+              <span className="hidden sm:inline shrink-0 font-medium text-foreground">续聊绑定</span>
+              <span className="inline-flex min-w-0 items-center gap-1 truncate font-mono text-muted-foreground" title={selectedThread.workdir}>
+                <span className="truncate">
+                  {selectedThread.node_id}:{selectedThread.project_key} · {selectedThread.agent}
+                </span>
+                {selectedThreadProtocol === "acp" ? (
+                  <span className="shrink-0 rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                    ACP
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onPatchComposer({ mode: "new" })}
+                data-testid="switch-to-new-thread-btn"
+                className="inline-flex min-h-11 sm:min-h-0 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 sm:px-2 py-1 sm:py-0.5 text-xs sm:text-[11px] font-medium text-foreground hover:bg-accent cursor-pointer"
+              >
+                <ArrowLeftRight className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden sm:inline">切换为新建会话</span>
+                <span className="sm:hidden">新建</span>
+              </button>
+              {showMobileComposerToggle ? (
+                <button
+                  type="button"
+                  data-testid="toggle-mobile-composer"
+                  aria-expanded={true}
+                  onClick={() => setMobileComposerCollapsed(true)}
+                  className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer md:hidden"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                  收起
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="mb-2 space-y-1.5">
+            {selectedThread ? (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>新建独立会话</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sameBinding =
+                        selectedThread.node_id === composer.nodeId &&
+                        selectedThread.agent === composer.agent;
+                      setCustomModelMode(false);
+                      onPatchComposer({
+                        mode: "reply",
+                        nodeId: selectedThread.node_id,
+                        workdir: selectedThread.workdir,
+                        agent: selectedThread.agent,
+                        ...(sameBinding ? {} : { model: "", effort: "" })
+                      });
+                    }}
+                    className="inline-flex min-h-11 sm:min-h-0 items-center px-2 sm:px-0 text-xs sm:text-[11px] font-medium text-[var(--status-running)] hover:underline cursor-pointer"
+                  >
+                    返回当前会话续聊
+                  </button>
+                  {showMobileComposerToggle ? (
+                    <button
+                      type="button"
+                      data-testid="toggle-mobile-composer"
+                      aria-expanded={true}
+                      onClick={() => setMobileComposerCollapsed(true)}
+                      className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer md:hidden"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      收起
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+            <div className="grid grid-cols-2 gap-1.5">
+              <div className="min-w-0">
+                <label htmlFor="composer-node" className="mb-1 block text-[10px] text-muted-foreground">
+                  选择节点
+                </label>
+                <Select
+                  value={composer.nodeId || undefined}
+                  onValueChange={(v) => {
+                    const n = nodesById.get(v);
+                    const nextAgents = getAvailableAgents(n);
+                    const nextAgent = nextAgents.includes(composer.agent)
+                      ? composer.agent
+                      : (nextAgents[0] ?? "");
+                    const { model: nextModel, effort: nextEffort } =
+                      resolveInitialComposerModelAndEffort(n, nextAgent);
+                    setCustomModelMode(false);
+                    onPatchComposer({
+                      mode: "new",
+                      nodeId: v,
+                      workdir: n?.workspaces[0]?.path ?? "",
+                      agent: nextAgent,
+                      model: nextModel,
+                      effort: nextEffort
+                    });
+                  }}
+                >
+                  <SelectTrigger id="composer-node" aria-label="选择节点">
+                    <SelectValue placeholder="选择节点" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {nodes.map((n) => (
+                      <SelectItem key={n.id} value={n.id} data-testid={`composer-node-option-${n.id}`}>
+                        {n.id} ({n.status === "online" ? "在线" : n.status === "draining" ? "已排空" : "离线"})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="min-w-0">
+                <label htmlFor="composer-workdir" className="mb-1 block text-[10px] text-muted-foreground">
+                  工作目录
+                </label>
+                <Select
+                  value={composer.workdir || undefined}
+                  onValueChange={(v) => onPatchComposer({ mode: "new", workdir: v })}
+                >
+                  <SelectTrigger id="composer-workdir" aria-label="工作目录">
+                    <SelectValue placeholder={composer.workdir || "工作目录"} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {workspaces.map((ws) => (
+                      <SelectItem key={ws.path} value={ws.path}>
+                        {ws.key}
+                      </SelectItem>
+                    ))}
+                    {composer.workdir && !workspaces.some((w) => w.path === composer.workdir) ? (
+                      <SelectItem value={composer.workdir}>{composer.workdir}</SelectItem>
+                    ) : null}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Mobile compact parameter toggle (< 640px) */}
+        <div className="mb-2 flex items-center justify-between gap-2 sm:hidden">
+          <span className="truncate font-mono text-[11px] text-muted-foreground">
+            {composer.agent || "无可用 Agent"} · {composer.model || catalog.defaultModel || "default"} ·{" "}
+            {composer.effort || effortState.defaultEffort || (effortState.supportsEffort ? "auto" : "无档位")} ·{" "}
+            {NOTIFY_LABELS[composer.notifyTarget]}
+          </span>
+          <button
+            type="button"
+            data-testid="toggle-mobile-params"
+            aria-expanded={mobileParamsOpen}
+            onClick={() => setMobileParamsOpen((v) => !v)}
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[5px] border border-border bg-background/70 px-2.5 text-xs text-foreground cursor-pointer"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            {mobileParamsOpen ? "收起参数" : "参数"}
+          </button>
+        </div>
+
+        {/* Agent, Model, Effort & Notification Channel */}
+        <div
+          className={cn(
+            "mb-2 gap-1.5 sm:grid sm:grid-cols-4",
+            mobileParamsOpen ? "grid grid-cols-2" : "hidden"
+          )}
+        >
+          <div className="min-w-0">
+            <label htmlFor="composer-agent" className="mb-1 block text-[10px] text-muted-foreground">
+              Agent
+            </label>
+            <Select
+              disabled={isReplyMode || agentOptions.length === 0}
+              value={composer.agent || undefined}
+              onValueChange={(v) => {
+                const { model: nextModel, effort: nextEffort } =
+                  resolveInitialComposerModelAndEffort(targetNode, v);
+                setCustomModelMode(false);
+                onPatchComposer({
+                  agent: v,
+                  model: nextModel,
+                  effort: nextEffort
+                });
+              }}
+            >
+              <SelectTrigger
+                id="composer-agent"
+                aria-label="Agent"
+                disabled={isReplyMode || agentOptions.length === 0}
+              >
+                <SelectValue placeholder={agentOptions.length === 0 ? "暂无可用 Agent" : "选择 Agent"} />
+              </SelectTrigger>
+              <SelectContent>
+                {agentOptions.map((a) => {
+                  const proto = getAgentProtocol(targetNode, a);
+                  return (
+                    <SelectItem key={a} value={a} data-testid={`composer-agent-option-${a}`}>
+                      <span className="inline-flex items-center gap-1.5 font-mono">
+                        <span>{a}</span>
+                        {proto === "acp" ? (
+                          <span className="rounded-[3px] border border-border bg-muted px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                            ACP
+                          </span>
+                        ) : null}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="min-w-0">
+            <label
+              htmlFor={showCustomModelInput ? "composer-model-custom" : "composer-model"}
+              className="mb-1 block text-[10px] text-muted-foreground"
+            >
+              模型
+            </label>
+            {showCustomModelInput ? (
+              <div className="flex items-center gap-1">
+                <Input
+                  id="composer-model-custom"
+                  data-testid="composer-model-custom-input"
+                  value={composer.model}
+                  onChange={(e) => onPatchComposer({ model: e.target.value })}
+                  placeholder={catalog.defaultModel ? `默认: ${catalog.defaultModel}` : "输入模型 ID"}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  className="font-mono"
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setCustomModelMode(false);
+                    onPatchComposer({ model: catalog.defaultModel || "" });
+                  }}
+                  className="min-h-11 sm:min-h-0 sm:h-8 shrink-0 px-2.5 text-xs sm:text-[11px]"
+                >
+                  列表
+                </Button>
+              </div>
+            ) : (
+              <Select
+                value={modelSelectValue}
+                onValueChange={(v) => {
+                  if (v === CUSTOM_OPTION_VALUE) {
+                    setCustomModelMode(true);
+                    return;
+                  }
+                  setCustomModelMode(false);
+                  const nextModel = v === DEFAULT_OPTION_VALUE ? "" : v;
+                  const nextEffState = resolveEffortState(targetNode, composer.agent, nextModel);
+                  let nextEffort = composer.effort;
+                  if (!nextEffState.supportsEffort) {
+                    nextEffort = "";
+                  } else if (nextEffort !== "" && !nextEffState.efforts.includes(nextEffort)) {
+                    nextEffort = nextEffState.defaultEffort || nextEffState.efforts[0] || "";
+                  }
+                  onPatchComposer({ model: nextModel, effort: nextEffort });
+                }}
+              >
+                <SelectTrigger id="composer-model" aria-label="模型">
+                  <SelectValue placeholder="跟随节点默认" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-model-option-default">
+                    {catalog.defaultModel ? `跟随默认 (${catalog.defaultModel})` : "跟随节点默认"}
+                  </SelectItem>
+                  {catalog.models.map((m) => (
+                    <SelectItem key={m.id} value={m.id} data-testid={`composer-model-option-${m.id}`}>
+                      {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                    </SelectItem>
+                  ))}
+                  {composer.model !== "" && !modelInCatalog ? (
+                    <SelectItem value={composer.model}>{composer.model}</SelectItem>
+                  ) : null}
+                  <SelectItem value={CUSTOM_OPTION_VALUE} data-testid="composer-model-option-custom">
+                    手动输入模型...
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            )}
+          </div>
+
+          <div className="min-w-0">
+            <label htmlFor="composer-effort" className="mb-1 block text-[10px] text-muted-foreground">
+              推理强度
+            </label>
+            <Select
+              disabled={!effortState.supportsEffort}
+              value={effortSelectValue}
+              onValueChange={(v) =>
+                onPatchComposer({
+                  effort:
+                    v === DEFAULT_OPTION_VALUE
+                      ? ""
+                      : (effortState.efforts.find((item) => item === v) ?? "")
+                })
+              }
+            >
+              <SelectTrigger id="composer-effort" aria-label="推理强度" disabled={!effortState.supportsEffort}>
+                <SelectValue placeholder={!effortState.supportsEffort ? "无推理档位" : "默认 / 自动"} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-effort-option-default">
+                  {!effortState.supportsEffort
+                    ? "当前模型无推理档位"
+                    : effortState.defaultEffort
+                      ? `跟随默认 (${effortState.defaultEffort})`
+                      : "默认 / 自动"}
+                </SelectItem>
+                {effortState.efforts.map((eff) => (
+                  <SelectItem key={eff} value={eff} data-testid={`composer-effort-option-${eff}`}>
+                    {eff}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="min-w-0">
+            <label htmlFor="composer-notify" className="mb-1 block text-[10px] text-muted-foreground">
+              通知通道
+            </label>
+            <Select
+              value={composer.notifyTarget}
+              onValueChange={(v) =>
+                onPatchComposer({ notifyTarget: v as ComposerDraft["notifyTarget"] })
+              }
+            >
+              <SelectTrigger id="composer-notify" aria-label="通知通道">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">不通知</SelectItem>
+                <SelectItem value="webhook">Bot Webhook</SelectItem>
+                <SelectItem value="grok">Grok</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+
+        <label htmlFor="prompt-input" className="sr-only">
+          任务指令
+        </label>
+        <Textarea
+          id="prompt-input"
+          value={composer.prompt}
+          onChange={(e) => onPatchComposer({ prompt: e.target.value })}
+          onCompositionStart={() => setComposing(true)}
+          onCompositionEnd={() => {
+            setComposing(false);
+            lastCompositionEndRef.current = Date.now();
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder="输入任务指令（Enter 发送，Shift+Enter 换行）..."
+          className="min-h-[64px] sm:min-h-[68px]"
+        />
+
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <label className="inline-flex min-h-11 sm:min-h-0 items-center gap-1.5 cursor-pointer">
+              <Switch
+                checked={composer.sandbox}
+                onCheckedChange={(checked) => onPatchComposer({ sandbox: checked })}
+              />
+              <Shield className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>沙箱隔离</span>
+            </label>
+          </div>
+
+          <Button
+            type="submit"
+            disabled={!canSubmit}
+            data-testid="submit-run-button"
+            className="min-h-11 sm:min-h-0 sm:h-8 px-4"
+          >
+            <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+            {submitting ? "派发中..." : "发送指令"}
+          </Button>
+        </div>
+      </div>
+    </form>
+  );
+});
+
+export function ConversationPane() {
+  const nodes = useFleetStore((s) => s.nodes);
+  const { threads, allRuns, fullOutputByRunId, selectedThreadId, rawSelectedRunId, onSelectRun } =
+    useTaskStore(
+      useShallow((s) => ({
+        threads: s.threads,
+        allRuns: s.runs,
+        fullOutputByRunId: s.fullOutputByRunId,
+        selectedThreadId: s.selectedThreadId,
+        rawSelectedRunId: s.selectedRunId,
+        onSelectRun: s.selectRun
+      }))
+    );
+  const { authScope, activeLabelFilters, retryingRunIds } = useWorkbenchStore(
+    useShallow((s) => ({
+      authScope: s.authScope,
+      activeLabelFilters: s.labelFilters,
+      retryingRunIds: s.retryingRunIds
+    }))
+  );
+
+  const [expandedMetaRuns, setExpandedMetaRuns] = useState<Record<string, boolean>>({});
+  const [expandedPrompts, setExpandedPrompts] = useState<Record<string, boolean>>({});
+  const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
+
+  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+
+  const selectedThread = useMemo(
+    () => threads.find((t) => t.id === selectedThreadId) ?? null,
+    [selectedThreadId, threads]
+  );
+
+  const threadRuns = useMemo(() => {
+    if (!selectedThreadId) return [];
+    return allRuns
+      .filter((r) => r.thread_id === selectedThreadId)
+      .slice()
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id));
+  }, [allRuns, selectedThreadId]);
+
+  const selectedRun = useMemo(() => {
+    if (rawSelectedRunId) {
+      const found = allRuns.find((r) => r.id === rawSelectedRunId);
+      if (found) return found;
+    }
+    return threadRuns[threadRuns.length - 1] ?? null;
+  }, [allRuns, rawSelectedRunId, threadRuns]);
+
+  const selectedRunId = selectedRun?.id ?? null;
+
+  const hasLineage = useMemo(() => {
+    if (!selectedRun) return false;
+    if (selectedRun.depth > 0) return true;
+    if (
+      selectedRun.plan_id ||
+      selectedRun.retry_of_run_id ||
+      (selectedRun.depends_on_run_ids?.length ?? 0) > 0
+    ) {
+      return true;
+    }
+    return allRuns.some(
+      (r) =>
+        r.id !== selectedRun.id &&
+        (r.root_run_id === selectedRun.root_run_id ||
+          (Boolean(selectedRun.plan_id) && r.plan_id === selectedRun.plan_id) ||
+          r.depends_on_run_ids?.includes(selectedRun.id) ||
+          r.retry_of_run_id === selectedRun.id)
+    );
+  }, [allRuns, selectedRun]);
+
+  const approvalRun = threadRuns.find((r) => r.status === "needs_approval") ?? null;
+  const selectedThreadProtocol = selectedThread
+    ? getAgentProtocol(nodesById.get(selectedThread.node_id), selectedThread.agent)
+    : undefined;
+
+  const onToggleLabelFilter = toggleWorkbenchLabelFilter;
+  const onJumpToRun = selectRunFromInspector;
+  const onOpenBoardTopic = jumpToBoardTopic;
+  const onLoadFullOutput = loadFullOutput;
+  const onCancelRun = cancelRun;
+  const onRetryRun = retryRun;
+  const onResolveRun = resolveRun;
+  const onForkThread = forkThread;
+  const onOpenLineage = openLineageInspector;
+  const onOpenRunEvents = openRunEvents;
+  const onOpenRunDeliveries = authScope === "admin" ? openRunDeliveries : undefined;
 
   return (
     <section
       data-testid="conversation-pane"
       className="relative flex h-full min-w-0 flex-col bg-background overflow-hidden"
     >
+      <ThreadOutputHydrator threadRuns={threadRuns} />
       {/* Active Thread Bar */}
       <div className="flex min-h-12 md:min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3 sm:px-4 py-1.5">
         {selectedThread ? (
@@ -252,6 +900,14 @@ export function ConversationPane({
                 className="inline-flex max-w-[128px] sm:max-w-none shrink-0 items-center gap-1 truncate rounded-[4px] border border-border px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground"
               >
                 {selectedThread.node_id}:{selectedThread.project_key}
+              </span>
+              <span className="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-border px-1.5 py-0.5 text-[10px] font-mono text-muted-foreground">
+                <span>{selectedThread.agent}</span>
+                {selectedThreadProtocol === "acp" ? (
+                  <span className="rounded-[2px] border border-border/80 bg-muted px-1 text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                    ACP
+                  </span>
+                ) : null}
               </span>
               <CopyButton
                 text={selectedThread.workdir}
@@ -396,7 +1052,6 @@ export function ConversationPane({
               run.status === "needs_approval";
             const hasUnloadedOutput = canHaveOutput && run.output_bytes > 0 && !hasFullOutput;
             const copyableText = (hasFullOutput ? fullText : undefined) ?? previewText ?? run.summary;
-            const evCount = eventsByRunId[run.id]?.length ?? 0;
             const isActive =
               run.status === "waiting" ||
               run.status === "queued" ||
@@ -422,8 +1077,12 @@ export function ConversationPane({
               (run.status === "failed" || run.status === "cancelled") && Boolean(onRetryRun);
             const jumpToRun = onJumpToRun ?? onSelectRun;
             const notifyMeta = formatNotifyBadgeMeta(run.notify_status, run.webhook_armed);
-            const cmdExpanded = Boolean(expandedCmdRuns[run.id]);
-            const cliPreview = buildRunCliPreview(run, selectedThread?.native_session_id);
+            const metaExpanded = Boolean(expandedMetaRuns[run.id]);
+            const runMeta = buildRunExecutionMetadata(
+              run,
+              selectedThread?.native_session_id,
+              nodesById.get(run.node_id)
+            );
             const rawPrompt = run.prompt ?? "";
             const isLongPrompt = rawPrompt.length > 260 || rawPrompt.split("\n").length > 5;
             const promptExpanded = Boolean(expandedPrompts[run.id]);
@@ -551,9 +1210,21 @@ export function ConversationPane({
                 </div>
 
                 <div className="mt-1 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-muted-foreground tabular-nums sm:flex-nowrap">
-                  <span className="min-w-0 flex-1 truncate font-mono">
-                    {run.agent} · {run.resolved_model || run.model || "default"}
-                    {run.resolved_effort || run.effort ? `@${run.resolved_effort || run.effort}` : ""} · 过程事件：{evCount} 条
+                  <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 truncate font-mono">
+                    <span className="truncate">
+                      {run.agent}
+                      {runMeta.protocol === "acp" ? " " : ""}
+                      {runMeta.protocol === "acp" ? (
+                        <span
+                          data-testid={`run-protocol-badge-${run.id}`}
+                          className="inline-flex align-middle rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground"
+                        >
+                          ACP
+                        </span>
+                      ) : null}{" "}
+                      · {run.resolved_model || run.model || "default"}
+                      {run.resolved_effort || run.effort ? `@${run.resolved_effort || run.effort}` : ""} · 过程事件：<RunEventCountText runId={run.id} /> 条
+                    </span>
                   </span>
                   <div
                     className="flex shrink-0 flex-wrap items-center gap-1"
@@ -627,26 +1298,26 @@ export function ConversationPane({
                         className="inline-flex min-h-11 md:min-h-6 items-center gap-1 rounded-[5px] border border-border bg-transparent px-2.5 md:px-2 py-0.5 text-xs md:text-[11px] font-medium text-muted-foreground transition-colors duration-150 hover:bg-accent hover:text-foreground cursor-pointer tabular-nums"
                       >
                         <Activity className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                        事件 {evCount}
+                        事件 <RunEventCountText runId={run.id} />
                       </button>
                     ) : null}
 
                     <button
                       type="button"
-                      aria-expanded={cmdExpanded}
+                      aria-expanded={metaExpanded}
                       onClick={() =>
-                        setExpandedCmdRuns((prev) => ({ ...prev, [run.id]: !cmdExpanded }))
+                        setExpandedMetaRuns((prev) => ({ ...prev, [run.id]: !metaExpanded }))
                       }
-                      data-testid={`toggle-cmd-${run.id}`}
+                      data-testid={`toggle-run-meta-${run.id}`}
                       className={cn(
                         "inline-flex min-h-11 md:min-h-6 items-center gap-1 rounded-[5px] border px-2.5 md:px-2 py-0.5 text-xs md:text-[11px] font-medium transition-colors duration-150 cursor-pointer",
-                        cmdExpanded
+                        metaExpanded
                           ? "border-foreground/30 bg-accent text-foreground"
                           : "border-border bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
                       )}
                     >
-                      <Terminal className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                      命令
+                      <Info className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                      参数
                     </button>
                   </div>
                 </div>
@@ -692,21 +1363,89 @@ export function ConversationPane({
                   </div>
                 ) : null}
 
-                {cmdExpanded ? (
+                {metaExpanded ? (
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    data-testid={`run-cmd-preview-${run.id}`}
-                    className="mt-2 rounded-[6px] border border-border bg-muted/40 p-2 cursor-auto"
+                    data-testid={`run-meta-panel-${run.id}`}
+                    className="mt-2 rounded-[6px] border border-border bg-muted/40 p-2.5 cursor-auto"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
-                      <span className="font-medium">
-                        下发执行命令（{run.sandbox ? "沙箱" : "跳过沙箱"} · 超时 {run.timeout_sec}s · 通知 {run.notify_status}）
-                      </span>
-                      <CopyButton text={cliPreview.fullCommand} label="复制命令" copiedLabel="已复制" variant="outline" />
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-1.5 text-[10px] text-muted-foreground">
+                      <span className="font-medium text-foreground">运行参数</span>
+                      <div className="flex items-center gap-2 font-mono tabular-nums">
+                        <span>{runMeta.nodeId}</span>
+                        {runMeta.workdir ? (
+                          <CopyButton
+                            text={runMeta.workdir}
+                            label="复制目录"
+                            copiedLabel="已复制"
+                            variant="outline"
+                          />
+                        ) : null}
+                      </div>
                     </div>
-                    <pre className="mt-1.5 overflow-x-auto font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-all">
-                      {cliPreview.fullCommand}
-                    </pre>
+                    <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1.5 text-[11px] sm:grid-cols-2">
+                      <div className="flex min-w-0 items-baseline gap-2">
+                        <dt className="w-14 shrink-0 text-muted-foreground">Agent</dt>
+                        <dd className="inline-flex min-w-0 items-center gap-1.5 font-mono text-foreground">
+                          <span className="truncate">{runMeta.agent}</span>
+                          {runMeta.protocol ? (
+                            <span className="rounded-[3px] border border-border bg-background/70 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                              {runMeta.protocol.toUpperCase()}
+                            </span>
+                          ) : null}
+                        </dd>
+                      </div>
+                      <div className="flex min-w-0 items-baseline gap-2">
+                        <dt className="w-14 shrink-0 text-muted-foreground">模型</dt>
+                        <dd className="min-w-0 break-all font-mono text-foreground">
+                          {runMeta.resolvedModel || runMeta.requestedModel || "跟随节点默认"}
+                          {runMeta.requestedModel &&
+                          runMeta.resolvedModel &&
+                          runMeta.requestedModel !== runMeta.resolvedModel ? (
+                            <span className="ml-1 text-[10px] text-muted-foreground">
+                              （请求: {runMeta.requestedModel}）
+                            </span>
+                          ) : null}
+                        </dd>
+                      </div>
+                      <div className="flex min-w-0 items-baseline gap-2">
+                        <dt className="w-14 shrink-0 text-muted-foreground">推理强度</dt>
+                        <dd className="min-w-0 break-all font-mono text-foreground">
+                          {runMeta.resolvedEffort || runMeta.requestedEffort || "未指定"}
+                          {runMeta.requestedEffort &&
+                          runMeta.resolvedEffort &&
+                          runMeta.requestedEffort !== runMeta.resolvedEffort ? (
+                            <span className="ml-1 text-[10px] text-muted-foreground">
+                              （请求: {runMeta.requestedEffort}）
+                            </span>
+                          ) : null}
+                        </dd>
+                      </div>
+                      <div className="flex min-w-0 items-baseline gap-2">
+                        <dt className="w-14 shrink-0 text-muted-foreground">执行策略</dt>
+                        <dd className="min-w-0 font-mono text-foreground tabular-nums">
+                          {runMeta.sandbox ? "沙箱开启" : "非沙箱"} · 超时 {runMeta.timeoutSec}s · 通知{" "}
+                          {runMeta.notifyStatus}
+                        </dd>
+                      </div>
+                      <div className="flex min-w-0 items-baseline gap-2 sm:col-span-2">
+                        <dt className="w-14 shrink-0 text-muted-foreground">工作目录</dt>
+                        <dd className="min-w-0 break-all font-mono text-foreground select-all">
+                          {runMeta.workdir || "--"}
+                        </dd>
+                      </div>
+                      {runMeta.nativeSessionId ? (
+                        <div className="flex min-w-0 items-baseline gap-2 sm:col-span-2">
+                          <dt className="w-14 shrink-0 text-muted-foreground">原生会话</dt>
+                          <dd
+                            title={runMeta.nativeSessionId}
+                            className="min-w-0 break-all font-mono text-foreground select-all"
+                          >
+                            {runMeta.nativeSessionId}
+                          </dd>
+                        </div>
+                      ) : null}
+                    </dl>
                   </div>
                 ) : null}
 
@@ -878,9 +1617,7 @@ export function ConversationPane({
                         isLongOutput && !outputExpanded && "max-h-[30rem] overflow-hidden"
                       )}
                     >
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                        {fullText}
-                      </ReactMarkdown>
+                      <MarkdownContent content={fullText} />
                       {isLongOutput && !outputExpanded ? (
                         <div
                           aria-hidden="true"
@@ -938,9 +1675,7 @@ export function ConversationPane({
                       </Button>
                     </div>
                     <div className="ahub-markdown">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                        {previewText}
-                      </ReactMarkdown>
+                      <MarkdownContent content={previewText} />
                     </div>
                   </div>
                 ) : hasUnloadedOutput ? (
@@ -971,9 +1706,7 @@ export function ConversationPane({
                   </div>
                 ) : run.summary ? (
                   <div className="ahub-markdown mt-2.5">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                      {run.summary}
-                    </ReactMarkdown>
+                    <MarkdownContent content={run.summary} />
                   </div>
                 ) : null}
               </article>
@@ -983,463 +1716,10 @@ export function ConversationPane({
       </div>
 
       {/* Prompt Composer Footer */}
-      <form
-        ref={setDropRef}
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!submitting && composer.prompt.trim()) {
-            onSubmitPrompt();
-          }
-        }}
-        data-testid="prompt-composer"
-        className={cn(
-          "relative shrink-0 border-t border-border bg-surface-elevated pt-2.5 pb-[max(0.75rem,var(--safe-bottom))] pl-[max(0.75rem,var(--safe-left))] pr-[max(0.75rem,var(--safe-right))] sm:p-3 sm:pb-[max(0.75rem,var(--safe-bottom))] transition-colors duration-150",
-          isOver && "bg-[var(--status-running)]/10 border-[var(--status-running)]"
-        )}
-      >
-        {isMobileComposerCompact ? (
-          <div className="flex items-center justify-between gap-2 md:hidden">
-            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
-              {isReplyMode
-                ? `续聊 ${selectedThread.node_id}:${selectedThread.project_key} · ${selectedThread.agent}`
-                : `新建 ${composer.nodeId || "节点"} · ${composer.agent}`}
-            </span>
-            <button
-              type="button"
-              data-testid="toggle-mobile-composer"
-              aria-expanded={false}
-              onClick={() => {
-                setMobileComposerCollapsed(false);
-                window.requestAnimationFrame(() => {
-                  document.getElementById("prompt-input")?.focus();
-                });
-              }}
-              className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[5px] border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-accent cursor-pointer"
-            >
-              <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              展开输入指令
-            </button>
-          </div>
-        ) : null}
-
-        <div className={cn(isMobileComposerCompact && "hidden md:block")}>
-          {composerNotice ? (
-            <div
-              role="status"
-              data-testid="composer-notice"
-              className="mb-2 flex items-center justify-between gap-2 rounded-[5px] border border-[var(--status-running)]/35 bg-[var(--status-running)]/10 px-2.5 py-1.5 text-[11px] text-foreground text-pretty"
-            >
-              <span>{composerNotice}</span>
-              {onDismissComposerNotice ? (
-                <button
-                  type="button"
-                  onClick={onDismissComposerNotice}
-                  aria-label="关闭提示"
-                  className="inline-flex min-h-11 px-2 md:min-h-0 md:px-0 shrink-0 items-center text-xs md:text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
-                >
-                  关闭
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          {targetNode?.status === "offline" ? (
-            <div className="mb-2 rounded-[5px] border border-[var(--status-approval)]/40 bg-[var(--status-approval)]/10 px-2.5 py-1 text-[11px] text-[var(--status-approval)] text-pretty">
-              目标节点当前离线。现在提交的任务将安全进入排队队列，并在节点上线后自动开始执行。
-            </div>
-          ) : null}
-
-          {composer.boardTopicId ? (
-            <div
-              data-testid="composer-board-topic-badge"
-              className="mb-2 flex items-center justify-between gap-2 rounded-[5px] border border-border bg-background/70 px-2.5 py-1 text-[11px]"
-            >
-              <span className="truncate font-mono text-muted-foreground">
-                关联协同板主题：<span className="text-foreground">{composer.boardTopicId}</span>
-              </span>
-              <button
-                type="button"
-                aria-label="取消关联协同板主题"
-                onClick={() => onPatchComposer({ boardTopicId: null })}
-                className="inline-flex min-h-11 px-2 md:min-h-0 md:px-1 items-center gap-0.5 text-xs md:text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <X className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                解绑
-              </button>
-            </div>
-          ) : null}
-
-          {/* Target binding mode strip: Reply (locked) vs New (selectable) */}
-          {isReplyMode ? (
-            <div className="mb-2 flex items-center justify-between gap-1.5 rounded-[6px] border border-border bg-background/60 px-2.5 py-1 md:py-1.5">
-              <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
-                <Lock className="h-3 w-3 shrink-0 text-[var(--status-running)]" strokeWidth={1.75} aria-hidden="true" />
-                <span className="hidden sm:inline shrink-0 font-medium text-foreground">续聊绑定</span>
-                <span className="truncate font-mono text-muted-foreground" title={selectedThread.workdir}>
-                  {selectedThread.node_id}:{selectedThread.project_key} · {selectedThread.agent}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => onPatchComposer({ mode: "new" })}
-                  data-testid="switch-to-new-thread-btn"
-                  className="inline-flex min-h-11 sm:min-h-0 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 sm:px-2 py-1 sm:py-0.5 text-xs sm:text-[11px] font-medium text-foreground hover:bg-accent cursor-pointer"
-                >
-                  <ArrowLeftRight className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                  <span className="hidden sm:inline">切换为新建会话</span>
-                  <span className="sm:hidden">新建</span>
-                </button>
-                {showMobileComposerToggle ? (
-                  <button
-                    type="button"
-                    data-testid="toggle-mobile-composer"
-                    aria-expanded={true}
-                    onClick={() => setMobileComposerCollapsed(true)}
-                    className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer md:hidden"
-                  >
-                    <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    收起
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          ) : (
-            <div className="mb-2 space-y-1.5">
-              {selectedThread ? (
-                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span>新建独立会话</span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const sameBinding =
-                          selectedThread.node_id === composer.nodeId &&
-                          selectedThread.agent === composer.agent;
-                        setCustomModelMode(false);
-                        onPatchComposer({
-                          mode: "reply",
-                          nodeId: selectedThread.node_id,
-                          workdir: selectedThread.workdir,
-                          agent: selectedThread.agent,
-                          ...(sameBinding ? {} : { model: "", effort: "" })
-                        });
-                      }}
-                      className="inline-flex min-h-11 sm:min-h-0 items-center px-2 sm:px-0 text-xs sm:text-[11px] font-medium text-[var(--status-running)] hover:underline cursor-pointer"
-                    >
-                      返回当前会话续聊
-                    </button>
-                    {showMobileComposerToggle ? (
-                      <button
-                        type="button"
-                        data-testid="toggle-mobile-composer"
-                        aria-expanded={true}
-                        onClick={() => setMobileComposerCollapsed(true)}
-                        className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[4px] border border-border bg-card px-2.5 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer md:hidden"
-                      >
-                        <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                        收起
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-            <div className="grid grid-cols-2 gap-1.5">
-              <div className="min-w-0">
-                <label htmlFor="composer-node" className="mb-1 block text-[10px] text-muted-foreground">
-                  选择节点
-                </label>
-                <Select
-                  value={composer.nodeId || undefined}
-                  onValueChange={(v) => {
-                    const n = nodes.find((item) => item.id === v);
-                    const nextAgents = getAvailableAgents(n);
-                    const nextAgent = nextAgents.includes(composer.agent)
-                      ? composer.agent
-                      : (nextAgents[0] ?? composer.agent);
-                    const { model: nextModel, effort: nextEffort } =
-                      resolveInitialComposerModelAndEffort(n, nextAgent);
-                    setCustomModelMode(false);
-                    onPatchComposer({
-                      mode: "new",
-                      nodeId: v,
-                      workdir: n?.workspaces[0]?.path ?? "",
-                      agent: nextAgent,
-                      model: nextModel,
-                      effort: nextEffort
-                    });
-                  }}
-                >
-                  <SelectTrigger id="composer-node" aria-label="选择节点">
-                    <SelectValue placeholder="选择节点" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {nodes.map((n) => (
-                      <SelectItem key={n.id} value={n.id} data-testid={`composer-node-option-${n.id}`}>
-                        {n.id} ({n.status === "online" ? "在线" : n.status === "draining" ? "已排空" : "离线"})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="min-w-0">
-                <label htmlFor="composer-workdir" className="mb-1 block text-[10px] text-muted-foreground">
-                  工作目录
-                </label>
-                <Select
-                  value={composer.workdir || undefined}
-                  onValueChange={(v) => onPatchComposer({ mode: "new", workdir: v })}
-                >
-                  <SelectTrigger id="composer-workdir" aria-label="工作目录">
-                    <SelectValue placeholder={composer.workdir || "工作目录"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {workspaces.map((ws) => (
-                      <SelectItem key={ws.path} value={ws.path}>
-                        {ws.key}
-                      </SelectItem>
-                    ))}
-                    {composer.workdir && !workspaces.some((w) => w.path === composer.workdir) ? (
-                      <SelectItem value={composer.workdir}>{composer.workdir}</SelectItem>
-                    ) : null}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Mobile compact parameter toggle (< 640px) */}
-        <div className="mb-2 flex items-center justify-between gap-2 sm:hidden">
-          <span className="truncate font-mono text-[11px] text-muted-foreground">
-            {composer.agent} · {composer.model || catalog.defaultModel || "default"} ·{" "}
-            {composer.effort || effortState.defaultEffort || "auto"} ·{" "}
-            {NOTIFY_LABELS[composer.notifyTarget]}
-          </span>
-          <button
-            type="button"
-            data-testid="toggle-mobile-params"
-            aria-expanded={mobileParamsOpen}
-            onClick={() => setMobileParamsOpen((v) => !v)}
-            className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-[5px] border border-border bg-background/70 px-2.5 text-xs text-foreground cursor-pointer"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            {mobileParamsOpen ? "收起参数" : "参数"}
-          </button>
-        </div>
-
-        {/* Agent, Model, Effort & Notification Channel */}
-        <div
-          className={cn(
-            "mb-2 gap-1.5 sm:grid sm:grid-cols-4",
-            mobileParamsOpen ? "grid grid-cols-2" : "hidden"
-          )}
-        >
-          <div className="min-w-0">
-            <label htmlFor="composer-agent" className="mb-1 block text-[10px] text-muted-foreground">
-              Agent
-            </label>
-            <Select
-              disabled={isReplyMode}
-              value={composer.agent}
-              onValueChange={(v) => {
-                const nextAgent = v as AgentName;
-                const { model: nextModel, effort: nextEffort } =
-                  resolveInitialComposerModelAndEffort(targetNode, nextAgent);
-                setCustomModelMode(false);
-                onPatchComposer({
-                  agent: nextAgent,
-                  model: nextModel,
-                  effort: nextEffort
-                });
-              }}
-            >
-              <SelectTrigger id="composer-agent" aria-label="Agent" disabled={isReplyMode}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {agentOptions.map((a) => (
-                  <SelectItem key={a} value={a} data-testid={`composer-agent-option-${a}`}>
-                    {a}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="min-w-0">
-            <label
-              htmlFor={showCustomModelInput ? "composer-model-custom" : "composer-model"}
-              className="mb-1 block text-[10px] text-muted-foreground"
-            >
-              模型
-            </label>
-            {showCustomModelInput ? (
-              <div className="flex items-center gap-1">
-                <Input
-                  id="composer-model-custom"
-                  data-testid="composer-model-custom-input"
-                  value={composer.model}
-                  onChange={(e) => onPatchComposer({ model: e.target.value })}
-                  placeholder={catalog.defaultModel ? `默认: ${catalog.defaultModel}` : "输入模型 ID"}
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="font-mono"
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setCustomModelMode(false);
-                    onPatchComposer({ model: catalog.defaultModel || "" });
-                  }}
-                  className="min-h-11 sm:min-h-0 sm:h-8 shrink-0 px-2.5 text-xs sm:text-[11px]"
-                >
-                  列表
-                </Button>
-              </div>
-            ) : (
-              <Select
-                value={modelSelectValue}
-                onValueChange={(v) => {
-                  if (v === CUSTOM_OPTION_VALUE) {
-                    setCustomModelMode(true);
-                    return;
-                  }
-                  setCustomModelMode(false);
-                  const nextModel = v === DEFAULT_OPTION_VALUE ? "" : v;
-                  const nextEffState = resolveEffortState(targetNode, composer.agent, nextModel);
-                  let nextEffort = composer.effort;
-                  if (!nextEffState.supportsEffort) {
-                    nextEffort = "";
-                  } else if (nextEffort !== "" && !nextEffState.efforts.includes(nextEffort)) {
-                    nextEffort = nextEffState.defaultEffort || nextEffState.efforts[0] || "";
-                  }
-                  onPatchComposer({ model: nextModel, effort: nextEffort });
-                }}
-              >
-                <SelectTrigger id="composer-model" aria-label="模型">
-                  <SelectValue placeholder="跟随节点默认" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-model-option-default">
-                    {catalog.defaultModel ? `跟随默认 (${catalog.defaultModel})` : "跟随节点默认"}
-                  </SelectItem>
-                  {catalog.models.map((m) => (
-                    <SelectItem key={m.id} value={m.id} data-testid={`composer-model-option-${m.id}`}>
-                      {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                    </SelectItem>
-                  ))}
-                  {composer.model !== "" && !modelInCatalog ? (
-                    <SelectItem value={composer.model}>{composer.model}</SelectItem>
-                  ) : null}
-                  <SelectItem value={CUSTOM_OPTION_VALUE} data-testid="composer-model-option-custom">
-                    手动输入模型...
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            )}
-          </div>
-
-          <div className="min-w-0">
-            <label htmlFor="composer-effort" className="mb-1 block text-[10px] text-muted-foreground">
-              推理强度
-            </label>
-            <Select
-              disabled={!effortState.supportsEffort}
-              value={effortSelectValue}
-              onValueChange={(v) =>
-                onPatchComposer({
-                  effort: v === DEFAULT_OPTION_VALUE ? "" : (v as EffortLevel)
-                })
-              }
-            >
-              <SelectTrigger id="composer-effort" aria-label="推理强度" disabled={!effortState.supportsEffort}>
-                <SelectValue placeholder={!effortState.supportsEffort ? "无推理档位" : "默认 / 自动"} />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-effort-option-default">
-                  {!effortState.supportsEffort
-                    ? "当前模型无推理档位"
-                    : effortState.defaultEffort
-                      ? `跟随默认 (${effortState.defaultEffort})`
-                      : "默认 / 自动"}
-                </SelectItem>
-                {effortState.efforts.map((eff) => (
-                  <SelectItem key={eff} value={eff} data-testid={`composer-effort-option-${eff}`}>
-                    {eff}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="min-w-0">
-            <label htmlFor="composer-notify" className="mb-1 block text-[10px] text-muted-foreground">
-              通知通道
-            </label>
-            <Select
-              value={composer.notifyTarget}
-              onValueChange={(v) =>
-                onPatchComposer({ notifyTarget: v as ComposerDraft["notifyTarget"] })
-              }
-            >
-              <SelectTrigger id="composer-notify" aria-label="通知通道">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="none">不通知</SelectItem>
-                <SelectItem value="webhook">Bot Webhook</SelectItem>
-                <SelectItem value="grok">Grok</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        <label htmlFor="prompt-input" className="sr-only">
-          任务指令
-        </label>
-        <Textarea
-          id="prompt-input"
-          value={composer.prompt}
-          onChange={(e) => onPatchComposer({ prompt: e.target.value })}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={() => {
-            setComposing(false);
-            lastCompositionEndRef.current = Date.now();
-          }}
-          onKeyDown={handleKeyDown}
-          placeholder="输入任务指令（Enter 发送，Shift+Enter 换行）..."
-          className="min-h-[64px] sm:min-h-[68px]"
-        />
-
-        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-            <label className="inline-flex min-h-11 sm:min-h-0 items-center gap-1.5 cursor-pointer">
-              <Switch
-                checked={composer.sandbox}
-                onCheckedChange={(checked) => onPatchComposer({ sandbox: checked })}
-              />
-              <Shield className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-              <span>沙箱隔离</span>
-            </label>
-          </div>
-
-          <Button
-            type="submit"
-            disabled={submitting || !composer.prompt.trim()}
-            data-testid="submit-run-button"
-            className="min-h-11 sm:min-h-0 sm:h-8 px-4"
-          >
-            <Send className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-            {submitting ? "派发中..." : "发送指令"}
-          </Button>
-        </div>
-        </div>
-      </form>
+      <ConversationComposer
+        selectedThread={selectedThread}
+        hasThreadRuns={threadRuns.length > 0}
+      />
     </section>
   );
 }

@@ -22,13 +22,13 @@ import type {
   NativeEventNotifyStatus,
   NativeEventView,
   NodeRecord,
-  NodeStatus,
   NotificationDeliveryRecord,
   NotifyChannelRecord,
   NotifyChannelTestResponse,
   NotifyRouteRecord,
   PatchBoardTopicPayload,
   PatchDiscordAppPayload,
+  PatchNodePayload,
   PatchNotifyChannelPayload,
   PatchNotifyRoutePayload,
   PushConfigRecord,
@@ -45,6 +45,10 @@ import type {
   WebPushSubscriptionRecord
 } from "@/types";
 
+export const ACCESS_SESSION_EXPIRED_CODE = "ACCESS_SESSION_EXPIRED" as const;
+export const ACCESS_SESSION_EXPIRED_MESSAGE =
+  "Cloudflare Access 登录会话已过期，请刷新页面重新认证。";
+
 export class ApiClientError extends Error {
   readonly code: string;
   readonly status: number;
@@ -56,6 +60,70 @@ export class ApiClientError extends Error {
     this.code = code;
     this.next = next;
   }
+}
+
+export function isAccessSessionExpiredError(err: unknown): err is ApiClientError {
+  return err instanceof ApiClientError && err.code === ACCESS_SESSION_EXPIRED_CODE;
+}
+
+type ApiAuthErrorHandler = (err: ApiClientError) => void;
+let apiAuthErrorHandler: ApiAuthErrorHandler | null = null;
+
+export function setApiAuthErrorHandler(handler: ApiAuthErrorHandler | null): void {
+  apiAuthErrorHandler = handler;
+}
+
+function throwAccessSessionExpired(): never {
+  const err = new ApiClientError(
+    401,
+    ACCESS_SESSION_EXPIRED_CODE,
+    ACCESS_SESSION_EXPIRED_MESSAGE
+  );
+  apiAuthErrorHandler?.(err);
+  throw err;
+}
+
+function isJsonContentType(contentType: string): boolean {
+  return /\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/i.test(contentType);
+}
+
+function resolveExpectedOrigin(path: string): string | null {
+  if (/^https?:\/\//i.test(path)) {
+    try {
+      return new URL(path).origin;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.location?.origin === "string" && window.location.origin) {
+    return window.location.origin;
+  }
+  return null;
+}
+
+function isAccessRedirectResponse(res: Response, path: string): boolean {
+  if (res.type === "opaqueredirect") {
+    return true;
+  }
+  if (!res.url) {
+    return false;
+  }
+  const expectedOrigin = resolveExpectedOrigin(path);
+  try {
+    const finalUrl = new URL(res.url, expectedOrigin ?? undefined);
+    if (
+      finalUrl.pathname.startsWith("/cdn-cgi/access/") ||
+      finalUrl.hostname.endsWith(".cloudflareaccess.com")
+    ) {
+      return true;
+    }
+    if (res.redirected && expectedOrigin !== null && finalUrl.origin !== expectedOrigin) {
+      return true;
+    }
+  } catch {
+    return Boolean(res.redirected);
+  }
+  return false;
 }
 
 function authHeaders(token: string, extra?: Record<string, string>): HeadersInit {
@@ -76,9 +144,48 @@ async function requestJson<T>(path: string, token: string, init: RequestInit = {
     )
   });
 
-  const data = (await res.json().catch(() => null)) as
+  if (isAccessRedirectResponse(res, path)) {
+    throwAccessSessionExpired();
+  }
+
+  if (res.status === 204) {
+    return {} as T;
+  }
+
+  const contentType = (res.headers.get("content-type") ?? "").trim();
+  const hasJsonContentType = isJsonContentType(contentType);
+
+  if (res.ok && contentType !== "" && !hasJsonContentType) {
+    throwAccessSessionExpired();
+  }
+
+  if (!res.ok && (res.status === 401 || res.status === 403) && contentType !== "" && !hasJsonContentType) {
+    throwAccessSessionExpired();
+  }
+
+  let data:
     | ({ ok?: boolean; error?: { code?: string; message?: string; next?: string[] } } & T)
-    | null;
+    | null = null;
+
+  if (hasJsonContentType || contentType === "") {
+    try {
+      data = (await res.json()) as
+        | ({ ok?: boolean; error?: { code?: string; message?: string; next?: string[] } } & T)
+        | null;
+    } catch {
+      if (res.ok) {
+        if (contentType === "") {
+          throwAccessSessionExpired();
+        }
+        throw new ApiClientError(
+          res.status,
+          "INVALID_JSON_RESPONSE",
+          "服务器返回了无效的 JSON 响应。"
+        );
+      }
+      data = null;
+    }
+  }
 
   if (!res.ok) {
     const next = Array.isArray(data?.error?.next)
@@ -106,17 +213,7 @@ export const apiClient = {
     return requestJson<{ ok: true; nodes: NodeRecord[] }>("/api/v1/nodes", token);
   },
 
-  patchNode(
-    token: string,
-    nodeId: string,
-    patch: {
-      display_name?: string;
-      status?: NodeStatus;
-      max_concurrency?: number;
-      default_notify_key_id?: string | null;
-      default_notify_events?: PushEventFilterKey[];
-    }
-  ) {
+  patchNode(token: string, nodeId: string, patch: PatchNodePayload) {
     return requestJson<{ ok: true; node: NodeRecord }>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, token, {
       method: "PATCH",
       body: JSON.stringify(patch)

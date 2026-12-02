@@ -1,3 +1,4 @@
+import { DEFAULT_PUSH_EVENT_FILTER } from "@ahub/contracts";
 import { apiClient } from "@/lib/api-client";
 import type {
   NativeEventKind,
@@ -7,19 +8,7 @@ import type {
   WebPushSubscriptionRecord
 } from "@/types";
 
-export const DEFAULT_PUSH_EVENT_FILTER: PushEventFilterKey[] = [
-  "run_needs_approval",
-  "run_failed",
-  "native_interaction_needed",
-  "board_question_opened"
-];
-
-export const DEFAULT_NODE_NOTIFY_EVENTS: PushEventFilterKey[] = [
-  "run_needs_approval",
-  "run_failed",
-  "run_done",
-  "run_cancelled"
-];
+export { DEFAULT_PUSH_EVENT_FILTER };
 
 export const PUSH_EVENT_FILTER_OPTIONS: Array<{
   key: PushEventFilterKey;
@@ -108,7 +97,11 @@ export function initBrowserNotifyCoordinator(): void {
   ensureBroadcastChannel();
 }
 
-if (typeof window !== "undefined" && typeof BroadcastChannel === "function") {
+if (
+  typeof window !== "undefined" &&
+  typeof document !== "undefined" &&
+  typeof BroadcastChannel === "function"
+) {
   ensureBroadcastChannel();
 }
 
@@ -358,7 +351,7 @@ export async function enableDeviceWebPush(opts: {
     label: opts.label.trim() || suggestDeviceLabel(),
     subscription: cleanSub,
     node_filter: opts.nodeFilter,
-    event_filter: opts.eventFilter.length > 0 ? opts.eventFilter : DEFAULT_PUSH_EVENT_FILTER
+    event_filter: opts.eventFilter.length > 0 ? opts.eventFilter : [...DEFAULT_PUSH_EVENT_FILTER]
   });
 
   return {

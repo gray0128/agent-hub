@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, CheckCircle2, RefreshCw, Send, Trash2 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,51 +22,55 @@ import {
   suggestDeviceLabel
 } from "@/lib/browser-notify";
 import { cn, formatShortTime } from "@/lib/utils";
+import { useFleetStore } from "@/stores/fleet-store";
+import { useNativeActivityStore } from "@/stores/native-activity-store";
+import { type NotifyDialogTab, useWorkbenchStore } from "@/stores/workbench-store";
 import type {
   ApiKeyRecord,
   DiscordAppRecord,
-  NodeRecord,
   NotifyChannelRecord,
   NotifyRouteRecord,
-  PushConfigRecord,
   PushEventFilterKey,
   PushSubscriptionTestResponse,
   WebPushSubscriptionRecord
 } from "@/types";
-import { ExternalChannelsPanel } from "./ExternalChannelsPanel";
-import { NotifyRoutesPanel } from "./NotifyRoutesPanel";
 
-export type NotifyDialogTab = "webpush" | "channels" | "routes";
+import {
+  ExternalChannelsPanelLazy,
+  NotifyRoutesPanelLazy
+} from "@/lib/lazy-views";
 
-export interface BrowserNotifyDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  initialTab?: NotifyDialogTab;
-  token: string;
-  nodes: NodeRecord[];
-  pushConfig: PushConfigRecord | null;
-  subscriptions: WebPushSubscriptionRecord[];
-  localEndpointSha256Prefix: string | null;
-  inPageFallbackEnabled: boolean;
-  onToggleInPageFallback: (enabled: boolean) => void;
-  onSubscriptionsChange: (subs: WebPushSubscriptionRecord[]) => void;
-  onLocalEndpointChange: (prefix: string | null) => void;
-}
+export type { NotifyDialogTab };
 
-export function BrowserNotifyDialog({
-  open,
-  onOpenChange,
-  initialTab = "webpush",
-  token,
-  nodes,
-  pushConfig,
-  subscriptions,
-  localEndpointSha256Prefix,
-  inPageFallbackEnabled,
-  onToggleInPageFallback,
-  onSubscriptionsChange,
-  onLocalEndpointChange
-}: BrowserNotifyDialogProps) {
+export function BrowserNotifyDialog() {
+  const { open, onOpenChange, initialTab, token } = useWorkbenchStore(
+    useShallow((s) => ({
+      open: s.browserNotifyOpen,
+      onOpenChange: s.setBrowserNotifyOpen,
+      initialTab: s.notifyDialogTab,
+      token: s.token
+    }))
+  );
+  const nodes = useFleetStore((s) => s.nodes);
+  const {
+    pushConfig,
+    subscriptions,
+    localEndpointSha256Prefix,
+    inPageFallbackEnabled,
+    onToggleInPageFallback,
+    onSubscriptionsChange,
+    onLocalEndpointChange
+  } = useNativeActivityStore(
+    useShallow((s) => ({
+      pushConfig: s.pushConfig,
+      subscriptions: s.subscriptions,
+      localEndpointSha256Prefix: s.localEndpointShaPrefix,
+      inPageFallbackEnabled: s.inPageFallbackEnabled,
+      onToggleInPageFallback: s.setInPageFallbackEnabled,
+      onSubscriptionsChange: s.setSubscriptions,
+      onLocalEndpointChange: s.setLocalEndpointShaPrefix
+    }))
+  );
   const [activeTab, setActiveTab] = useState<NotifyDialogTab>(initialTab);
   const [deviceLabel, setDeviceLabel] = useState(() => suggestDeviceLabel());
   const [nodeFilter, setNodeFilter] = useState<string[]>([]);
@@ -125,6 +130,8 @@ export function BrowserNotifyDialog({
 
   useEffect(() => {
     if (!open) return;
+    void ExternalChannelsPanelLazy.preload().catch(() => {});
+    void NotifyRoutesPanelLazy.preload().catch(() => {});
     setActiveTab(initialTab);
     setErrorMsg(null);
     void apiClient
@@ -620,40 +627,58 @@ export function BrowserNotifyDialog({
           </TabsContent>
 
           <TabsContent value="channels" className="pt-1">
-            <ExternalChannelsPanel
-              token={token}
-              channels={channels}
-              discordApps={discordApps}
-              loading={channelsLoading}
-              onChannelsChange={setChannels}
-              onRefresh={() => {
-                void refreshChannels();
-              }}
-              onChannelMutated={() => {
-                void refreshRoutesAndKeys();
-              }}
-            />
+            <Suspense
+              fallback={
+                <div className="min-h-[120px] py-6 text-center text-xs text-muted-foreground">
+                  外部渠道加载中...
+                </div>
+              }
+            >
+              <ExternalChannelsPanelLazy
+                token={token}
+                channels={channels}
+                discordApps={discordApps}
+                loading={channelsLoading}
+                onChannelsChange={setChannels}
+                onRefresh={() => {
+                  void refreshChannels();
+                }}
+                onChannelMutated={() => {
+                  void refreshRoutesAndKeys();
+                }}
+              />
+            </Suspense>
           </TabsContent>
 
           <TabsContent value="routes" className="pt-1">
-            <NotifyRoutesPanel
-              token={token}
-              nodes={nodes}
-              channels={channels}
-              discordApps={discordApps}
-              apiKeys={apiKeys}
-              routes={routes}
-              loading={routesLoading}
-              onRoutesChange={setRoutes}
-              onRefresh={() => {
-                void refreshChannels();
-                void refreshRoutesAndKeys();
-              }}
-              onGoToChannels={() => setActiveTab("channels")}
-            />
+            <Suspense
+              fallback={
+                <div className="min-h-[120px] py-6 text-center text-xs text-muted-foreground">
+                  路由规则加载中...
+                </div>
+              }
+            >
+              <NotifyRoutesPanelLazy
+                token={token}
+                nodes={nodes}
+                channels={channels}
+                discordApps={discordApps}
+                apiKeys={apiKeys}
+                routes={routes}
+                loading={routesLoading}
+                onRoutesChange={setRoutes}
+                onRefresh={() => {
+                  void refreshChannels();
+                  void refreshRoutesAndKeys();
+                }}
+                onGoToChannels={() => setActiveTab("channels")}
+              />
+            </Suspense>
           </TabsContent>
         </Tabs>
       </DialogContent>
     </Dialog>
   );
 }
+
+export default BrowserNotifyDialog;

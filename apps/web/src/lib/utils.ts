@@ -1,6 +1,14 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
-import type { RunBlockedReason, RunEventItem, RunRecord } from "@/types";
+import type {
+  AgentName,
+  AgentProtocol,
+  NativeEventView,
+  NodeRecord,
+  RunBlockedReason,
+  RunEventItem,
+  RunRecord
+} from "@/types";
 
 export const AUTO_FULL_OUTPUT_MAX_BYTES = 128 * 1024;
 
@@ -45,191 +53,79 @@ export function formatShortDateTime(iso?: string | null): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function splitModelAndEffort(rawModel: string, rawEffort: string): { model: string; effort: string } {
-  let model = rawModel.trim();
-  let effort = rawEffort.trim();
-  const atIdx = model.lastIndexOf("@");
-  if (atIdx > 0 && atIdx < model.length - 1) {
-    if (!effort) {
-      effort = model.slice(atIdx + 1).trim();
-    }
-    model = model.slice(0, atIdx).trim();
-  }
-  return { model, effort };
-}
-
-const AGY_EFFORT_SUFFIXES = ["-xhigh", "-medium", "-low", "-high", "-max"];
-
-function splitAgyEffortSuffix(modelId: string): {
-  stem: string;
-  effort: string;
-  hasSuffix: boolean;
-} {
-  const trimmed = modelId.trim();
-  const lower = trimmed.toLowerCase();
-  if (!trimmed || lower.includes("orchestrator")) {
-    return { stem: trimmed, effort: "", hasSuffix: false };
-  }
-  for (const suf of AGY_EFFORT_SUFFIXES) {
-    if (lower.endsWith(suf) && trimmed.length > suf.length) {
-      return {
-        stem: trimmed.slice(0, trimmed.length - suf.length),
-        effort: suf.slice(1),
-        hasSuffix: true
-      };
-    }
-  }
-  return { stem: trimmed, effort: "", hasSuffix: false };
-}
-
-function resolveKnownAgyFamily(raw: string): { base: string; supportsXHigh: boolean } | null {
-  switch (raw.trim().toLowerCase()) {
-    case "carbon":
-    case "gemini-4-carbon":
-      return { base: "gemini-4-carbon", supportsXHigh: false };
-    case "argon":
-    case "gemini-4-argon":
-      return { base: "gemini-4-argon", supportsXHigh: false };
-    case "hydrogen":
-    case "gemini-4-hydrogen":
-      return { base: "gemini-4-hydrogen", supportsXHigh: true };
-    case "flash":
-    case "gemini-3.8-flash":
-      return { base: "gemini-3.8-flash", supportsXHigh: false };
-    case "opus":
-    case "claude-opus-5-5":
-      return { base: "claude-opus-5-5", supportsXHigh: false };
-    case "sonnet":
-    case "claude-sonnet-5-5":
-      return { base: "claude-sonnet-5-5", supportsXHigh: false };
-    default:
-      return null;
-  }
-}
-
-function expandAgyModel(modelAlias: string, effort: string): { model: string; effort: string } {
-  const { model, effort: eff } = splitModelAndEffort(modelAlias, effort);
-  if (!model) return { model: "", effort: eff };
-  if (model.toLowerCase().includes("orchestrator")) {
-    return { model, effort: "" };
-  }
-
-  const known = resolveKnownAgyFamily(model);
-  if (known) {
-    const suffixEffort = eff && eff !== "auto" ? eff : "high";
-    const mappedSuffix =
-      !known.supportsXHigh && (suffixEffort === "xhigh" || suffixEffort === "max")
-        ? "high"
-        : suffixEffort;
-    return { model: `${known.base}-${mappedSuffix}`, effort: eff };
-  }
-
-  const split = splitAgyEffortSuffix(model);
-  if (split.hasSuffix) {
-    if (!eff || eff === "auto") return { model, effort: eff };
-    const stemKnown = resolveKnownAgyFamily(split.stem);
-    const mappedSuffix =
-      stemKnown && !stemKnown.supportsXHigh && (eff === "xhigh" || eff === "max") ? "high" : eff;
-    return { model: `${split.stem}-${mappedSuffix}`, effort: eff };
-  }
-
-  if (eff && eff !== "off" && eff !== "auto") {
-    return { model: `${model}-${eff}`, effort: eff };
-  }
-  return { model, effort: eff };
-}
-
 export function shellQuote(value: string): string {
   if (value === "") return "''";
   if (/^[a-zA-Z0-9._/:=@+-]+$/.test(value)) return value;
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function compactPromptInline(prompt: string, maxLen = 72): string {
-  const oneLine = prompt.replace(/\s+/g, " ").trim();
-  if (!oneLine) return "<prompt>";
-  if (oneLine.length <= maxLen) return oneLine;
-  return `${oneLine.slice(0, maxLen)}...`;
+export function buildNativeResumeCommand(
+  ev: Pick<NativeEventView, "agent" | "native_session_id" | "workdir">
+): { command: string; supportsSessionFlag: boolean } {
+  const sid = ev.native_session_id.trim();
+  const dir = ev.workdir.trim();
+  const prefix = dir ? `cd -- ${shellQuote(dir)} && ` : "";
+  const safeAgent = shellQuote(ev.agent);
+  if (!sid) {
+    return { command: `${prefix}${safeAgent}`, supportsSessionFlag: false };
+  }
+  switch (ev.agent) {
+    case "claude":
+      return { command: `${prefix}claude --resume ${shellQuote(sid)}`, supportsSessionFlag: true };
+    case "agy":
+      return {
+        command: `${prefix}agy --conversation ${shellQuote(sid)}`,
+        supportsSessionFlag: true
+      };
+    case "codex":
+      return { command: `${prefix}codex resume ${shellQuote(sid)}`, supportsSessionFlag: true };
+    case "pi":
+      return { command: `${prefix}pi --session ${shellQuote(sid)}`, supportsSessionFlag: true };
+    case "omp":
+      return { command: `${prefix}omp --resume=${shellQuote(sid)}`, supportsSessionFlag: true };
+    case "grok":
+      return { command: `${prefix}grok`, supportsSessionFlag: false };
+    default:
+      return { command: `${prefix}${safeAgent}`, supportsSessionFlag: false };
+  }
 }
 
-export function buildRunCliPreview(
+export interface RunExecutionMetadata {
+  nodeId: string;
+  agent: AgentName;
+  protocol?: AgentProtocol;
+  requestedModel: string;
+  resolvedModel: string;
+  requestedEffort: string;
+  resolvedEffort: string;
+  sandbox: boolean;
+  timeoutSec: number;
+  notifyStatus: RunRecord["notify_status"];
+  workdir: string;
+  nativeSessionId: string;
+}
+
+export function buildRunExecutionMetadata(
   run: RunRecord,
-  fallbackSessionId?: string | null
-): { shortText: string; fullCommand: string } {
-  const rawModel = run.model || run.resolved_model || "";
-  const rawEffort = run.effort || run.resolved_effort || "";
-  const { model, effort } = splitModelAndEffort(rawModel, rawEffort);
-  const nativeSession = (run.native_session_id || fallbackSessionId || "").trim();
-  const promptFull = (run.prompt || "").trim() || "<prompt>";
-  const promptShort = compactPromptInline(promptFull, 60);
-
-  const buildParts = (promptText: string): string => {
-    const args: string[] = [run.agent];
-    switch (run.agent) {
-      case "agy": {
-        const expanded = expandAgyModel(model || "gemini-4-hydrogen-high", effort);
-        args.push("--output-format", "json");
-        args.push(run.sandbox ? "--sandbox" : "--dangerously-skip-permissions");
-        if (expanded.model) args.push("--model", expanded.model);
-        if (expanded.effort && expanded.effort !== "auto") args.push("--effort", expanded.effort);
-        if (run.timeout_sec > 0) args.push("--print-timeout", `${run.timeout_sec}s`);
-        if (nativeSession) args.push("--conversation", nativeSession);
-        args.push(`-p=${promptText}`);
-        break;
-      }
-      case "pi":
-        args.push("--mode", "json", "-p");
-        if (!run.sandbox) args.push("--approve");
-        if (model) args.push("--model", model);
-        if (effort && effort !== "auto") args.push("--thinking", effort);
-        if (nativeSession) args.push("--session", nativeSession);
-        args.push(promptText);
-        break;
-      case "omp":
-        args.push("--mode=json", "-p", "--auto-approve");
-        if (run.timeout_sec > 0) args.push(`--max-time=${run.timeout_sec}`);
-        if (model) args.push(`--model=${model}`);
-        if (effort && effort !== "auto") args.push(`--thinking=${effort}`);
-        if (nativeSession) args.push(`--resume=${nativeSession}`);
-        args.push(promptText);
-        break;
-      case "codex":
-        if (nativeSession) {
-          args.push("exec", "resume", "--json");
-          if (model) args.push("-m", model);
-          if (effort && effort !== "auto") args.push("-c", `model_reasoning_effort="${effort}"`);
-          args.push(nativeSession, "-");
-        } else {
-          args.push("exec", "--json");
-          if (model) args.push("-m", model);
-          if (effort && effort !== "auto") args.push("-c", `model_reasoning_effort="${effort}"`);
-          if (run.sandbox) {
-            args.push("-s", "workspace-write");
-          } else {
-            args.push("--dangerously-bypass-approvals-and-sandbox");
-          }
-          args.push("-");
-        }
-        break;
-      case "claude":
-        args.push("-p", "--output-format", "json");
-        if (!run.sandbox) args.push("--dangerously-skip-permissions");
-        if (model) args.push("--model", model);
-        if (effort && effort !== "auto" && effort !== "off") args.push("--effort", effort);
-        if (nativeSession) args.push("--session-id", nativeSession);
-        args.push(promptText);
-        break;
-    }
-
-    const quoted = args.map(shellQuote).join(" ");
-    const execLine =
-      run.agent === "codex" ? `printf '%s' ${shellQuote(promptText)} | ${quoted}` : quoted;
-    return run.workdir ? `cd ${shellQuote(run.workdir)} && ${execLine}` : execLine;
-  };
-
+  fallbackSessionId?: string | null,
+  node?: NodeRecord | null
+): RunExecutionMetadata {
+  const capProto = node?.capabilities?.agents?.[run.agent]?.protocol;
+  const protocol: AgentProtocol | undefined =
+    capProto === "acp" || capProto === "cli" ? capProto : undefined;
   return {
-    shortText: buildParts(promptShort),
-    fullCommand: buildParts(promptFull)
+    nodeId: run.node_id,
+    agent: run.agent,
+    ...(protocol ? { protocol } : {}),
+    requestedModel: (run.model || "").trim(),
+    resolvedModel: (run.resolved_model || "").trim(),
+    requestedEffort: (run.effort || "").trim(),
+    resolvedEffort: (run.resolved_effort || "").trim(),
+    sandbox: run.sandbox,
+    timeoutSec: run.timeout_sec,
+    notifyStatus: run.notify_status,
+    workdir: (run.workdir || "").trim(),
+    nativeSessionId: (run.native_session_id || fallbackSessionId || "").trim()
   };
 }
 

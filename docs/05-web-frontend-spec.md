@@ -15,13 +15,13 @@
 
 | 职责 | 唯一允许引入 | 组件源码与路径要求 | 明确禁止引入 |
 | --- | --- | --- | --- |
-| **UI 组件体系** | `shadcn/ui` **Nova** 预设（底层 `@radix-ui/*` + `class-variance-authority` + `clsx` + `tailwind-merge`） | `apps/web/components.json` 固定 `"style": "radix-nova"`、`"rsc": false`、`"iconLibrary": "lucide"`、`"baseColor": "zinc"`；全部组件源码生成至 `apps/web/src/components/ui/` | `@mui/*`、`antd`、`@chakra-ui/*`、`@mantine/*`、`daisyui` |
+| **UI 组件体系** | `shadcn/ui` **Nova** 预设（底层按需引入 `@radix-ui/react-dialog`、`react-dropdown-menu`、`react-select`、`react-slot`、`react-switch`、`react-tabs`、`react-tooltip` + `class-variance-authority` + `clsx` + `tailwind-merge`；已移除零引用的 `@radix-ui/react-scroll-area` 与 `@radix-ui/react-separator`） | `apps/web/components.json` 固定 `"style": "radix-nova"`、`"rsc": false`、`"iconLibrary": "lucide"`、`"baseColor": "zinc"`；全部组件源码生成至 `apps/web/src/components/ui/` | `@mui/*`、`antd`、`@chakra-ui/*`、`@mantine/*`、`daisyui` |
 | **图标体系** | `lucide-react` | 按需具名导入，统一线宽 `strokeWidth={1.75}` | `@radix-ui/react-icons`、`@heroicons/*`、`react-icons`、`@tabler/icons-react` |
-| **动效引擎** | `motion` | 统一从 `"motion/react"` 导入 `motion`、`AnimatePresence`、`MotionConfig` | `framer-motion`（旧包名）、`gsap`、`react-spring`、`@formkit/auto-animate` |
+| **动效与减动** | 原生 CSS 合成属性过渡 + `@media (prefers-reduced-motion: reduce)`（已在 Wave 4 退役仅作 `<MotionConfig>` 空壳的 `motion` 依赖，零 JS 动效运行时开销） | 仅允许显式过渡合成属性（如 `transition-[color,background-color,border-color]`）；禁止 `transition: all` | `framer-motion`、`gsap`、`react-spring`、`@formkit/auto-animate` |
 | **分栏布局** | `react-resizable-panels`（v4） | 用于桌面端三栏控制台布局与尺寸持久化 | `allotment`、`react-split`、手写 `mousedown` 拖拽分割条 |
-| **拖拽交互** | `@dnd-kit/core`、`@dnd-kit/sortable`、`@dnd-kit/utilities`、`@dnd-kit/modifiers` | 用于执行台既有三处受控列表/队列编排，以及协同板 4 列看板同列重排与跨列流转（消费 `POST /api/v1/board/topics/reorder`，仅单频道选中态启用拖拽） | `react-beautiful-dnd`、`@hello-pangea/dnd`、`react-dnd`、`sortablejs` |
-| **状态管理** | `zustand` | 拆分 `fleet`、`task`、`workbench`、`native-activity`、`board` 五个 Store；浏览器推送协调器 `apps/web/src/lib/browser-notify.ts` 与 `public/sw.js` 仅使用浏览器原生 Push / Notification / `navigator.locks` / `BroadcastChannel` API，**零新增第三方依赖** | `redux`、`@reduxjs/toolkit`、`jotai`、`recoil`、`mobx`、`valtio` |
-| **Markdown 与代码** | `react-markdown` + `remark-gfm` | 渲染任务输出 `output_md` 与行内代码 | 不引入重型富文本编辑器 |
+| **拖拽交互** | `@dnd-kit/core`、`@dnd-kit/sortable`、`@dnd-kit/utilities`（已移除零引用的 `@dnd-kit/modifiers`） | 用于执行台既有三处受控列表/队列编排，以及协同板 4 列看板同列重排与跨列流转（消费 `POST /api/v1/board/topics/reorder`，仅单频道选中态启用拖拽） | `react-beautiful-dnd`、`@hello-pangea/dnd`、`react-dnd`、`sortablejs` |
+| **状态管理** | `zustand`（含 `zustand/react/shallow`） | 拆分 `fleet`、`task`、`workbench`、`native-activity`、`board` 五个 Store，由各面板细粒度直订自身切片；浏览器推送协调器 `apps/web/src/lib/browser-notify.ts` 与 `public/sw.js` 仅使用浏览器原生 Push / Notification / `navigator.locks` / `BroadcastChannel` API，**零新增第三方依赖** | `redux`、`@reduxjs/toolkit`、`jotai`、`recoil`、`mobx`、`valtio` |
+| **Markdown 与代码** | `react-markdown` + `remark-gfm` | 统一经 `MarkdownContent.tsx`（`React.memo` + 模块级稳定插件/组件表）渲染任务输出 `output_md`、协同板消息、原生活动摘要与行内代码，避免无关状态更新触发全量重解析 | 不引入重型富文本编辑器 |
 
 ## 2. 视觉语言与设计工程细节（`radix-nova` 控制台美学）
 
@@ -53,13 +53,10 @@
 - **移动端触控与零溢出约束**：`<head>` 须声明 `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />`；在 `:root` 中定义 `--safe-top`/`--safe-right`/`--safe-bottom`/`--safe-left`（绑定 `env(safe-area-inset-*, 0px)`），供顶栏、底栏、左右抽屉与居中弹窗避让刘海屏与底部手势条。移动端（`< 640px`）所有 `Input` 与 `Textarea` 表单控件计算字号须保持 `>= 16px`（`text-base sm:text-xs`），防止 iOS Safari / Standalone PWA 聚焦时强制放大视口；节点 ID、目录、Token、模型 ID、Webhook URL 与搜索框等标识符输入字段须显式关闭自动纠错与首字母大写（`autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false}`）。在 `< 768px`（含 `360×780`、`390×844` 视口）下，顶栏、抽屉标签页与筛选/操作按钮均须保持 `>= 44×44px` 触控热区（如 `min-h-11` / `h-11 w-11`），进入待决问答或含 `open` 提问的协同主题详情时，选项按钮与回复提交栏**吸底固定在 `--safe-bottom` 安全区**，页面横向与纵向溢出始终为 `0`（`document.documentElement.scrollWidth <= document.documentElement.clientWidth`）。
 - **标题与正文折行**：标题设置 `text-wrap: balance`，长段提示文案设置 `text-wrap: pretty`。节点 ID、工作区路径、`run_id`、模型名称与事件日志流统一使用等宽字体（`font-mono`）。Markdown 表格须包裹于可键盘聚焦的局部横向滚动容器（`.ahub-table-scroll`，`role="region"`、`tabIndex={0}`、`aria-label="数据表格"`），确保多列表格在窄屏不被挤压成单字竖排且不撑宽页面。
 - **同心圆角法则**：所有嵌套容器遵循 `outer_radius = inner_radius + padding`（例如外框 `rounded-lg` `8px` 配 `p-1` `4px` 时，内按钮用 `rounded-sm` `4px`）。
-- **克制的 `motion/react` 动效**：
-  - 根应用包裹 `<MotionConfig reducedMotion="user">`。
-  - 列表或视图切换的 `<AnimatePresence initial={false}>` 禁止在首屏初次加载时播放入场动画。
-  - 所有弹簧过渡统一使用零回弹参数 `transition={{ type: "spring", duration: 0.25, bounce: 0 }}`。
-  - 主要按钮按压微反馈固定为 `whileTap={{ scale: 0.96 }}`（禁止低于 `0.95`）。
-  - 状态图标切换（如复制成功、状态变化）采用 `opacity: 0 -> 1`、`scale: 0.25 -> 1`、`filter: blur(4px) -> blur(0px)` 交叠过渡。
-  - **禁用 CSS `transition: all`**，所有样式过渡必须明确指定属性（如 `transition-[color,background-color,border-color]`）。
+- **克制的原生 CSS 动效与减动支持**：
+  - `apps/web/src/index.css` 通过原生 `@media (prefers-reduced-motion: reduce)` 统一收敛动画时长，不再引入仅作 `<MotionConfig>` 空壳的 `motion` 运行时。
+  - **禁用 CSS `transition: all`**，所有样式过渡必须明确指定具体合成属性（如 `transition-[color,background-color,border-color]` 或 `transition-colors`）。
+  - 交互微反馈与列表切换保持 `CLS == 0`，所有懒加载视图与抽屉的 `<Suspense>` 占位容器固定占满外层容器尺寸（`h-full w-full`），防止异步拆包加载时引发视口跳动。
 
 ## 3. 三工作区 Board-First 信息架构与移动端降级
 
@@ -133,18 +130,20 @@
      - 「`节点`」（`data-testid="fleet-tab-nodes"`，保留既有选择器）：全高展示机群节点列表（在线状态、`active_runs_count / max_concurrency`、可用 Agent 徽标与工作目录数），顶部提供集群目录汇总及一键全部收起/展开开关；每个节点均支持独立收起/展开其下的工作目录列表（点击目录切换为新建会话目标目录，或直接拖拽工作目录至中栏派发台）。
 2. **中栏：`ConversationPane`（受控对话台）与 `NativeActivityPane`（原生活动详情流）**
    - **受控会话态（`ConversationPane`）**：顶部栏展示当前 `Thread` 绑定的 `node_id`、`project_key`、`agent`、`native_session_id` 短 ID；若当前选中的 `Run` 存在父任务或子任务，显示可点击切换的血统面包屑及「级联取消整棵树」按钮。
-   - 中间消息流按时间正序排列该 `Thread` 下的所有 `Run`：展示经控制面脱敏与截断的 Prompt 预览（`<= 1200` 字符；绝不展示未脱敏凭据）、实际命中模型与思考强度、独立计时耗时、Slice 3 紧凑 `labels` 标签芯片（`font-mono` 展示 `key=value`，上限 `16` 个，`1px` 细边框、严禁卡片套卡片与装饰性 emoji，支持点击按 `?label=k=v` 筛选）与正文输出。当 `run.result !== null && run.result !== undefined` 时，以 `1px` 分割边界渲染轻量「结构化结果（`result`）」JSON 视图（格式化 `<pre>` + 一键复制按钮，`tabular-nums` 字节/项数指标，禁用 `transition-all` 与 Card-in-Card）；当 `run.error_code === "RESULT_SCHEMA_MISMATCH"` 时，在任务失败横幅显式标示 `RESULT_SCHEMA_MISMATCH` 与校验失败原因，并**强制保留下方 `output_md` / `output_preview` 完整可见**供人工排查。当 `status === 'waiting'` 时，展示 `blocked_reason` 语义提示、定时执行时间 `scheduled_at`（`tabular-nums`）、前置依赖 `depends_on_run_ids`（点击可跳转聚焦对应上游 `Run`）、`plan_id`/`plan_key` 与取消按钮；当存在 `actor_profile` 或绑定 `board_topic_id` 时展示归属徽标与跳转「`协同板`」入口；对 `failed` 或 `cancelled` 任务提供「重试任务」按钮（调用 `POST /api/v1/runs/:id/retry` 并定位到新建替代 `Run`，保持原终态记录只读）。其中常规体量输出（`output_bytes <= 128 KB`）自动水合完整 `output_md` 从头渲染，并在前端对超长正文（`> 4000` 字符或 `> 60` 行）默认折叠高度，支持一键「展开全文 / 收起长输出」与完整复制；超大输出（`> 128 KB`）先自动水合 `16 KB` 尾部预览，并在正文上方展示显式截断提示条与「加载完整输出」按钮按需拉取全文；在正文尚未水合就绪时显式标注加载态与「末行摘要：」，禁止将单行 `summary` 冒充完整输出。当 `status === 'needs_approval'` 时在顶部渲染高对比度琥珀色操作条，提供一键打开 `remote_control_url` 审批按钮与「标记已放行」按钮（调用 `POST /api/v1/runs/:id/resolve` 解除工作目录租约并流转为 `done`）。
-   - 底部「多机任务派发台（Composer）」：选择已有 `Thread` 时锁定物理绑定的 `node_id`、`workdir` 与 `agent`（同时提供「切换至新建会话」开关）；新建会话与续聊参数均基于所选节点实时上报的 `node.capabilities.agents` 驱动「`node` -> `agent` -> `model` -> `effort`」四级联动：仅展示目标节点已启用且可用的 Agent；模型列表来自所选 Agent 的实时目录 `models[]`，同时支持「跟随节点默认」及在离线或目录未知时手动输入模型 ID（当所选 Agent 为 `agy` 且节点尚未返回显式默认模型或处于离线/兜底态时，派发台默认对齐 `gemini-4-hydrogen` 与 `high`）；推理强度依据当前模型声明的 `efforts[]` 过滤展示（含 `ultra`、`auto` 等节点档位），对于 `efforts` 为空的独立模型（如 `gemini-pro-orchestrator`）自动禁用强度选择并将 `effort` 置空；支持 `⌘Enter` / `Ctrl+Enter` 提交与草稿本地自动保存。
+   - 中间消息流按时间正序排列该 `Thread` 下的所有 `Run`：展示经控制面脱敏与截断的 Prompt 预览（`<= 1200` 字符；绝不展示未脱敏凭据）、**中性结构化运行元数据**（`agent`、若节点能力声明则附带 `protocol`（`cli` / `acp`）、请求与实际命中模型/思考强度 `model` / `resolved_model` / `effort` / `resolved_effort`、沙箱开关、超时上限、工作区与会话短 ID；**彻底移除前端拼装本地命令行预览 `buildRunCliPreview`**，避免前端猜测并漂移于 Go `runner.Driver` 的 `CLIDriver` / `stdin` / `ACPDriver` 真实调用方式）、独立计时耗时、Slice 3 紧凑 `labels` 标签芯片（`font-mono` 展示 `key=value`，上限 `16` 个，`1px` 细边框、严禁卡片套卡片与装饰性 emoji，支持点击按 `?label=k=v` 筛选）与正文输出。当 `run.result !== null && run.result !== undefined` 时，以 `1px` 分割边界渲染轻量「结构化结果（`result`）」JSON 视图（格式化 `<pre>` + 一键复制按钮，`tabular-nums` 字节/项数指标，禁用 `transition-all` 与 Card-in-Card）；当 `run.error_code === "RESULT_SCHEMA_MISMATCH"` 时，在任务失败横幅显式标示 `RESULT_SCHEMA_MISMATCH` 与校验失败原因，并**强制保留下方 `output_md` / `output_preview` 完整可见**供人工排查。当 `status === 'waiting'` 时，展示 `blocked_reason` 语义提示、定时执行时间 `scheduled_at`（`tabular-nums`）、前置依赖 `depends_on_run_ids`（点击可跳转聚焦对应上游 `Run`）、`plan_id`/`plan_key` 与取消按钮；当存在 `actor_profile` 或绑定 `board_topic_id` 时展示归属徽标与跳转「`协同板`」入口；对 `failed` 或 `cancelled` 任务提供「重试任务」按钮（调用 `POST /api/v1/runs/:id/retry` 并定位到新建替代 `Run`，保持原终态记录只读）。其中常规体量输出（`output_bytes <= 128 KB`）自动水合完整 `output_md` 从头渲染，并在前端对超长正文（`> 4000` 字符或 `> 60` 行）默认折叠高度，支持一键「展开全文 / 收起长输出」与完整复制；超大输出（`> 128 KB`）先自动水合 `16 KB` 尾部预览，并在正文上方展示显式截断提示条与「加载完整输出」按钮按需拉取全文；在正文尚未水合就绪时显式标注加载态与「末行摘要：」，禁止将单行 `summary` 冒充完整输出。当 `status === 'needs_approval'` 时在顶部渲染高对比度琥珀色操作条，提供一键打开 `remote_control_url` 审批按钮与「标记已放行」按钮（调用 `POST /api/v1/runs/:id/resolve` 解除工作目录租约并流转为 `done`）。
+   - 底部「多机任务派发台（Composer）」：选择已有 `Thread` 时锁定物理绑定的 `node_id`、`workdir` 与 `agent`（同时提供「切换至新建会话」开关）；新建会话与续聊参数**完全且唯一**基于目标节点上报（离线时取最近持久化）的 `node.capabilities.agents` 动态驱动「`node` -> `agent` -> `model` -> `effort`」四级联动，**彻底移除前端硬编码的 `FALLBACK_EFFORTS_BY_AGENT` 与静态 5 家 Agent 枚举假设**：
+     - **动态 Agent 枚举**：直接枚举 `node.capabilities.agents` 中已启用（`enabled !== false`，在线且已探测完成时要求 `available !== false`）的任意动态 Agent（包含自定义 CLI 与 `protocol === "acp"` 试点 Agent），若声明 `protocol` 可在选项旁以中性等宽徽标展示协议类型；当节点无任何可用能力记录时禁用派发并明确提示。
+     - **模型与强度零猜测**：模型下拉列表仅来自所选 Agent 上报的 `models[]` 与 `default_model`，支持「跟随节点默认」及在离线、目录未就绪或列表为空时手动输入模型 ID；推理强度严格依据当前命中模型声明的 `efforts[]`（或节点上报的 `default_effort`）展示，**绝不回退至前端硬编码的 `FALLBACK_EFFORTS_BY_AGENT` 猜测列表**——当目标模型 `efforts` 为空或节点未上报强度目录时自动禁用强度选择并将 `effort` 置空；支持 `⌘Enter` / `Ctrl+Enter` 提交与草稿本地自动保存。
    - **原生活动态（`NativeActivityPane.tsx`）**：当左栏处于「`原生活动`」并选中原生会话或事件时，中栏切换为只读 `NativeActivityPane`（**严禁渲染伪终端输入/发送框**，底部展示诚实物理边界提示：「原生会话运行在节点本机终端中，不支持从云端向交互式 TTY 注入指令或强杀进程。」）。
-     - 头部操作栏：按 `agent` 生成精确本机终端续接命令一键复制（`claude --resume <sid>`、`agy --conversation <sid>`、`codex resume <sid>`、`pi --session <sid>`、`omp --resume=<sid>`、`grok` 提示；无 `native_session_id` 时回退 `cd <workdir> && <agent>`）；「携带摘要新建受控任务」按钮切回受控派发台预填 `nodeId`、`workdir` 与脱敏摘要（若原 `agent === "grok"`，自动回退该节点首个可用受控 Agent 并明确提示原因）。
+     - 头部操作栏：按 `agent` 生成精确本机终端续接命令一键复制（`claude --resume <sid>`、`agy --conversation <sid>`、`codex resume <sid>`、`pi --session <sid>`、`omp --resume=<sid>`、`grok` 提示；其他动态 Agent 或无 `native_session_id` 时回退 `cd <workdir> && <agent>`）；「携带摘要新建受控任务」按钮切回受控派发台预填 `nodeId`、`workdir` 与脱敏摘要（若原 `agent` 未出现在目标节点已启用的 `capabilities.agents` 中——如 `grok` 等仅原生工具——自动回退该节点首个可用受控 Agent 并明确提示原因）。
      - 时间线条目：按时间正序展示所属会话下的 `interaction_needed`、`progress`、`turn_summary`；正文复用 `.ahub-markdown`（`react-markdown` + `remark-gfm`）与超长折叠（`> 4000` 字符或 `> 60` 行默认折叠并支持展开/复制）；`interaction_needed` 按派生 `attention_state` 渲染：`open` 渲染琥珀色左边框与「标记已处理」按钮（调用 `POST /api/v1/native-events/:id/ack`，支持 `single` / `session` 范围），`acked` / `superseded` / `stale`（`> 24h`）降级展示。
 3. **右栏：`InspectorPane` 与顶栏弹窗**
    - 右栏五个标签页必须严格保持以下 DOM 顺序（以兼容 CDP `:nth-of-type(1|2|4)` 既有选择器）：
    - **Tab 1（`events` / `:nth-of-type(1)`）过程事件**：订阅当前选中 `Run` 的 `run_events`，以等宽时间线展示 `status`、`tool_use`、`turn_end`、`stderr_warn`，并实时计算 `lease_expires_at` 剩余秒数。
    - **Tab 2（`queue` / `:nth-of-type(2)`）待跑队列**：按节点与 `workdir` 分组展示待执行的 `queued` 任务与当前持锁占用目录，支持直接拖拽排序或跨节点改派。
    - **Tab 3（`lineage` / `:nth-of-type(3)`）委派拓扑**：展示当前 `Run` 所属 `root_run_id` 的父子委派树与深度，并呈现 Slice 2 粗粒度 DAG 依赖关系（`plan_id` / `plan_key`、`depends_on_run_ids` 前置节点、下游等待节点、`retry_of_run_id` 重试溯源、`blocked_reason` 与 `scheduled_at`）；支持针对 `waiting` 任务取消及针对 `failed` / `cancelled` 任务一键重试。
-   - **Tab 4（`control` / `:nth-of-type(4)`）节点控制**：展示节点在线态、并发上限调整、排空开关、**默认 Bot 通知通道绑定与事件过滤**（**仅当 `authScope === "admin"` 时**展示 `<Select>` 绑定/解绑任意有效且允许该节点的 `client` Key，并实时提示「通道失效/已吊销」徽标；已绑定默认通道时同步展示 8 类触发事件勾选按钮以持久化 `default_notify_events`（自 `0011` 起默认仅开启 4 项受控任务事件 `run_needs_approval` / `run_failed` / `run_done` / `run_cancelled`，3 项原生活动事件与第 8 项 `board_question_opened` 默认关闭、按需开启，未开启时原生活动仅汇入 `agent-hub` 任务中心或交由「通知渠道」中的外部渠道路由规则处理）；`client` Scope 登录后隐藏该绑定控件且不请求 `GET /api/v1/keys`，服务端同步省略 `default_notify_*` 字段），以及已上报工作区筛选、路径复制与一键派发。
-   - **Tab 5（`deliveries` / `:nth-of-type(5)`，必须为第 5 个标签页）投递明细**：依据当前聚焦对象（受控 `Run` 调 `GET /api/v1/runs/:id/deliveries`，或原生事件调 `GET /api/v1/native-events/:id`；**仅限 `authScope === "admin"` 请求**）展示 `deliveries_summary`（`tabular-nums`）与逐渠道 `NotificationDeliveryRecord` 明细行（`channel_label`、`channel_kind`、脱敏 `target_host`、`route_mode`、`status`、`http_status`、`attempts`、`error_code`、`error_message`、`sent_at`），对 `status === "skipped"` 明细以中性灰字展示跳过原因（如 `SUPERSEDED_BY_NEWER_TURN`、`SESSION_COOLDOWN_ACTIVE`），并对 `status === "failed"`（「重推此通道」）与 `status === "skipped"`（「立即推送此通道」）的行提供单通道推送按钮（分别调用 `POST /api/v1/native-events/:id/redeliver` 或 `POST /api/v1/runs/:id/redeliver`，仅传入 `{ delivery_id }`）。
+   - **Tab 4（`control` / `:nth-of-type(4)`）节点控制**：展示节点在线态、并发上限调整、排空开关、**通知路由快捷入口**（`0013` 迁移退役节点级默认 Bot 绑定后，移除此处的重复 `<Select>` 与事件勾选区；**仅当 `authScope === "admin"` 时**提供一个轻量跳转入口直达顶栏「通知渠道 → 路由规则」标签页按设备与项目统一配置 Bark / Discord / Bot Webhook 路由；`client` Scope 登录后隐藏该入口且不请求 `GET /api/v1/keys`，`NodeRecord` 不再包含任何 `default_notify_*` 字段），以及已上报工作区筛选、路径复制与一键派发。
+   - **Tab 5（`deliveries` / `:nth-of-type(5)`，必须为第 5 个标签页）投递明细**：依据当前聚焦对象（受控 `Run` 调 `GET /api/v1/runs/:id/deliveries`，或原生事件调 `GET /api/v1/native-events/:id`；**仅限 `authScope === "admin"` 请求**）展示 `deliveries_summary`（`tabular-nums`）与逐渠道 `NotificationDeliveryRecord` 明细行（`channel_label`、`channel_kind`、脱敏 `target_host`、`route_mode`——新投递仅含 `key` / `rule` / `web_push`，历史审计行兼容只读展示 `node_default` / `global_legacy`——`status`、`http_status`、`attempts`、`error_code`、`error_message`、`sent_at`），对 `status === "skipped"` 明细以中性灰字展示跳过原因（如 `SUPERSEDED_BY_NEWER_TURN`、`SESSION_COOLDOWN_ACTIVE`），并对 `status === "failed"`（「重推此通道」）与 `status === "skipped"`（「立即推送此通道」）的行提供单通道推送按钮（分别调用 `POST /api/v1/native-events/:id/redeliver` 或 `POST /api/v1/runs/:id/redeliver`，仅传入 `{ delivery_id }`）。
    - **顶栏「通知渠道」弹窗（`BrowserNotifyDialog.tsx`）**：由顶栏按钮（`data-testid="open-browser-notify-btn"`，紧邻 `互动 N` 胶囊；`authScope !== "admin"` 时隐藏）触发，采用 3 个标签页组织全部管理员通知配置：
      1. **浏览器 Web Push**：展示当前浏览器三态健康度（`Web Push 已激活（离线可达）` / `仅页内提醒（未配置 VAPID 或 iOS 未添加主屏幕）` / `浏览器权限已拒绝（附恢复指引）`）；支持仅在用户点击手势内发起 `Notification.requestPermission()` -> `navigator.serviceWorker.register('/sw.js')` -> `pushManager.subscribe()` -> `POST /api/v1/push-subscriptions`（经 `apiClient`），新订阅默认勾选 `["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`（其中 `board_question_opened` 显示为「协同板阻塞提问」），并提供按设备勾选 `native_turn_summary`、`native_progress`、`run_done`、`run_cancelled` 与 `node_filter`，以及全部已注册设备列表（`enabled` 开关、重命名、「发送测试通知」回显 HTTP 状态码、解绑吊销）。
      2. **外部渠道（Bark · Discord）**：管理自建 Bark Server v2 与 Discord 渠道（`GET/POST/PATCH/DELETE /api/v1/notify-channels` 及 `POST /api/v1/notify-channels/:id/test`），列表脱敏展示类型、名称、`target_host`、启停开关、最近送达与错误诊断，支持新建、轮换密钥、测试发送回显 HTTP 状态码及级联删除提示。Discord 表单（`ExternalChannelsPanel.tsx`）增加「发送方式」分段选择（`discord_transport`：`webhook` 显示为「Webhook（只读通知）」、`bot` 显示为「Bot（交互卡片）」，默认 `webhook`）：
@@ -190,7 +189,7 @@
 - **零回源 Service Worker（`apps/web/public/sw.js`）**：
   - `push` 事件仅调用 `event.data?.json()` 本地解析随帧下发的 RFC 8291 加密载荷（**严禁调用 `fetch('/api/...')`**），避免 Cloudflare Access Cookie 过期时后台唤醒回源失败。
   - 每次 `push` 事件**必须无条件调用** `event.waitUntil(self.registration.showNotification(title, { body, tag, icon: "/icons/icon-192.png", badge: "/icons/badge-96.png", data: { target_url, kind, id } }))`，其中 `badge` 使用透明背景纯白单色剪影（`96×96`）以适配移动端状态栏 Alpha 遮罩，满足 Safari / APNs 对可见通知的强制要求，防止推送权限被吊销。
-  - `notificationclick` 事件优先查找并聚焦同源已有客户端窗口（如通过 `client.focus()` + `navigate(target_url)` 或消息定位），无可用窗口时调用 `clients.openWindow(target_url)` 深链定位（`/?workspace=inbox&source=board&id=<msg_id>`、`/?pane=native&session=...&event=...` 或 `/?thread=...&run=...`），由 `App.tsx` 消费并自动切至对应工作区与目标条目。
+  - `notificationclick` 事件优先查找并聚焦同源已有客户端窗口（如通过 `client.focus()` + `navigate(target_url)` 或消息定位），无可用窗口时调用 `clients.openWindow(target_url)` 深链定位（`/?workspace=inbox&source=board&id=<msg_id>`、`/?pane=native&session=...&event=...`、`/?workspace=board&channel=...&topic=...` 或 `/?thread=...&run=...`），由 `apps/web/src/hooks/useUrlSync.ts` 消费并自动切至对应工作区与目标条目。
 - **双模式浏览器通知协调器（`apps/web/src/lib/browser-notify.ts`）**：
   - 当当前设备已启用且激活 Web Push 主通道时，自动抑制同源页内 `window.Notification` 重复弹窗（由 Web Push + `tag` 唯一负责系统级提示）。
   - 当尚未配置 VAPID、未订阅 Web Push 或处于仅页内提醒降级模式时，利用 `navigator.locks.request("ahub-notify-" + eventKey, { ifAvailable: true }, ...)` 与 `BroadcastChannel("ahub-notify-dedup")` 协调多标签页，确保同一事件在多开标签页中至多弹出一次页内系统通知。
@@ -218,12 +217,26 @@
 - 同时注册 `KeyboardSensor`（配合 `sortableKeyboardCoordinates`）满足键盘无障碍操作。
 - 统一在顶层渲染单个 `<DragOverlay>` 浮层卡片，拖拽原位元素保持 `opacity-40` 占位。
 
-## 5. `zustand` 状态切片契约
+## 5. `zustand` 状态切片、壳层拆解与渲染隔离契约
 
-前端状态强制拆分为五个职责单一的 Store，避免单一大对象引发全局重渲染：
+前端状态强制拆分为五个职责单一的 Store，并遵循「**细粒度直订 + 按需拆包 + Markdown 渲染隔离**」原则，严禁在 `App.tsx` 中集中订阅全量 Store 后向整棵树透传 40+ Props：
+
+- **精简壳层与 Hook 边界**：
+  - `apps/web/src/App.tsx` 仅保留顶层 `<DndContext>`、`<HubSessionBridge />`、`<WorkbenchHeader />`、`<WorkbenchErrorBanner />`、`<main>` 工作区懒加载路由与 `<WorkbenchDialogs />`；自身仅订阅 `workspaceMode` 与拖拽状态。
+  - `apps/web/src/hooks/useHubSession.ts`：承接认证启动（`GET /api/v1/auth/me`）、全局 WebSocket 生命周期、`createReconnectHydrator` 断线补偿、客户端按主题订阅 `/ws/stream?topic_id=`、标签筛选远端同步及待决提问消息预水合；严格通过 `if (import.meta.env.VITE_AHUB_EVAL === "1")` 门控 `window.__AHUB_EVAL__`，保证默认生产构建零 `__AHUB_EVAL__` 残留。挂载于零 DOM 子组件 `<HubSessionBridge />` 内，避免后台同步触发布局树重渲染。
+  - `apps/web/src/hooks/useUrlSync.ts`：承接 URL 查询参数深链解析（`?workspace=` / `?view=` / `?channel=` / `?topic=` / `?pane=` / `?session=` / `?event=` / `?run=` / `?thread=`）与 Service Worker `ahub:navigate` 消息监听。
+  - `apps/web/src/hooks/useWorkbenchDnd.ts` 与 `apps/web/src/lib/workbench-actions.ts`：承接四类 `@dnd-kit` 拖拽碰撞/持久化回滚逻辑及无闭包漂移的命令控制器（内部通过各 Store `.getState()` 读取最新状态，避免向子组件传递不稳定内联回调）。
+- **面板细粒度直订与零全树重渲染**：
+  - `WorkbenchHeader`、`BoardWorkspace`、`PendingInbox`、`FleetThreadsPane`、`ConversationPane`、`NativeActivityPane`、`InspectorPane` 与 `BrowserNotifyDialog` 直接使用原子 selector 或 `useShallow` 订阅各自所需的最小切片。
+  - `ConversationPane` 将底部派发台拆分为独立子组件 `ConversationComposer` 直订 `composer`，并将每条 Run 的过程事件计数拆分为 `RunEventCountText` 直订 `eventsByRunId[runId]?.length ?? 0`；在 `#prompt-input` 高频键入或高频流式 `run.event` 洪峰期间，不触发 `App`、`WorkbenchHeader`、`FleetThreadsPane`、`BoardWorkspace` 或未变更 Run 卡片的重渲染。
+- **`React.lazy` 路由/弹窗代码分割与 `React.memo` Markdown 隔离**：
+  - 次级工作区与重型视图（`PendingInbox`、`RunsWorkspace`、`BoardKanbanView`、`NativeActivityPane`）、移动端顶栏菜单（`MobileMoreMenu`）及管理弹窗（`OnboardingKeysDialogs`、`DiscordAppsPanel`、`BrowserNotifyDialog`、`ExternalChannelsPanel`、`NotifyRoutesPanel`）均通过 `apps/web/src/lib/lazy-views.ts`（`createPreloadableLazy` + `React.lazy` + 布局稳定的 `<Suspense>`）异步拆包，默认首屏着陆视图 `BoardWorkspace` 直出零二次瀑布流，同时按 `vendor-react` / `vendor-markdown` / `vendor-dnd` 拆分长缓存底座，将入口 JS 显著压低至 `500 KB` 以下且保持 `CLS == 0`；认证完成后非阻塞后台预取次级分包并缓存已解析组件引用，使切换视图/打开弹窗避开 React 19 首挂 Suspense 节流实现零闪烁同步挂载。
+  - 全部 Markdown 渲染统一经 `apps/web/src/components/workbench/MarkdownContent.tsx`（`React.memo` 包裹 + 模块级稳定 `MARKDOWN_REMARK_PLUGINS` 与 `MARKDOWN_COMPONENTS`），协同板时间线条目同步经 `BoardMessageRow`（`React.memo`）隔离，确保输入草稿或无关兄弟节点更新不重复解析既有 Markdown 正文。
 
 ```ts
 // 1. 机群与节点目录切片 (apps/web/src/stores/fleet-store.ts)
+// NodeRecord.capabilities.agents 键为动态 AgentName（匹配 AGENT_NAME_RE），每项含可选 protocol?: "cli" | "acp"；
+// 前端 Agent / 模型 / 推理强度选项唯一源自该上报结构，不维护硬编码 FALLBACK_EFFORTS_BY_AGENT。
 export interface FleetState {
   nodes: NodeRecord[];
   selectedNodeId: string | null;

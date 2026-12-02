@@ -1,9 +1,9 @@
 # RFC-0003：全仓架构收口、边界加固与 Agent 协议接缝演进（v1.0）
 
-- **状态**：Accepted（全部设计决策 D1–D5 及子裁决 B2 / M1 / A1 / S1 / F1 / C1 已于 2026-12-01 定案，待按 Wave 0–4 契约先行分波实施）
+- **状态**：Implemented (Wave 0–4 本地实施与全量验证已闭环，待提交发版并按 §6 执行远端 D1 0013/0014 迁移与部署)
 - **版本**：v1.0
 - **日期**：2026-12-01
-- **来源审查记录**：[2026-12-01-keel-architecture-health-audit.md](../../reviews/pending/2026-12-01-keel-architecture-health-audit.md)（`REV-20261201-KEEL`，基准 `HEAD 92ccaa2`）
+- **来源审查记录**：[2026-12-01-keel-architecture-health-audit.md](../../reviews/resolved/2026-12-01-keel-architecture-health-audit.md)（`REV-20261201-KEEL`，基准 `HEAD 92ccaa2`）
 - **关联现行规格**：[01-architecture.md](../01-architecture.md)、[02-data-and-state-contracts.md](../02-data-and-state-contracts.md)、[03-api-and-ws-protocol.md](../03-api-and-ws-protocol.md)、[04-ahub-cli-and-node-daemon.md](../04-ahub-cli-and-node-daemon.md)、[05-web-frontend-spec.md](../05-web-frontend-spec.md)、[06-roadmap-and-verification.md](../06-roadmap-and-verification.md)、[07-eval-framework.md](../07-eval-framework.md)、[RFC-0001](RFC-0001-coordination-primitives.md)、[RFC-0002](RFC-0002-discord-interactions.md)
 
 > 本文档为独立架构提案（RFC），沉淀已确认的架构边界、切流规格与分波实施蓝图，**不直接替代现行正式规格**。任何波次进入实施前，须按 [AGENTS.md](../../AGENTS.md) 契约先行原则，先同步更新 `docs/01`–`07` 与 `docs/schemas/*.schema.json`。
@@ -190,4 +190,4 @@
    - Wave 0–1 对现有在线节点完全兼容；
    - Wave 2 移除 `NodeRecord.default_notify_*` 后，旧版 Go CLI 忽略缺失字段零中断；
    - Wave 3 节点能力白名单在节点离线尚未上报新字段时回退到最近一次上报能力，避免离线派单误拒。
-3. **审查闭环联动**：Wave 0–4 全部实施并验证闭环后，同步将 [2026-12-01-keel-architecture-health-audit.md](../../reviews/pending/2026-12-01-keel-architecture-health-audit.md) 由 `reviews/pending/` 迁入 `reviews/resolved/`，并更新 `reviews/README.md` 台账与本 RFC 状态为 `Implemented`。
+3. **审查闭环联动**：Wave 0–4 本地实施与全量验证已闭环，已同步将 [2026-12-01-keel-architecture-health-audit.md](../../reviews/resolved/2026-12-01-keel-architecture-health-audit.md) 由 `reviews/pending/` 迁入 `reviews/resolved/`，并更新 `reviews/README.md` 台账与本 RFC 状态为 `Implemented`。

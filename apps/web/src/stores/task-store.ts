@@ -2,6 +2,12 @@ import { create } from "zustand";
 import type { RunEventItem, RunRecord, ThreadRecord } from "@/types";
 
 export const MAX_EVENTS_PER_RUN = 500;
+export const WS_SNAPSHOT_RUN_LIMIT = 100;
+
+export interface MergeSnapshotRunsOptions {
+  snapshotLimit?: number;
+  snapshotTs?: string;
+}
 
 interface TaskState {
   threads: ThreadRecord[];
@@ -12,9 +18,13 @@ interface TaskState {
   selectedRunId: string | null;
   setThreads: (threads: ThreadRecord[]) => void;
   upsertThread: (thread: ThreadRecord) => void;
+  upsertThreads: (threads: ThreadRecord[]) => void;
+  restoreThreadSortOrders: (previousOrderById: ReadonlyMap<string, number>) => void;
   setRuns: (runs: RunRecord[]) => void;
+  mergeSnapshotRuns: (runs: RunRecord[], options?: MergeSnapshotRunsOptions) => void;
   upsertRun: (run: RunRecord) => void;
   upsertRuns: (runs: RunRecord[]) => void;
+  updateQueuedPriorities: (priorityById: ReadonlyMap<string, number>) => void;
   appendEvents: (runId: string, incoming: RunEventItem[]) => void;
   setFullOutput: (runId: string, outputMd: string) => void;
   selectThread: (threadId: string | null) => void;
@@ -207,6 +217,34 @@ export const useTaskStore = create<TaskState>((set) => ({
       };
     }),
 
+  upsertThreads: (incomingThreads) =>
+    set((state) => {
+      if (incomingThreads.length === 0) return state;
+      const byId = new Map(state.threads.map((t) => [t.id, t]));
+      for (const thread of incomingThreads) {
+        byId.set(thread.id, thread);
+      }
+      const sorted = sortThreads(Array.from(byId.values()));
+      const validSelection =
+        state.selectedThreadId && sorted.some((t) => t.id === state.selectedThreadId);
+      return {
+        threads: sorted,
+        selectedThreadId: validSelection ? state.selectedThreadId : (sorted[0]?.id ?? null)
+      };
+    }),
+
+  restoreThreadSortOrders: (previousOrderById) =>
+    set((state) => {
+      if (previousOrderById.size === 0) return state;
+      const restored = state.threads.map((thread) => {
+        const prevOrder = previousOrderById.get(thread.id);
+        return prevOrder === undefined ? thread : { ...thread, sort_order: prevOrder };
+      });
+      return {
+        threads: sortThreads(restored)
+      };
+    }),
+
   setRuns: (runs) =>
     set((state) => {
       const prevById = new Map(state.runs.map((r) => [r.id, r]));
@@ -239,6 +277,83 @@ export const useTaskStore = create<TaskState>((set) => ({
         runs: sorted,
         ...(fullChanged ? { fullOutputByRunId: nextFullOutput } : {}),
         selectedRunId: validRun ? state.selectedRunId : (sorted[0]?.id ?? null)
+      };
+    }),
+
+  mergeSnapshotRuns: (incomingRuns, options) =>
+    set((state) => {
+      const snapshotLimit = options?.snapshotLimit ?? WS_SNAPSHOT_RUN_LIMIT;
+      const snapshotTsMs = options?.snapshotTs ? Date.parse(options.snapshotTs) : Number.NaN;
+      const prevById = new Map(state.runs.map((r) => [r.id, r]));
+      const incomingById = new Map(incomingRuns.map((r) => [r.id, r]));
+      const isTruncated = incomingRuns.length >= snapshotLimit;
+
+      let oldestIncomingTs = Number.POSITIVE_INFINITY;
+      let newestIncomingTs = Number.NEGATIVE_INFINITY;
+      for (const r of incomingRuns) {
+        const ts = Date.parse(r.created_at) || 0;
+        if (ts < oldestIncomingTs) oldestIncomingTs = ts;
+        if (ts > newestIncomingTs) newestIncomingTs = ts;
+      }
+
+      const nextById = new Map<string, RunRecord>();
+      const nextFullOutput = { ...state.fullOutputByRunId };
+      let fullChanged = false;
+
+      for (const prev of state.runs) {
+        if (incomingById.has(prev.id)) continue;
+        const prevCreatedTs = Date.parse(prev.created_at) || 0;
+        const newerThanSnapshot =
+          (!Number.isNaN(snapshotTsMs) && prevCreatedTs > snapshotTsMs) ||
+          (incomingRuns.length > 0 && prevCreatedTs > newestIncomingTs);
+        const beyondTruncatedWindow = isTruncated && prevCreatedTs <= oldestIncomingTs;
+
+        if (newerThanSnapshot || beyondTruncatedWindow) {
+          nextById.set(prev.id, prev);
+        } else if (prev.id in nextFullOutput) {
+          delete nextFullOutput[prev.id];
+          fullChanged = true;
+        }
+      }
+
+      for (const incoming of incomingRuns) {
+        const prev = prevById.get(incoming.id);
+        if (!prev) {
+          const normalized =
+            incoming.status !== "waiting" ? { ...incoming, blocked_reason: null } : incoming;
+          nextById.set(incoming.id, normalized);
+          if (incoming.output_md !== undefined && nextFullOutput[incoming.id] !== incoming.output_md) {
+            nextFullOutput[incoming.id] = incoming.output_md;
+            fullChanged = true;
+          }
+          continue;
+        }
+        const res = mergeRunRecordWithMeta(prev, incoming);
+        nextById.set(incoming.id, res.run);
+        if (res.run.output_md !== undefined) {
+          if (nextFullOutput[res.run.id] !== res.run.output_md) {
+            nextFullOutput[res.run.id] = res.run.output_md;
+            fullChanged = true;
+          }
+        } else if (res.outputInvalidated && res.run.id in nextFullOutput) {
+          delete nextFullOutput[res.run.id];
+          fullChanged = true;
+        }
+      }
+
+      const sorted = sortRuns(Array.from(nextById.values()));
+      const selectedId = state.selectedRunId;
+      const selectedWasLoadedAndPruned =
+        selectedId !== null && prevById.has(selectedId) && !nextById.has(selectedId);
+      const nextSelectedRunId =
+        selectedId !== null && !selectedWasLoadedAndPruned
+          ? selectedId
+          : (sorted[0]?.id ?? null);
+
+      return {
+        runs: sorted,
+        ...(fullChanged ? { fullOutputByRunId: nextFullOutput } : {}),
+        selectedRunId: nextSelectedRunId
       };
     }),
 
@@ -338,6 +453,22 @@ export const useTaskStore = create<TaskState>((set) => ({
         runs: sortRuns(Array.from(byId.values())),
         ...(fullChanged ? { fullOutputByRunId: nextFullOutput } : {})
       };
+    }),
+
+  updateQueuedPriorities: (priorityById) =>
+    set((state) => {
+      if (priorityById.size === 0) return state;
+      let changed = false;
+      const nextRuns = state.runs.map((run) => {
+        if (run.status !== "queued") return run;
+        const nextPriority = priorityById.get(run.id);
+        if (nextPriority === undefined || nextPriority === run.priority_order) {
+          return run;
+        }
+        changed = true;
+        return { ...run, priority_order: nextPriority };
+      });
+      return changed ? { runs: nextRuns } : state;
     }),
 
   appendEvents: (runId, incoming) =>

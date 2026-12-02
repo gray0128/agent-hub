@@ -19,22 +19,41 @@ import {
   Tag,
   X
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ALL_AGENTS } from "@/lib/capabilities";
+import { getAgentProtocol, getReadyAgentEntries } from "@/lib/capabilities";
 import { cn, formatShortTime } from "@/lib/utils";
-import { getNativeSessionKey, groupNativeSessions } from "@/stores/native-activity-store";
+import {
+  addWorkbenchLabelFilter,
+  clearWorkbenchLabelFilters,
+  forkThread,
+  pickWorkspace,
+  removeWorkbenchLabelFilter,
+  selectNativeEventById,
+  selectNativeSessionByKey,
+  selectThreadById,
+  startNewThread,
+  switchLeftRailTab,
+  togglePinThread
+} from "@/lib/workbench-actions";
+import { useFleetStore } from "@/stores/fleet-store";
+import {
+  getNativeSessionKey,
+  groupNativeSessions,
+  useNativeActivityStore
+} from "@/stores/native-activity-store";
+import { useTaskStore } from "@/stores/task-store";
 import {
   type LeftRailTab,
   MAX_LABEL_FILTERS,
-  parseLabelFilterKv
+  parseLabelFilterKv,
+  useWorkbenchStore
 } from "@/stores/workbench-store";
 import type {
-  AgentName,
-  NativeEventView,
-  NodeRecord,
+  AgentProtocol,
   RunRecord,
   RunStatus,
   ThreadRecord,
@@ -82,15 +101,6 @@ function statusShortLabel(status?: RunStatus): string | null {
   }
 }
 
-function getNodeReadyAgents(node: NodeRecord): AgentName[] {
-  const agentsMap = node.capabilities?.agents;
-  if (!agentsMap) return [];
-  return ALL_AGENTS.filter((agent) => {
-    const cap = agentsMap[agent];
-    return Boolean(cap && cap.enabled !== false && cap.available !== false);
-  });
-}
-
 function DraggableWorkspaceChip({
   nodeId,
   ws,
@@ -135,6 +145,7 @@ function DraggableWorkspaceChip({
 
 function SortableThreadRow({
   thread,
+  agentProtocol,
   latestRunStatus,
   selected,
   onSelect,
@@ -142,6 +153,7 @@ function SortableThreadRow({
   onFork
 }: {
   thread: ThreadRecord;
+  agentProtocol?: AgentProtocol;
   latestRunStatus?: RunStatus;
   selected: boolean;
   onSelect: () => void;
@@ -205,8 +217,15 @@ function SortableThreadRow({
           </span>
         </div>
         <div className="mt-0.5 flex items-center justify-between gap-1.5 text-[11px] font-mono text-muted-foreground">
-          <span className="min-w-0 truncate">
-            {thread.node_id} / {thread.project_key} · {thread.agent}
+          <span className="inline-flex min-w-0 items-center gap-1 truncate">
+            <span className="truncate">
+              {thread.node_id} / {thread.project_key} · {thread.agent}
+            </span>
+            {agentProtocol === "acp" ? (
+              <span className="shrink-0 rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                ACP
+              </span>
+            ) : null}
           </span>
           {stateHint ? (
             <span
@@ -253,96 +272,109 @@ function SortableThreadRow({
 }
 
 export interface FleetThreadsPaneProps {
-  nodes: NodeRecord[];
-  selectedNodeId: string | null;
-  threads: ThreadRecord[];
-  runs: RunRecord[];
-  selectedThreadId: string | null;
-  activeWorkdir: string;
-  activeTargetNodeId: string;
-  threadQuery: string;
   inDrawer?: boolean;
-  canViewNative?: boolean;
-  leftTab: LeftRailTab;
-  onLeftTabChange: (tab: LeftRailTab) => void;
-  nativeEvents?: NativeEventView[];
-  openInteractionCount?: number;
-  selectedNativeSessionKey?: string | null;
-  selectedNativeEventId?: string | null;
-  nativeViewMode?: "sessions" | "timeline";
-  nativeFilterMode?: "all" | "unacked" | "failed";
-  nativeOnlySelectedNode?: boolean;
-  nativeSearchQuery?: string;
-  onSelectNativeSession?: (sessionKey: string) => void;
-  onSelectNativeEvent?: (eventId: string) => void;
-  onNativeViewModeChange?: (mode: "sessions" | "timeline") => void;
-  onNativeFilterModeChange?: (mode: "all" | "unacked" | "failed") => void;
-  onNativeOnlySelectedNodeChange?: (only: boolean) => void;
-  onNativeSearchQueryChange?: (q: string) => void;
-  onThreadQueryChange: (q: string) => void;
-  labelFilters?: string[];
-  labelMatchedThreadIds?: Set<string> | null;
-  labelFilterLoading?: boolean;
-  labelFilterError?: string | null;
-  onAddLabelFilter?: (kv: string) => boolean;
-  onRemoveLabelFilter?: (kv: string) => void;
-  onClearLabelFilters?: () => void;
-  onSelectNode: (nodeId: string) => void;
-  onPickWorkspace: (nodeId: string, workdir: string) => void;
-  onSelectThread: (threadId: string) => void;
-  onNewThread: () => void;
-  onTogglePinThread: (thread: ThreadRecord) => void;
-  onForkThread: (thread: ThreadRecord) => void;
 }
 
-export function FleetThreadsPane({
-  nodes,
-  selectedNodeId,
-  threads,
-  runs,
-  selectedThreadId,
-  activeWorkdir,
-  activeTargetNodeId,
-  threadQuery,
-  inDrawer = false,
-  canViewNative = false,
-  leftTab,
-  onLeftTabChange,
-  nativeEvents = [],
-  openInteractionCount = 0,
-  selectedNativeSessionKey = null,
-  selectedNativeEventId = null,
-  nativeViewMode = "sessions",
-  nativeFilterMode = "all",
-  nativeOnlySelectedNode = false,
-  nativeSearchQuery = "",
-  onSelectNativeSession,
-  onSelectNativeEvent,
-  onNativeViewModeChange,
-  onNativeFilterModeChange,
-  onNativeOnlySelectedNodeChange,
-  onNativeSearchQueryChange,
-  onThreadQueryChange,
-  labelFilters = [],
-  labelMatchedThreadIds = null,
-  labelFilterLoading = false,
-  labelFilterError = null,
-  onAddLabelFilter,
-  onRemoveLabelFilter,
-  onClearLabelFilters,
-  onSelectNode,
-  onPickWorkspace,
-  onSelectThread,
-  onNewThread,
-  onTogglePinThread,
-  onForkThread
-}: FleetThreadsPaneProps) {
+export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
+  const { nodes, selectedNodeId, onSelectNode } = useFleetStore(
+    useShallow((s) => ({
+      nodes: s.nodes,
+      selectedNodeId: s.selectedNodeId,
+      onSelectNode: s.selectNode
+    }))
+  );
+  const { threads, runs, selectedThreadId } = useTaskStore(
+    useShallow((s) => ({
+      threads: s.threads,
+      runs: s.runs,
+      selectedThreadId: s.selectedThreadId
+    }))
+  );
+  const {
+    activeWorkdir,
+    activeTargetNodeId,
+    threadQuery,
+    canViewNative,
+    leftTab,
+    labelFilters,
+    labelMatchedRunIds,
+    labelFilterLoading,
+    labelFilterError,
+    onThreadQueryChange
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      activeWorkdir: s.composer.workdir,
+      activeTargetNodeId: s.composer.nodeId,
+      threadQuery: s.threadQuery,
+      canViewNative: s.authScope === "admin",
+      leftTab: s.leftTab,
+      labelFilters: s.labelFilters,
+      labelMatchedRunIds: s.labelMatchedRunIds,
+      labelFilterLoading: s.labelFilterLoading,
+      labelFilterError: s.labelFilterError,
+      onThreadQueryChange: s.setThreadQuery
+    }))
+  );
+  const {
+    nativeEvents,
+    openInteractionCount,
+    selectedNativeSessionKey,
+    selectedNativeEventId,
+    nativeViewMode,
+    nativeFilterMode,
+    nativeOnlySelectedNode,
+    nativeSearchQuery,
+    onNativeViewModeChange,
+    onNativeFilterModeChange,
+    onNativeOnlySelectedNodeChange,
+    onNativeSearchQueryChange
+  } = useNativeActivityStore(
+    useShallow((s) => ({
+      nativeEvents: s.events,
+      openInteractionCount: s.openInteractionCount,
+      selectedNativeSessionKey: s.selectedSessionKey,
+      selectedNativeEventId: s.selectedEventId,
+      nativeViewMode: s.viewMode,
+      nativeFilterMode: s.filterMode,
+      nativeOnlySelectedNode: s.onlySelectedNode,
+      nativeSearchQuery: s.searchQuery,
+      onNativeViewModeChange: s.setViewMode,
+      onNativeFilterModeChange: s.setFilterMode,
+      onNativeOnlySelectedNodeChange: s.setOnlySelectedNode,
+      onNativeSearchQueryChange: s.setSearchQuery
+    }))
+  );
+
+  const onLeftTabChange = switchLeftRailTab;
+  const onSelectNativeSession = selectNativeSessionByKey;
+  const onSelectNativeEvent = selectNativeEventById;
+  const onAddLabelFilter = addWorkbenchLabelFilter;
+  const onRemoveLabelFilter = removeWorkbenchLabelFilter;
+  const onClearLabelFilters = clearWorkbenchLabelFilters;
+  const onPickWorkspace = pickWorkspace;
+  const onSelectThread = selectThreadById;
+  const onNewThread = startNewThread;
+  const onTogglePinThread = togglePinThread;
+  const onForkThread = forkThread;
+
+  const labelMatchedThreadIds = useMemo(() => {
+    if (labelMatchedRunIds === null) return null;
+    const matched = new Set<string>();
+    for (const r of runs) {
+      if (labelMatchedRunIds.has(r.id)) {
+        matched.add(r.thread_id);
+      }
+    }
+    return matched;
+  }, [labelMatchedRunIds, runs]);
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
   const [statusFilter, setStatusFilter] = useState<ThreadFilterMode>("all");
   const [onlySelectedNode, setOnlySelectedNode] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
   const [localLabelError, setLocalLabelError] = useState<string | null>(null);
   const effectiveLabelError = localLabelError ?? labelFilterError ?? null;
+
+  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   const latestRunByThread = useMemo(() => {
     const map = new Map<string, RunRecord>();
@@ -764,6 +796,7 @@ export function FleetThreadsPane({
                   <SortableThreadRow
                     key={thread.id}
                     thread={thread}
+                    agentProtocol={getAgentProtocol(nodesById.get(thread.node_id), thread.agent)}
                     latestRunStatus={latestRunByThread.get(thread.id)?.status}
                     selected={selectedThreadId === thread.id}
                     onSelect={() => onSelectThread(thread.id)}
@@ -1072,7 +1105,7 @@ export function FleetThreadsPane({
                 const isSelected = selectedNodeId === node.id;
                 const totalWs = node.workspaces.length;
                 const isWsCollapsed = Boolean(collapsedNodes[node.id]);
-                const readyAgents = getNodeReadyAgents(node);
+                const readyAgentEntries = getReadyAgentEntries(node);
 
                 return (
                   <div
@@ -1132,9 +1165,19 @@ export function FleetThreadsPane({
                       ) : null}
                     </div>
 
-                    {readyAgents.length > 0 ? (
-                      <div className="mt-1 truncate pl-5 font-mono text-[10px] text-muted-foreground">
-                        {readyAgents.join(" · ")}
+                    {readyAgentEntries.length > 0 ? (
+                      <div className="mt-1 flex flex-wrap items-center gap-1 pl-5 font-mono text-[10px] text-muted-foreground">
+                        {readyAgentEntries.map(([agentName, cap], idx) => (
+                          <span key={agentName} className="inline-flex items-center gap-1">
+                            {idx > 0 ? <span aria-hidden="true">·</span> : null}
+                            <span>{agentName}</span>
+                            {cap.protocol === "acp" ? (
+                              <span className="rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                                ACP
+                              </span>
+                            ) : null}
+                          </span>
+                        ))}
                       </div>
                     ) : null}
 

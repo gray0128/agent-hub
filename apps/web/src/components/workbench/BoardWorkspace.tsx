@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { Group, type LayoutStorage, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { Columns3, List, MessageSquareText, Plus } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,6 +19,7 @@ import {
   SelectValue
 } from "@/components/ui/select";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { apiClient, ApiClientError } from "@/lib/api-client";
 import {
   isNonListInteractiveControl,
   shouldIgnoreActivationShortcut,
@@ -25,74 +27,42 @@ import {
 } from "@/lib/keyboard";
 import { cn } from "@/lib/utils";
 import {
+  answerBoardQuestion,
+  createBoardTopic,
+  jumpToRunFromBoard,
+  postBoardMessage,
+  prefillRunComposerFromTopic,
+  quickDispatchFromBoardTopic,
+  selectBoardView,
+  toggleBoardTopicPin,
+  updateBoardTopicStatus
+} from "@/lib/workbench-actions";
+import {
   type BoardKanbanColumnStatus,
-  type BoardTopicFilter,
   type BoardViewMode,
   compareTopicsKanban,
-  filterAndSortBoardTopics
+  filterAndSortBoardTopics,
+  useBoardStore
 } from "@/stores/board-store";
-import type { AuthScope } from "@/stores/workbench-store";
-import type {
-  AnswerBoardQuestionPayload,
-  BoardChannelSummary,
-  BoardMessage,
-  BoardTopic,
-  BoardTopicStatus,
-  CreateBoardMessagePayload,
-  CreateBoardTopicPayload,
-  CreateRunPayload,
-  NodeRecord,
-  RunRecord
-} from "@/types";
+import { useFleetStore } from "@/stores/fleet-store";
+import { useTaskStore } from "@/stores/task-store";
+import { hasAuthenticatedSession, useWorkbenchStore } from "@/stores/workbench-store";
+import type { BoardTopic, BoardTopicStatus } from "@/types";
+import { BoardKanbanViewLazy } from "@/lib/lazy-views";
 import { BoardChannelTree } from "./BoardChannelTree";
-import { BoardKanbanView, KANBAN_COLUMNS } from "./BoardKanbanView";
 import { BoardTopicInspector } from "./BoardTopicInspector";
 import { BoardTopicTimeline } from "./BoardTopicTimeline";
 
+const KANBAN_STATUS_ORDER: readonly BoardKanbanColumnStatus[] = [
+  "todo",
+  "in_progress",
+  "blocked",
+  "done"
+];
+
 export interface BoardWorkspaceProps {
-  channels: BoardChannelSummary[];
-  topics: BoardTopic[];
-  messagesByTopicId: Record<string, BoardMessage[]>;
-  openBoardQuestionCount: number;
-  selectedChannel: string | null;
-  selectedTopicId: string | null;
-  focusedTopicId: string | null;
-  topicFilter: BoardTopicFilter;
-  viewMode: BoardViewMode;
-  kanbanMobileStatus: BoardKanbanColumnStatus;
-  searchQuery: string;
-  boardPermissionDenied: boolean;
-  authScope: AuthScope | null;
   isDesktop: boolean;
   isDragging?: boolean;
-  mobileLeftOpen: boolean;
-  mobileRightOpen: boolean;
-  mobileShowDetail: boolean;
-  messagesLoading: boolean;
-  submittingMessage: boolean;
-  updatingTopic: boolean;
-  answeringIds: Record<string, boolean>;
-  linkedRuns: RunRecord[];
-  linkedRunsLoading: boolean;
-  nodes: NodeRecord[];
-  dispatchingRun: boolean;
-  onMobileLeftOpenChange: (open: boolean) => void;
-  onMobileRightOpenChange: (open: boolean) => void;
-  onMobileShowDetailChange: (show: boolean) => void;
-  onSelectView: (channel: string | null, filter: BoardTopicFilter) => void;
-  onViewModeChange: (mode: BoardViewMode) => void;
-  onKanbanMobileStatusChange: (status: BoardKanbanColumnStatus) => void;
-  onSelectTopic: (topicId: string) => void;
-  onFocusedTopicIdChange: (topicId: string | null) => void;
-  onSearchQueryChange: (q: string) => void;
-  onCreateTopic: (payload: CreateBoardTopicPayload) => Promise<BoardTopic | null>;
-  onUpdateTopicStatus: (topicId: string, status: BoardTopicStatus) => void;
-  onToggleTopicPin: (topic: BoardTopic) => void;
-  onPostMessage: (topicId: string, payload: CreateBoardMessagePayload) => Promise<boolean>;
-  onAnswerQuestion: (messageId: string, payload: AnswerBoardQuestionPayload) => Promise<boolean>;
-  onOpenRunInWorkbench: (runId: string, threadId?: string | null) => void;
-  onQuickDispatchRun: (payload: CreateRunPayload) => Promise<RunRecord | null>;
-  onPrefillRunComposerFromTopic?: (topic: BoardTopic) => void;
 }
 
 const BOARD_PANEL_IDS = ["board-channels", "board-timeline", "board-inspector"];
@@ -156,51 +126,85 @@ function findTopicNavElement(topicId: string): HTMLElement | null {
   return el instanceof HTMLElement ? el : null;
 }
 
-export function BoardWorkspace({
-  channels,
-  topics,
-  messagesByTopicId,
-  openBoardQuestionCount,
-  selectedChannel,
-  selectedTopicId,
-  focusedTopicId,
-  topicFilter,
-  viewMode,
-  kanbanMobileStatus,
-  searchQuery,
-  boardPermissionDenied,
-  authScope,
-  isDesktop,
-  isDragging = false,
-  mobileLeftOpen,
-  mobileRightOpen,
-  mobileShowDetail,
-  messagesLoading,
-  submittingMessage,
-  updatingTopic,
-  answeringIds,
-  linkedRuns,
-  linkedRunsLoading,
-  nodes,
-  dispatchingRun,
-  onMobileLeftOpenChange,
-  onMobileRightOpenChange,
-  onMobileShowDetailChange,
-  onSelectView,
-  onViewModeChange,
-  onKanbanMobileStatusChange,
-  onSelectTopic,
-  onFocusedTopicIdChange,
-  onSearchQueryChange,
-  onCreateTopic,
-  onUpdateTopicStatus,
-  onToggleTopicPin,
-  onPostMessage,
-  onAnswerQuestion,
-  onOpenRunInWorkbench,
-  onQuickDispatchRun,
-  onPrefillRunComposerFromTopic
-}: BoardWorkspaceProps) {
+export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspaceProps) {
+  const {
+    channels,
+    topics,
+    messagesByTopicId,
+    openBoardQuestionCount,
+    selectedChannel,
+    selectedTopicId,
+    focusedTopicId,
+    topicFilter,
+    viewMode,
+    kanbanMobileStatus,
+    searchQuery,
+    boardPermissionDenied,
+    onSelectTopic,
+    onFocusedTopicIdChange,
+    onViewModeChange,
+    onKanbanMobileStatusChange,
+    onSearchQueryChange
+  } = useBoardStore(
+    useShallow((s) => ({
+      channels: s.channels,
+      topics: s.topics,
+      messagesByTopicId: s.messagesByTopicId,
+      openBoardQuestionCount: s.openBoardQuestionCount,
+      selectedChannel: s.selectedChannel,
+      selectedTopicId: s.selectedTopicId,
+      focusedTopicId: s.focusedTopicId,
+      topicFilter: s.topicFilter,
+      viewMode: s.viewMode,
+      kanbanMobileStatus: s.kanbanMobileStatus,
+      searchQuery: s.searchQuery,
+      boardPermissionDenied: s.boardPermissionDenied,
+      onSelectTopic: s.selectTopic,
+      onFocusedTopicIdChange: s.setFocusedTopicId,
+      onViewModeChange: s.setViewMode,
+      onKanbanMobileStatusChange: s.setKanbanMobileStatus,
+      onSearchQueryChange: s.setSearchQuery
+    }))
+  );
+
+  const {
+    token,
+    authStatus,
+    authScope,
+    mobileLeftOpen,
+    mobileRightOpen,
+    mobileShowDetail,
+    submittingMessage,
+    updatingTopic,
+    answeringIds,
+    dispatchingRun,
+    onMobileLeftOpenChange,
+    onMobileRightOpenChange,
+    onMobileShowDetailChange
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      token: s.token,
+      authStatus: s.authStatus,
+      authScope: s.authScope,
+      mobileLeftOpen: s.boardMobileLeftOpen,
+      mobileRightOpen: s.boardMobileRightOpen,
+      mobileShowDetail: s.boardMobileShowDetail,
+      submittingMessage: s.submittingBoardMessage,
+      updatingTopic: s.updatingBoardTopic,
+      answeringIds: s.answeringQuestionIds,
+      dispatchingRun: s.boardDispatchingRun,
+      onMobileLeftOpenChange: s.setBoardMobileLeftOpen,
+      onMobileRightOpenChange: s.setBoardMobileRightOpen,
+      onMobileShowDetailChange: s.setBoardMobileShowDetail
+    }))
+  );
+
+  const nodes = useFleetStore((s) => s.nodes);
+  const runs = useTaskStore((s) => s.runs);
+  const hasSession = hasAuthenticatedSession(authStatus);
+
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [linkedRunsLoading, setLinkedRunsLoading] = useState(false);
   const [newTopicOpen, setNewTopicOpen] = useState(false);
   const [newChannel, setNewChannel] = useState("proj/demo");
   const [newTitle, setNewTitle] = useState("");
@@ -212,6 +216,79 @@ export function BoardWorkspace({
   const [focusZone, setFocusZone] = useState<"list" | "detail">("list");
   const [stagedQuestionOptionIdx, setStagedQuestionOptionIdx] = useState<number | null>(null);
   const returnViewModeRef = useRef<BoardViewMode | null>(null);
+
+  const onSelectView = selectBoardView;
+  const onCreateTopic = createBoardTopic;
+  const onUpdateTopicStatus = updateBoardTopicStatus;
+  const onToggleTopicPin = toggleBoardTopicPin;
+  const onPostMessage = postBoardMessage;
+  const onAnswerQuestion = answerBoardQuestion;
+  const onOpenRunInWorkbench = jumpToRunFromBoard;
+  const onQuickDispatchRun = quickDispatchFromBoardTopic;
+  const onPrefillRunComposerFromTopic = prefillRunComposerFromTopic;
+
+  // Fetch board messages for active selected topic
+  useEffect(() => {
+    if (!hasSession || authStatus !== "authenticated" || boardPermissionDenied || !selectedTopicId) {
+      return;
+    }
+    let cancelled = false;
+    setMessagesLoading(true);
+    void apiClient
+      .fetchBoardTopicMessages(token, selectedTopicId, { limit: 100 })
+      .then((res) => {
+        if (cancelled) return;
+        const board = useBoardStore.getState();
+        board.upsertTopic(res.topic);
+        board.setTopicMessages(res.topic.id, res.messages, res.cursor);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiClientError && err.status === 403) {
+          useBoardStore.getState().setBoardPermissionDenied(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMessagesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, boardPermissionDenied, hasSession, selectedTopicId, token]);
+
+  // Fetch runs linked to active selected board topic
+  useEffect(() => {
+    if (!hasSession || authStatus !== "authenticated" || boardPermissionDenied || !selectedTopicId) {
+      setLinkedRunsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLinkedRunsLoading(true);
+    void apiClient
+      .fetchRuns(token, { board_topic_id: selectedTopicId, limit: 50 })
+      .then((res) => {
+        if (!cancelled) {
+          useTaskStore.getState().upsertRuns(res.runs);
+        }
+      })
+      .catch(() => {
+        // non-fatal background sync
+      })
+      .finally(() => {
+        if (!cancelled) setLinkedRunsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authStatus, boardPermissionDenied, hasSession, selectedTopicId, token]);
+
+  const linkedRuns = useMemo(() => {
+    if (!selectedTopicId) return [];
+    return runs
+      .filter((r) => r.board_topic_id === selectedTopicId)
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id));
+  }, [runs, selectedTopicId]);
 
   const layoutStorage = useMemo(() => createSafeBoardLayoutStorage(), []);
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
@@ -262,8 +339,8 @@ export function BoardWorkspace({
           grouped[topic.status].push(topic);
         }
       }
-      for (const col of KANBAN_COLUMNS) {
-        grouped[col.status].sort(compareTopicsKanban);
+      for (const status of KANBAN_STATUS_ORDER) {
+        grouped[status].sort(compareTopicsKanban);
       }
       if (!isDesktop) {
         return grouped[kanbanMobileStatus];
@@ -635,6 +712,12 @@ export function BoardWorkspace({
           type="button"
           data-testid="board-view-tab-kanban"
           aria-pressed={viewMode === "kanban"}
+          onMouseEnter={() => {
+            void BoardKanbanViewLazy.preload().catch(() => {});
+          }}
+          onFocus={() => {
+            void BoardKanbanViewLazy.preload().catch(() => {});
+          }}
           onClick={() => {
             returnViewModeRef.current = null;
             setFocusZone("list");
@@ -668,35 +751,37 @@ export function BoardWorkspace({
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       {viewSwitcherBar}
       {viewMode === "kanban" && !showKanbanMobileDetail ? (
-        <BoardKanbanView
-          topics={topics}
-          channels={channels}
-          selectedChannel={selectedChannel}
-          selectedTopicId={selectedTopicId}
-          focusedTopicId={focusedTopicId}
-          topicFilter={topicFilter}
-          searchQuery={searchQuery}
-          boardPermissionDenied={boardPermissionDenied}
-          isDesktop={isDesktop}
-          kanbanMobileStatus={kanbanMobileStatus}
-          onSearchQueryChange={onSearchQueryChange}
-          onSelectChannel={(ch) => {
-            returnViewModeRef.current = null;
-            setFocusZone("list");
-            onSelectView(ch, "active");
-          }}
-          onSelectTopic={(tid) => {
-            onSelectTopic(tid);
-            onFocusedTopicIdChange(tid);
-            if (!isDesktop) {
-              returnViewModeRef.current = "kanban";
-              setFocusZone("detail");
-              onMobileShowDetailChange(true);
-            }
-          }}
-          onSelectMobileStatus={onKanbanMobileStatusChange}
-          onOpenNewTopic={handleOpenNewTopic}
-        />
+        <Suspense fallback={<div className="min-h-0 flex-1 bg-background" aria-busy="true" />}>
+          <BoardKanbanViewLazy
+            topics={topics}
+            channels={channels}
+            selectedChannel={selectedChannel}
+            selectedTopicId={selectedTopicId}
+            focusedTopicId={focusedTopicId}
+            topicFilter={topicFilter}
+            searchQuery={searchQuery}
+            boardPermissionDenied={boardPermissionDenied}
+            isDesktop={isDesktop}
+            kanbanMobileStatus={kanbanMobileStatus}
+            onSearchQueryChange={onSearchQueryChange}
+            onSelectChannel={(ch) => {
+              returnViewModeRef.current = null;
+              setFocusZone("list");
+              onSelectView(ch, "active");
+            }}
+            onSelectTopic={(tid) => {
+              onSelectTopic(tid);
+              onFocusedTopicIdChange(tid);
+              if (!isDesktop) {
+                returnViewModeRef.current = "kanban";
+                setFocusZone("detail");
+                onMobileShowDetailChange(true);
+              }
+            }}
+            onSelectMobileStatus={onKanbanMobileStatusChange}
+            onOpenNewTopic={handleOpenNewTopic}
+          />
+        </Suspense>
       ) : (
         <BoardTopicTimeline
           topics={topics}
@@ -948,3 +1033,5 @@ export function BoardWorkspace({
     </div>
   );
 }
+
+export default BoardWorkspace;

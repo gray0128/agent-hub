@@ -1,6 +1,4 @@
-import { useMemo, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { memo, useMemo, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -40,7 +38,7 @@ import type {
   BoardTopicStatus,
   CreateBoardMessagePayload
 } from "@/types";
-import { MARKDOWN_COMPONENTS } from "./markdown-components";
+import { MarkdownContent } from "./MarkdownContent";
 import { BoardTopicStatusBadge } from "./StatusBadge";
 
 export interface BoardTopicTimelineProps {
@@ -84,6 +82,105 @@ const MESSAGE_KIND_META: Record<
   answer: { label: "答复", variant: "done" },
   artifact: { label: "产物", variant: "secondary" }
 };
+
+const BoardMessageRow = memo(function BoardMessageRow({
+  msg,
+  onOpenRunInWorkbench
+}: {
+  msg: BoardMessage;
+  onOpenRunInWorkbench?: (runId: string, threadId?: string | null) => void;
+}) {
+  const kindMeta = MESSAGE_KIND_META[msg.kind];
+  const isOpenQuestion = msg.kind === "question" && msg.question_state === "open";
+  const actorLabel = `${msg.actor_profile || msg.actor_scope}${msg.source_node ? `@${msg.source_node}` : ""}`;
+  const msgRunId = typeof msg.data?.run_id === "string" ? msg.data.run_id.trim() : "";
+  const msgThreadId =
+    typeof msg.data?.thread_id === "string" && msg.data.thread_id.trim()
+      ? msg.data.thread_id.trim()
+      : null;
+
+  return (
+    <article
+      data-testid={`board-message-row-${msg.id}`}
+      data-message-kind={msg.kind}
+      className={cn(
+        "px-3 py-3 space-y-1.5",
+        isOpenQuestion && "border-l-2 border-l-[var(--status-approval)] bg-[var(--status-approval)]/5"
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Badge variant={kindMeta.variant}>{kindMeta.label}</Badge>
+          {msgRunId ? (
+            <Badge variant="outline" className="font-mono text-[10px]">
+              [run]
+            </Badge>
+          ) : null}
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {msg.actor_scope}
+          </Badge>
+          <span className="truncate font-mono text-[11px] font-medium text-foreground">
+            {actorLabel}
+          </span>
+          {msg.kind === "question" && msg.question_state ? (
+            <Badge
+              variant={
+                msg.question_state === "open"
+                  ? "approval"
+                  : msg.question_state === "answered"
+                    ? "done"
+                    : "outline"
+              }
+            >
+              {QUESTION_STATE_LABEL[msg.question_state] ?? msg.question_state}
+            </Badge>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted-foreground tabular-nums">
+          <span>#{msg.seq}</span>
+          <span>{formatShortTime(msg.created_at)}</span>
+        </div>
+      </div>
+
+      <div className="ahub-markdown text-foreground">
+        <MarkdownContent content={msg.text_md} />
+      </div>
+
+      {msg.kind === "question" && msg.question_options.length > 0 ? (
+        <div className="flex flex-wrap gap-1 pt-0.5">
+          {msg.question_options.map((opt, idx) => (
+            <span
+              key={`${msg.id}-preview-opt-${idx}`}
+              className="rounded-[4px] border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+            >
+              {opt}
+            </span>
+          ))}
+        </div>
+      ) : null}
+
+      {renderStructuredDataPreview(msg)}
+
+      {msgRunId && onOpenRunInWorkbench ? (
+        <div className="pt-1">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid={`board-msg-open-run-${msg.id}`}
+            data-run-id={msgRunId}
+            onClick={() => onOpenRunInWorkbench(msgRunId, msgThreadId)}
+            className="min-h-11 md:min-h-0 md:h-6 px-2.5 md:px-2 font-mono text-xs md:text-[11px]"
+          >
+            <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>查看执行 {msgRunId}</span>
+          </Button>
+        </div>
+      ) : null}
+    </article>
+  );
+});
 
 const QUESTION_STATE_LABEL: Record<string, string> = {
   open: "待答复",
@@ -408,9 +505,7 @@ export function BoardTopicTimeline({
         </div>
 
         <div className="ahub-markdown text-xs text-foreground">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-            {q.text_md}
-          </ReactMarkdown>
+          <MarkdownContent content={q.text_md} />
         </div>
 
         {isAdmin ? (
@@ -724,101 +819,13 @@ export function BoardTopicTimeline({
                 该主题暂无消息。可在下方发布备注、交接摘要或提问。
               </div>
             ) : (
-              messages.map((msg) => {
-                const kindMeta = MESSAGE_KIND_META[msg.kind];
-                const isOpenQuestion = msg.kind === "question" && msg.question_state === "open";
-                const actorLabel = `${msg.actor_profile || msg.actor_scope}${msg.source_node ? `@${msg.source_node}` : ""}`;
-                const msgRunId =
-                  typeof msg.data?.run_id === "string" ? msg.data.run_id.trim() : "";
-                const msgThreadId =
-                  typeof msg.data?.thread_id === "string" && msg.data.thread_id.trim()
-                    ? msg.data.thread_id.trim()
-                    : null;
-                return (
-                  <article
-                    key={msg.id}
-                    data-testid={`board-message-row-${msg.id}`}
-                    data-message-kind={msg.kind}
-                    className={cn(
-                      "px-3 py-3 space-y-1.5",
-                      isOpenQuestion && "border-l-2 border-l-[var(--status-approval)] bg-[var(--status-approval)]/5"
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <Badge variant={kindMeta.variant}>{kindMeta.label}</Badge>
-                        {msgRunId ? (
-                          <Badge variant="outline" className="font-mono text-[10px]">
-                            [run]
-                          </Badge>
-                        ) : null}
-                        <Badge variant="outline" className="font-mono text-[10px]">
-                          {msg.actor_scope}
-                        </Badge>
-                        <span className="truncate font-mono text-[11px] font-medium text-foreground">
-                          {actorLabel}
-                        </span>
-                        {msg.kind === "question" && msg.question_state ? (
-                          <Badge
-                            variant={
-                              msg.question_state === "open"
-                                ? "approval"
-                                : msg.question_state === "answered"
-                                  ? "done"
-                                  : "outline"
-                            }
-                          >
-                            {QUESTION_STATE_LABEL[msg.question_state] ?? msg.question_state}
-                          </Badge>
-                        ) : null}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted-foreground tabular-nums">
-                        <span>#{msg.seq}</span>
-                        <span>{formatShortTime(msg.created_at)}</span>
-                      </div>
-                    </div>
-
-                    <div className="ahub-markdown text-foreground">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                        {msg.text_md}
-                      </ReactMarkdown>
-                    </div>
-
-                    {msg.kind === "question" && msg.question_options.length > 0 ? (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {msg.question_options.map((opt, idx) => (
-                          <span
-                            key={`${msg.id}-preview-opt-${idx}`}
-                            className="rounded-[4px] border border-border bg-muted/40 px-1.5 py-0.5 text-[11px] text-muted-foreground"
-                          >
-                            {opt}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-
-                    {renderStructuredDataPreview(msg)}
-
-                    {msgRunId && onOpenRunInWorkbench ? (
-                      <div className="pt-1">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          data-testid={`board-msg-open-run-${msg.id}`}
-                          data-run-id={msgRunId}
-                          onClick={() => onOpenRunInWorkbench(msgRunId, msgThreadId)}
-                          className="min-h-11 md:min-h-0 md:h-6 px-2.5 md:px-2 font-mono text-xs md:text-[11px]"
-                        >
-                          <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                          <span>查看执行 {msgRunId}</span>
-                        </Button>
-                      </div>
-                    ) : null}
-                  </article>
-                );
-              })
+              messages.map((msg) => (
+                <BoardMessageRow
+                  key={msg.id}
+                  msg={msg}
+                  onOpenRunInWorkbench={onOpenRunInWorkbench}
+                />
+              ))
             )}
           </div>
 

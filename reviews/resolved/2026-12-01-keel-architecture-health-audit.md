@@ -4,7 +4,7 @@
 - **审计日期**：2026-12-01
 - **审计基准**：`HEAD 92ccaa2`（`v0.3.1` 后 1 个提交；证据窗口 `d540f3a` 至 `92ccaa2`，涵盖 18 天演进周期、约 `99,544` LOC、D1 迁移 `0001`–`0012` 共 16 张表）
 - **Keel 工作流**：`Governance`（全仓健康度与边界漂移审计）→ `Decision`（承重结构演进方案比较）
-- **当前状态**：**已裁决并转化（Pending Implementation Closure）** —— 全部 5 项架构决策与 6 项子裁决已确认并转化为正式提案 [RFC-0003-architecture-consolidation.md](../../docs/rfcs/RFC-0003-architecture-consolidation.md)；按 `reviews/` 治理约定，待 Wave 0–4 实施与验证全部闭环后迁入 `reviews/resolved/`
+- **当前状态**：**已闭环（Resolved — Local Implementation & Verification Closed; Remote D1 0013/0014 & Release Deploy Pending User Approval）** —— 全部 5 项架构决策、6 项子裁决与 Wave 0–4 本地实施及全量回归门禁均已闭环并迁入 `reviews/resolved/`；远端 D1 `0013`/`0014` 迁移与发版部署待用户显式确认后按 [RFC-0003-architecture-consolidation.md](../../docs/rfcs/RFC-0003-architecture-consolidation.md) §6 执行
 
 > **使用声明**：本文档为架构审查与决策留痕记录，**不直接作为编码或发布实施依据**；开发实施与契约变更须以 [RFC-0003-architecture-consolidation.md](../../docs/rfcs/RFC-0003-architecture-consolidation.md) 及同步更新后的 `docs/01`–`07`、`docs/schemas/*.schema.json` 为准。
 
@@ -103,8 +103,8 @@
 本报告全部内容完成以下闭环后，方可从 `reviews/pending/` 迁入 `reviews/resolved/`：
 
 - [x] 审计结论与 5 项承重决策全部转化为正式架构提案 [RFC-0003-architecture-consolidation.md](../../docs/rfcs/RFC-0003-architecture-consolidation.md)
-- [ ] **Wave 0**：全部 P0-1 ~ P0-6、P1-1 ~ P1-6、`release.yml` 门禁、`tsbuildinfo` 清理与 150 行死队列消费者清除完成并通过回归验证
-- [ ] **Wave 1**：D1-B（`packages/contracts` + 7/7 Schema 真实校验）、D5-F1（退役 `.tla` + 真实 `db.ts` 属性测试）、D5-C1（CDP 拆片 + `eval-ui-smoke` 进 CI）、`cli-contract-replay` 诚实更名及 `docs/` 记录分层闭环
-- [ ] **Wave 2**：D2-B（Worker 按域切片断环 + Cron 兜底 + `v1/v2` 密钥环）与 D3-B/B2/M1（`0013` 迁移退役 `nodes.default_notify_*` + RFC-0002 Slice D 异步 Discord 卡片回刷）闭环
-- [ ] **Wave 3**：D4-B/A1/S1（`runner.Driver` 接缝 + `0014` 放宽 `agent` 枚举 + 首个 `ACPDriver` 受控执行面试点）闭环
-- [ ] **Wave 4**：D5-B（Web 状态反转矫正、按需拆包与生产隐藏 `__AHUB_EVAL__`）闭环
+- [x] **Wave 0**：全部 P0-1 ~ P0-6、P1-1 ~ P1-6、`release.yml` 门禁、`tsbuildinfo` 清理与 150 行死队列消费者清除完成并通过回归验证（`make test-unit` Go 全包 + Worker `135/135` + Web `28/28` 全绿，`git ls-files '*tsbuildinfo*'` 为空）
+- [x] **Wave 1**：D1-B（`@ahub/contracts` + `7/7` Schema 真实运行时校验 `175` 例）、D5-F1（退役 `.tla` + 真实 `db.ts` 属性测试）、D5-C1（模块化 `evals/web/cdp/` + `make eval-ui-smoke` `13.74s` 接入 CI）、`cli-contract-replay` 诚实更名（`make eval-agent` `E-01`–`E-15` `3/3` `100%`）、`I-2`/`I-4`/`I-7` 真实不变量补齐及 `docs/` 记录分层闭环
+- [x] **Wave 2**：D2-B（`apps/hub-worker/src/domains/` 9 域垂直切片零循环依赖 + Cron 三项兜底 + `v1`/`v2` 密钥环）与 D3-B/B2/M1（`planNotificationDeliveries` 单一决策引擎 + `0013_retire_node_default_notify.sql` 退役 `nodes.default_notify_*` 与 `global_legacy` + RFC-0002 Slice D 异步 Discord 卡片回刷 `I-20`）闭环（`PRAGMA foreign_key_check` `0` 异常）
+- [x] **Wave 3**：D4-B/A1/S1（`internal/runner` `Driver` 接缝 + 拆分 `CLIDriver` 与 Prompt 迁 `stdin` + `0014_relax_agent_enum.sql` SQLite `GLOB` 放宽 `agent` 枚举与节点能力白名单 + 首个受控执行面 `ACPDriver` 试点 + 进程组防孤儿）闭环（`TestInvariant_Wave3_CustomAgentAndACPPilot` `5/5` 与 `make build-cross` 5 平台 `CGO_ENABLED=0` 静态产物全绿）
+- [x] **Wave 4**：D5-B（`App.tsx` 由 `3,339` 行收敛至 `141` 行并抽离 `useHubSession`/`useUrlSync`、面板细粒度直订 Zustand、`React.lazy` 拆包使清洁生产入口包 `index-CLzHS6Xh.js` 降至 `356.93 kB` / gzip `105.43 kB` 且 `0` 处 `__AHUB_EVAL__`、Markdown `React.memo` 渲染隔离及移除 4 个无用/外壳依赖）闭环（`lint-hygiene` 58 文件全绿、`make eval-ui-smoke` `13.74s`、`make eval-ui` 全 10 阶段 CDP `156.8s` 全绿：`UI==D1`、ring-buffer=`500`、CLS=`0`、mobile overflow=`0`）

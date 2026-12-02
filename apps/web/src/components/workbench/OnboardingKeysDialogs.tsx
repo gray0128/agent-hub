@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { Bot, Download, KeyRound, Pencil, Plus, Terminal, Trash2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,8 @@ import { formatShortTime } from "@/lib/utils";
 import { useFleetStore } from "@/stores/fleet-store";
 import type { ApiKeyRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
-import { DiscordAppsPanel } from "./DiscordAppsPanel";
+
+import { DiscordAppsPanelLazy } from "@/lib/lazy-views";
 
 export interface OnboardingDialogProps {
   open: boolean;
@@ -128,7 +129,7 @@ export function OnboardingDialog({
   authScope = null,
   onApplyToken
 }: OnboardingDialogProps) {
-  const hasSession = Boolean(authenticated || token);
+  const hasSession = Boolean(authenticated);
   const canIssueKeys = !authScope || authScope === "admin";
   const [nodeName, setNodeName] = useState("macmini");
   const [issuedToken, setIssuedToken] = useState("");
@@ -401,7 +402,7 @@ export function KeysDialog({
   authenticated = false,
   authScope = null
 }: KeysDialogProps) {
-  const hasSession = Boolean(authenticated || token);
+  const hasSession = Boolean(authenticated);
   const isAdmin = authScope === "admin";
   const fleetNodes = useFleetStore((s) => s.nodes);
   const nodeIds = fleetNodes.map((n) => n.id);
@@ -450,6 +451,7 @@ export function KeysDialog({
       setConfirmRevokeId(null);
       setDiscordRegisterKeyId(null);
       if (isAdmin) {
+        void DiscordAppsPanelLazy.preload().catch(() => {});
         void loadKeys();
       } else {
         setKeys([]);
@@ -1055,13 +1057,21 @@ export function KeysDialog({
             )}
           </div>
 
-          <DiscordAppsPanel
-            token={token}
-            keys={keys}
-            refreshVersion={keysMutationVersion}
-            registerKeyId={discordRegisterKeyId}
-            onCloseRegister={() => setDiscordRegisterKeyId(null)}
-          />
+          <Suspense
+            fallback={
+              <div className="min-h-[80px] py-4 text-center text-xs text-muted-foreground">
+                Discord Bot 管理加载中...
+              </div>
+            }
+          >
+            <DiscordAppsPanelLazy
+              token={token}
+              keys={keys}
+              refreshVersion={keysMutationVersion}
+              registerKeyId={discordRegisterKeyId}
+              onCloseRegister={() => setDiscordRegisterKeyId(null)}
+            />
+          </Suspense>
         </div>
         )}
       </DialogContent>

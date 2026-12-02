@@ -1,6 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -11,6 +9,7 @@ import {
   ShieldAlert,
   Terminal
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,15 +19,25 @@ import {
   shouldIgnoreGlobalShortcut
 } from "@/lib/keyboard";
 import { cn, formatShortDateTime, formatShortTime } from "@/lib/utils";
-import type { AuthScope } from "@/stores/workbench-store";
+import {
+  ackNativeEvent,
+  answerBoardQuestion,
+  openBoardTopicFromInbox,
+  openNativeFromInbox,
+  openRunFromInbox,
+  resolveRun
+} from "@/lib/workbench-actions";
+import { useBoardStore } from "@/stores/board-store";
+import { useNativeActivityStore } from "@/stores/native-activity-store";
+import { useTaskStore } from "@/stores/task-store";
+import { useWorkbenchStore } from "@/stores/workbench-store";
 import type {
-  AnswerBoardQuestionPayload,
   BoardMessage,
   BoardTopic,
   NativeEventView,
   RunRecord
 } from "@/types";
-import { MARKDOWN_COMPONENTS } from "./markdown-components";
+import { MarkdownContent } from "./MarkdownContent";
 import { BoardTopicStatusBadge, RunStatusBadge } from "./StatusBadge";
 
 export type InboxDomainFilter = "all" | "board" | "runs" | "native";
@@ -72,45 +81,41 @@ export type UnifiedInboxItem =
     };
 
 export interface PendingInboxProps {
-  topics: BoardTopic[];
-  messagesByTopicId: Record<string, BoardMessage[]>;
-  runs: RunRecord[];
-  nativeEvents: NativeEventView[];
-  authScope: AuthScope | null;
-  selectedItemKey: string | null;
   isDesktop: boolean;
-  answeringIds: Record<string, boolean>;
-  acknowledgingIds: Record<string, boolean>;
-  onSelectItemKey: (key: string | null) => void;
-  onAnswerBoardQuestion: (
-    messageId: string,
-    payload: AnswerBoardQuestionPayload
-  ) => Promise<boolean>;
-  onResolveRun: (runId: string) => Promise<void>;
-  onAckNativeEvent: (eventId: string, scope: "single" | "session") => Promise<void>;
-  onOpenBoardTopic: (topicId: string) => void;
-  onOpenRunInWorkbench: (run: RunRecord) => void;
-  onOpenNativeInWorkbench: (event: NativeEventView) => void;
 }
 
-export function PendingInbox({
-  topics,
-  messagesByTopicId,
-  runs,
-  nativeEvents,
-  authScope,
-  selectedItemKey,
-  isDesktop,
-  answeringIds,
-  acknowledgingIds,
-  onSelectItemKey,
-  onAnswerBoardQuestion,
-  onResolveRun,
-  onAckNativeEvent,
-  onOpenBoardTopic,
-  onOpenRunInWorkbench,
-  onOpenNativeInWorkbench
-}: PendingInboxProps) {
+export function PendingInbox({ isDesktop }: PendingInboxProps) {
+  const { topics, messagesByTopicId } = useBoardStore(
+    useShallow((s) => ({
+      topics: s.topics,
+      messagesByTopicId: s.messagesByTopicId
+    }))
+  );
+  const runs = useTaskStore((s) => s.runs);
+  const nativeEvents = useNativeActivityStore((s) => s.events);
+  const {
+    authScope,
+    selectedItemKey,
+    answeringIds,
+    acknowledgingIds,
+    onSelectItemKey
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      authScope: s.authScope,
+      selectedItemKey: s.selectedInboxItemKey,
+      answeringIds: s.answeringQuestionIds,
+      acknowledgingIds: s.acknowledgingIds,
+      onSelectItemKey: s.setSelectedInboxItemKey
+    }))
+  );
+
+  const onAnswerBoardQuestion = answerBoardQuestion;
+  const onResolveRun = resolveRun;
+  const onAckNativeEvent = ackNativeEvent;
+  const onOpenBoardTopic = openBoardTopicFromInbox;
+  const onOpenRunInWorkbench = openRunFromInbox;
+  const onOpenNativeInWorkbench = openNativeFromInbox;
+
   const isAdmin = authScope === "admin";
   const [domainFilter, setDomainFilter] = useState<InboxDomainFilter>("all");
   const [answerDraftByMsgId, setAnswerDraftByMsgId] = useState<Record<string, string>>({});
@@ -709,9 +714,7 @@ export function PendingInbox({
                 </div>
 
                 <div className="rounded-[6px] border border-border bg-card p-3 ahub-markdown">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                    {message.text_md}
-                  </ReactMarkdown>
+                  <MarkdownContent content={message.text_md} />
                 </div>
 
                 {topic?.latest_handoff ? (
@@ -726,9 +729,7 @@ export function PendingInbox({
                       </span>
                     </div>
                     <div className="ahub-markdown text-muted-foreground">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                        {topic.latest_handoff.text_md}
-                      </ReactMarkdown>
+                      <MarkdownContent content={topic.latest_handoff.text_md} />
                     </div>
                   </div>
                 ) : null}
@@ -869,9 +870,7 @@ export function PendingInbox({
                 ) : null}
                 {run.summary ? (
                   <div className="rounded-[6px] border border-border bg-card p-3 ahub-markdown">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                      {run.summary}
-                    </ReactMarkdown>
+                    <MarkdownContent content={run.summary} />
                   </div>
                 ) : null}
               </div>
@@ -950,9 +949,7 @@ export function PendingInbox({
                   <span>{formatShortTime(event.created_at)}</span>
                 </div>
                 <div className="rounded-[6px] border border-border bg-card p-3 ahub-markdown">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                    {event.summary || "需要本机终端人工确认。"}
-                  </ReactMarkdown>
+                  <MarkdownContent content={event.summary || "需要本机终端人工确认。"} />
                 </div>
               </div>
 
@@ -1003,3 +1000,5 @@ export function PendingInbox({
     </section>
   );
 }
+
+export default PendingInbox;

@@ -1,9 +1,13 @@
+import {
+  LABEL_KEY_RE,
+  LABEL_VALUE_RE,
+  MAX_LABEL_FILTERS,
+  MAX_RUN_LABEL_VALUE_CHARS
+} from "@ahub/contracts";
 import { create } from "zustand";
-import type { AgentName, EffortLevel, RunRecord } from "@/types";
+import type { AgentName, ApiScope, EffortLevel, NotifyTarget, RunRecord } from "@/types";
 
-export const MAX_LABEL_FILTERS = 8;
-export const LABEL_KEY_RE = /^[a-z0-9][a-z0-9._/-]{0,63}$/;
-export const LABEL_VALUE_RE = /^[^\u0000-\u001f\u007f]*$/;
+export { LABEL_KEY_RE, LABEL_VALUE_RE, MAX_LABEL_FILTERS };
 
 export function parseLabelFilterKv(
   raw: string
@@ -20,8 +24,8 @@ export function parseLabelFilterKv(
   if (!LABEL_KEY_RE.test(key)) {
     return { ok: false, error: "标签键须为 1-64 位小写字母、数字或 . _ / -" };
   }
-  if ([...value].length > 128 || !LABEL_VALUE_RE.test(value)) {
-    return { ok: false, error: "标签值须 <= 128 字符且不含控制字符" };
+  if ([...value].length > MAX_RUN_LABEL_VALUE_CHARS || !LABEL_VALUE_RE.test(value)) {
+    return { ok: false, error: `标签值须 <= ${MAX_RUN_LABEL_VALUE_CHARS} 字符且不含控制字符` };
   }
   return { ok: true, kv: `${key}=${value}`, key, value };
 }
@@ -39,13 +43,38 @@ export function runMatchesLabelFilters(run: RunRecord, filters: string[]): boole
   return true;
 }
 
+export function areLabelFiltersEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
+export function computeMatchedRunIds(
+  fetchedRuns: RunRecord[],
+  allRuns: RunRecord[],
+  filters: string[]
+): Set<string> {
+  const nextIds = new Set(fetchedRuns.map((r) => r.id));
+  for (const r of allRuns) {
+    if (runMatchesLabelFilters(r, filters)) {
+      nextIds.add(r.id);
+    } else if (r.labels !== undefined) {
+      nextIds.delete(r.id);
+    }
+  }
+  return nextIds;
+}
+
 export type ThemeMode = "dark" | "light";
 export type AuthStatus = "checking" | "authenticated" | "unauthenticated";
-export type AuthScope = "admin" | "client" | "node";
+export type AuthScope = ApiScope;
+
+export function hasAuthenticatedSession(authStatus: AuthStatus): boolean {
+  return authStatus === "authenticated";
+}
 export type WorkspaceMode = "board" | "inbox" | "runs";
 export type LeftRailTab = "threads" | "native" | "nodes";
 export type CenterPaneMode = "controlled" | "native";
 export type InspectorTab = "events" | "queue" | "lineage" | "control" | "deliveries";
+export type NotifyDialogTab = "webpush" | "channels" | "routes";
 export type StreamStatus = "connecting" | "connected" | "disconnected";
 
 export interface ComposerDraft {
@@ -56,7 +85,7 @@ export interface ComposerDraft {
   model: string;
   effort: EffortLevel;
   sandbox: boolean;
-  notifyTarget: "none" | "webhook" | "grok";
+  notifyTarget: NotifyTarget;
   boardTopicId: string | null;
   prompt: string;
 }
@@ -64,9 +93,11 @@ export interface ComposerDraft {
 interface WorkbenchState {
   theme: ThemeMode;
   token: string;
+  authRevision: number;
   authStatus: AuthStatus;
   authKind: string | null;
   authScope: AuthScope | null;
+  sessionExpired: boolean;
   streamStatus: StreamStatus;
   workspaceMode: WorkspaceMode;
   selectedInboxItemKey: string | null;
@@ -75,9 +106,13 @@ interface WorkbenchState {
   activeTab: InspectorTab;
   threadQuery: string;
   labelFilters: string[];
+  labelMatchedRunIds: Set<string> | null;
+  labelFilterLoading: boolean;
+  labelFilterError: string | null;
   onboardingOpen: boolean;
   keysDialogOpen: boolean;
   browserNotifyOpen: boolean;
+  notifyDialogTab: NotifyDialogTab;
   mobileLeftOpen: boolean;
   mobileRightOpen: boolean;
   boardMobileLeftOpen: boolean;
@@ -86,10 +121,19 @@ interface WorkbenchState {
   errorBanner: string | null;
   composerNotice: string | null;
   composer: ComposerDraft;
+  submittingRun: boolean;
+  retryingRunIds: Record<string, boolean>;
+  redeliveringIds: Record<string, boolean>;
+  acknowledgingIds: Record<string, boolean>;
+  answeringQuestionIds: Record<string, boolean>;
+  submittingBoardMessage: boolean;
+  updatingBoardTopic: boolean;
+  boardDispatchingRun: boolean;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setToken: (token: string) => void;
   setAuthState: (authStatus: AuthStatus, authKind?: string | null, authScope?: AuthScope | null) => void;
+  markSessionExpired: (message: string) => void;
   setStreamStatus: (status: StreamStatus) => void;
   setWorkspaceMode: (mode: WorkspaceMode) => void;
   setSelectedInboxItemKey: (key: string | null) => void;
@@ -101,9 +145,14 @@ interface WorkbenchState {
   addLabelFilter: (kv: string) => void;
   removeLabelFilter: (kv: string) => void;
   clearLabelFilters: () => void;
+  setLabelMatchedRunIds: (ids: Set<string> | null) => void;
+  setLabelFilterLoading: (loading: boolean) => void;
+  setLabelFilterError: (err: string | null) => void;
+  syncRunInLabelMatches: (run: RunRecord) => void;
   setOnboardingOpen: (open: boolean) => void;
   setKeysDialogOpen: (open: boolean) => void;
   setBrowserNotifyOpen: (open: boolean) => void;
+  openBrowserNotify: (tab?: NotifyDialogTab) => void;
   setMobileLeftOpen: (open: boolean) => void;
   setMobileRightOpen: (open: boolean) => void;
   setBoardMobileLeftOpen: (open: boolean) => void;
@@ -112,6 +161,14 @@ interface WorkbenchState {
   setErrorBanner: (msg: string | null) => void;
   setComposerNotice: (msg: string | null) => void;
   patchComposer: (patch: Partial<ComposerDraft>) => void;
+  setSubmittingRun: (submitting: boolean) => void;
+  setRetryingRun: (runId: string, busy: boolean) => void;
+  setRedelivering: (key: string, busy: boolean) => void;
+  setAcknowledging: (eventId: string, busy: boolean) => void;
+  setAnsweringQuestion: (messageId: string, busy: boolean) => void;
+  setSubmittingBoardMessage: (submitting: boolean) => void;
+  setUpdatingBoardTopic: (updating: boolean) => void;
+  setBoardDispatchingRun: (dispatching: boolean) => void;
 }
 
 function readInitialTheme(): ThemeMode {
@@ -150,12 +207,29 @@ function applyThemeToDom(theme: ThemeMode): void {
   document.documentElement.style.colorScheme = theme;
 }
 
+function patchBusyRecord(
+  prev: Record<string, boolean>,
+  key: string,
+  busy: boolean
+): Record<string, boolean> {
+  if (busy) {
+    if (prev[key]) return prev;
+    return { ...prev, [key]: true };
+  }
+  if (!(key in prev)) return prev;
+  const next = { ...prev };
+  delete next[key];
+  return next;
+}
+
 export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   theme: readInitialTheme(),
   token: readInitialToken(),
+  authRevision: 0,
   authStatus: "checking",
   authKind: null,
   authScope: null,
+  sessionExpired: false,
   streamStatus: "connecting",
   workspaceMode: "board",
   selectedInboxItemKey: null,
@@ -164,9 +238,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   activeTab: "events",
   threadQuery: "",
   labelFilters: [],
+  labelMatchedRunIds: null,
+  labelFilterLoading: false,
+  labelFilterError: null,
   onboardingOpen: false,
   keysDialogOpen: false,
   browserNotifyOpen: false,
+  notifyDialogTab: "webpush",
   mobileLeftOpen: false,
   mobileRightOpen: false,
   boardMobileLeftOpen: false,
@@ -178,7 +256,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     mode: "reply",
     nodeId: "",
     workdir: "",
-    agent: "agy",
+    agent: "",
     model: "",
     effort: "",
     sandbox: true,
@@ -186,6 +264,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     boardTopicId: null,
     prompt: ""
   },
+  submittingRun: false,
+  retryingRunIds: {},
+  redeliveringIds: {},
+  acknowledgingIds: {},
+  answeringQuestionIds: {},
+  submittingBoardMessage: false,
+  updatingBoardTopic: false,
+  boardDispatchingRun: false,
 
   setTheme: (theme) => {
     applyThemeToDom(theme);
@@ -198,15 +284,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       return { theme: next };
     }),
   setToken: (token) => {
+    const cleaned = token.trim();
     try {
-      localStorage.setItem("ahub-token", token.trim());
+      localStorage.setItem("ahub-token", cleaned);
     } catch {
       // ignore
     }
-    set({ token: token.trim(), authStatus: "checking", authKind: null, authScope: null, errorBanner: null });
+    set((state) => ({
+      token: cleaned,
+      authRevision: state.authRevision + 1,
+      authStatus: "checking",
+      authKind: null,
+      authScope: null,
+      sessionExpired: false,
+      errorBanner: null
+    }));
   },
   setAuthState: (authStatus, authKind = null, authScope = null) =>
-    set({ authStatus, authKind, authScope }),
+    set((state) => ({
+      authStatus,
+      authKind,
+      authScope,
+      sessionExpired: authStatus === "authenticated" ? false : state.sessionExpired
+    })),
+  markSessionExpired: (message) =>
+    set({
+      authStatus: "unauthenticated",
+      authKind: null,
+      authScope: null,
+      sessionExpired: true,
+      errorBanner: message
+    }),
   setStreamStatus: (streamStatus) => set({ streamStatus }),
   setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
   setSelectedInboxItemKey: (selectedInboxItemKey) => set({ selectedInboxItemKey }),
@@ -242,9 +350,32 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       return { labelFilters: next };
     }),
   clearLabelFilters: () => set({ labelFilters: [] }),
+  setLabelMatchedRunIds: (labelMatchedRunIds) => set({ labelMatchedRunIds }),
+  setLabelFilterLoading: (labelFilterLoading) => set({ labelFilterLoading }),
+  setLabelFilterError: (labelFilterError) => set({ labelFilterError }),
+  syncRunInLabelMatches: (run) =>
+    set((state) => {
+      if (state.labelFilters.length === 0 || state.labelMatchedRunIds === null) {
+        return state;
+      }
+      const matches = runMatchesLabelFilters(run, state.labelFilters);
+      const currentlyIncluded = state.labelMatchedRunIds.has(run.id);
+      if (matches === currentlyIncluded) {
+        return state;
+      }
+      const nextIds = new Set(state.labelMatchedRunIds);
+      if (matches) {
+        nextIds.add(run.id);
+      } else {
+        nextIds.delete(run.id);
+      }
+      return { labelMatchedRunIds: nextIds };
+    }),
   setOnboardingOpen: (onboardingOpen) => set({ onboardingOpen }),
   setKeysDialogOpen: (keysDialogOpen) => set({ keysDialogOpen }),
   setBrowserNotifyOpen: (browserNotifyOpen) => set({ browserNotifyOpen }),
+  openBrowserNotify: (tab = "webpush") =>
+    set({ notifyDialogTab: tab, browserNotifyOpen: true }),
   setMobileLeftOpen: (mobileLeftOpen) => set({ mobileLeftOpen }),
   setMobileRightOpen: (mobileRightOpen) => set({ mobileRightOpen }),
   setBoardMobileLeftOpen: (boardMobileLeftOpen) => set({ boardMobileLeftOpen }),
@@ -255,5 +386,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   patchComposer: (patch) =>
     set((state) => ({
       composer: { ...state.composer, ...patch }
-    }))
+    })),
+  setSubmittingRun: (submittingRun) => set({ submittingRun }),
+  setRetryingRun: (runId, busy) =>
+    set((state) => ({
+      retryingRunIds: patchBusyRecord(state.retryingRunIds, runId, busy)
+    })),
+  setRedelivering: (key, busy) =>
+    set((state) => ({
+      redeliveringIds: patchBusyRecord(state.redeliveringIds, key, busy)
+    })),
+  setAcknowledging: (eventId, busy) =>
+    set((state) => ({
+      acknowledgingIds: patchBusyRecord(state.acknowledgingIds, eventId, busy)
+    })),
+  setAnsweringQuestion: (messageId, busy) =>
+    set((state) => ({
+      answeringQuestionIds: patchBusyRecord(state.answeringQuestionIds, messageId, busy)
+    })),
+  setSubmittingBoardMessage: (submittingBoardMessage) => set({ submittingBoardMessage }),
+  setUpdatingBoardTopic: (updatingBoardTopic) => set({ updatingBoardTopic }),
+  setBoardDispatchingRun: (boardDispatchingRun) => set({ boardDispatchingRun })
 }));

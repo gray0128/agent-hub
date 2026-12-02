@@ -8,45 +8,28 @@ import {
   Info,
   Terminal
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { cn, formatBytes, formatShortTime, shellQuote } from "@/lib/utils";
+import { buildNativeResumeCommand, cn, formatBytes, formatShortTime } from "@/lib/utils";
+import {
+  ackNativeEvent,
+  createControlledRunFromNative,
+  openNativeDeliveries
+} from "@/lib/workbench-actions";
+import {
+  getNativeSessionKey,
+  useNativeActivityStore
+} from "@/stores/native-activity-store";
+import { useWorkbenchStore } from "@/stores/workbench-store";
 import type { NativeEventView } from "@/types";
 import { CopyButton } from "./CopyButton";
-import { MARKDOWN_COMPONENTS } from "./markdown-components";
+import { MarkdownContent } from "./MarkdownContent";
+
+export { buildNativeResumeCommand };
 
 const LONG_OUTPUT_CHARS = 4000;
 const LONG_OUTPUT_LINES = 60;
-
-export function buildNativeResumeCommand(
-  ev: Pick<NativeEventView, "agent" | "native_session_id" | "workdir">
-): { command: string; supportsSessionFlag: boolean } {
-  const sid = ev.native_session_id.trim();
-  const dir = ev.workdir.trim();
-  const prefix = dir ? `cd -- ${shellQuote(dir)} && ` : "";
-  if (!sid) {
-    return { command: `${prefix}${ev.agent}`, supportsSessionFlag: ev.agent !== "grok" };
-  }
-  switch (ev.agent) {
-    case "claude":
-      return { command: `${prefix}claude --resume ${shellQuote(sid)}`, supportsSessionFlag: true };
-    case "agy":
-      return {
-        command: `${prefix}agy --conversation ${shellQuote(sid)}`,
-        supportsSessionFlag: true
-      };
-    case "codex":
-      return { command: `${prefix}codex resume ${shellQuote(sid)}`, supportsSessionFlag: true };
-    case "pi":
-      return { command: `${prefix}pi --session ${shellQuote(sid)}`, supportsSessionFlag: true };
-    case "omp":
-      return { command: `${prefix}omp --resume=${shellQuote(sid)}`, supportsSessionFlag: true };
-    case "grok":
-      return { command: `${prefix}grok`, supportsSessionFlag: false };
-  }
-}
 
 function eventKindMeta(kind: NativeEventView["event_kind"]): {
   label: string;
@@ -101,27 +84,62 @@ function notifyStatusMeta(status: NativeEventView["notify_status"]): {
   }
 }
 
-export interface NativeActivityPaneProps {
-  events: NativeEventView[];
-  selectedEventId: string | null;
-  hasActiveFilter: boolean;
-  acknowledgingIds: Record<string, boolean>;
-  onSelectEvent: (eventId: string) => void;
-  onAckEvent: (eventId: string, scope: "single" | "session") => void;
-  onOpenDeliveries: (eventId: string) => void;
-  onCreateControlledRun: (anchorEvent: NativeEventView, sessionEvents: NativeEventView[]) => void;
-}
+export function NativeActivityPane() {
+  const {
+    nativeEvents,
+    selectedSessionKey,
+    selectedNativeEventId,
+    nativeViewMode,
+    nativeFilterMode,
+    nativeOnlySelectedNode,
+    nativeSearchQuery,
+    onSelectEvent
+  } = useNativeActivityStore(
+    useShallow((s) => ({
+      nativeEvents: s.events,
+      selectedSessionKey: s.selectedSessionKey,
+      selectedNativeEventId: s.selectedEventId,
+      nativeViewMode: s.viewMode,
+      nativeFilterMode: s.filterMode,
+      nativeOnlySelectedNode: s.onlySelectedNode,
+      nativeSearchQuery: s.searchQuery,
+      onSelectEvent: s.selectEvent
+    }))
+  );
+  const acknowledgingIds = useWorkbenchStore((s) => s.acknowledgingIds);
 
-export function NativeActivityPane({
-  events,
-  selectedEventId,
-  hasActiveFilter,
-  acknowledgingIds,
-  onSelectEvent,
-  onAckEvent,
-  onOpenDeliveries,
-  onCreateControlledRun
-}: NativeActivityPaneProps) {
+  const events = useMemo(() => {
+    if (nativeViewMode === "timeline") {
+      if (selectedNativeEventId) {
+        const target = nativeEvents.find((e) => e.id === selectedNativeEventId);
+        if (target) {
+          const sKey = getNativeSessionKey(target);
+          return nativeEvents.filter((e) => getNativeSessionKey(e) === sKey);
+        }
+      }
+      return nativeEvents;
+    }
+    if (!selectedSessionKey) {
+      return [];
+    }
+    return nativeEvents.filter((e) => getNativeSessionKey(e) === selectedSessionKey);
+  }, [nativeEvents, nativeViewMode, selectedNativeEventId, selectedSessionKey]);
+
+  const selectedEventId = useMemo(() => {
+    if (selectedNativeEventId) {
+      const found = nativeEvents.find((e) => e.id === selectedNativeEventId);
+      if (found) return found.id;
+    }
+    return events[0]?.id ?? null;
+  }, [events, nativeEvents, selectedNativeEventId]);
+
+  const hasActiveFilter = Boolean(
+    nativeSearchQuery.trim() || nativeFilterMode !== "all" || nativeOnlySelectedNode
+  );
+  const onAckEvent = ackNativeEvent;
+  const onOpenDeliveries = openNativeDeliveries;
+  const onCreateControlledRun = createControlledRunFromNative;
+
   const [expandedBodies, setExpandedBodies] = useState<Record<string, boolean>>({});
 
   const orderedEvents = useMemo(
@@ -354,9 +372,7 @@ export function NativeActivityPane({
                         isLongSummary && !bodyExpanded && "max-h-[30rem] overflow-hidden"
                       )}
                     >
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                        {ev.summary}
-                      </ReactMarkdown>
+                      <MarkdownContent content={ev.summary} />
                       {isLongSummary && !bodyExpanded ? (
                         <div
                           aria-hidden="true"
@@ -414,10 +430,16 @@ export function NativeActivityPane({
                 >
                   {resumeInfo.command}
                 </code>
-                {!resumeInfo.supportsSessionFlag && anchorEvent?.agent === "grok" ? (
-                  <span className="text-[10px] text-muted-foreground">
-                    （grok 无原生会话恢复参数，仅进入工作目录）
-                  </span>
+                {!resumeInfo.supportsSessionFlag && anchorEvent ? (
+                  anchorEvent.agent === "grok" ? (
+                    <span className="text-[10px] text-muted-foreground">
+                      （grok 无原生会话恢复参数，仅进入工作目录）
+                    </span>
+                  ) : anchorEvent.native_session_id.trim() ? (
+                    <span className="text-[10px] text-muted-foreground">
+                      （{anchorEvent.agent} 无预置会话恢复参数，仅进入工作目录）
+                    </span>
+                  ) : null
                 ) : null}
               </div>
             ) : null}

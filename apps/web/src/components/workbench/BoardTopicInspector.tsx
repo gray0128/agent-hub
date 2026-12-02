@@ -1,6 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { ExternalLink, GitBranch, Pin, PinOff, Plus, Send, Terminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,6 +11,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  getAgentProtocol,
   getAvailableAgents,
   matchWorkspacePathForTopic,
   resolveBoardTopicDispatchTarget
@@ -28,7 +27,7 @@ import type {
   RunRecord
 } from "@/types";
 import { CopyButton } from "./CopyButton";
-import { MARKDOWN_COMPONENTS } from "./markdown-components";
+import { MarkdownContent } from "./MarkdownContent";
 import { BoardTopicStatusBadge, RunStatusBadge } from "./StatusBadge";
 
 export interface BoardTopicInspectorProps {
@@ -91,9 +90,11 @@ export function BoardTopicInspector({
   const [dispatchOpen, setDispatchOpen] = useState(false);
   const [dispatchNodeId, setDispatchNodeId] = useState("");
   const [dispatchWorkdir, setDispatchWorkdir] = useState("");
-  const [dispatchAgent, setDispatchAgent] = useState<AgentName>("agy");
+  const [dispatchAgent, setDispatchAgent] = useState<AgentName>("");
   const [dispatchDelaySec, setDispatchDelaySec] = useState<"0" | "60" | "300" | "1800">("0");
   const [dispatchPrompt, setDispatchPrompt] = useState("");
+
+  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   const preferredNode = useMemo(
     () => nodes.find((n) => n.status === "online") ?? nodes[0] ?? null,
@@ -119,7 +120,7 @@ export function BoardTopicInspector({
         const avail = getAvailableAgents(resolved.node);
         setDispatchNodeId(resolved.node.id);
         setDispatchWorkdir(resolved.workdir);
-        setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "agy")));
+        setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "")));
       }
       return;
     }
@@ -132,15 +133,21 @@ export function BoardTopicInspector({
       setDispatchWorkdir(
         matchWorkspacePathForTopic(activeNode, topic) ?? activeNode.workspaces[0]?.path ?? ""
       );
-      setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "agy")));
+      setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "")));
       return;
+    }
+    const activeAvail = getAvailableAgents(activeNode);
+    if (activeAvail.length === 0) {
+      if (dispatchAgent !== "") setDispatchAgent("");
+    } else if (!activeAvail.includes(dispatchAgent)) {
+      setDispatchAgent(activeAvail[0]);
     }
     if (!dispatchWorkdir && activeNode.workspaces.length > 0) {
       setDispatchWorkdir(
         matchWorkspacePathForTopic(activeNode, topic) ?? activeNode.workspaces[0].path
       );
     }
-  }, [dispatchNodeId, dispatchWorkdir, nodes, preferredNode, topic, topicMatchKey]);
+  }, [dispatchAgent, dispatchNodeId, dispatchWorkdir, nodes, preferredNode, topic, topicMatchKey]);
 
   const selectedDispatchNode = useMemo(
     () => nodes.find((n) => n.id === dispatchNodeId) ?? preferredNode,
@@ -153,7 +160,13 @@ export function BoardTopicInspector({
   );
 
   async function handleQuickDispatchSubmit() {
-    if (!topic || !selectedDispatchNode || !dispatchWorkdir.trim() || !dispatchPrompt.trim()) {
+    if (
+      !topic ||
+      !selectedDispatchNode ||
+      !dispatchAgent ||
+      !dispatchWorkdir.trim() ||
+      !dispatchPrompt.trim()
+    ) {
       return;
     }
     const delay = Number(dispatchDelaySec);
@@ -439,9 +452,7 @@ export function BoardTopicInspector({
 
                 {handoff.text_md ? (
                   <div className="ahub-markdown border-t border-border pt-2">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                      {handoff.text_md}
-                    </ReactMarkdown>
+                    <MarkdownContent content={handoff.text_md} />
                   </div>
                 ) : null}
               </div>
@@ -528,7 +539,7 @@ export function BoardTopicInspector({
                           setDispatchAgent(
                             nextAgents.includes(dispatchAgent)
                               ? dispatchAgent
-                              : (nextAgents[0] ?? "agy")
+                              : (nextAgents[0] ?? "")
                           );
                         }}
                       >
@@ -563,18 +574,35 @@ export function BoardTopicInspector({
 
                     <div className="grid grid-cols-2 gap-1.5">
                       <Select
-                        value={dispatchAgent}
-                        onValueChange={(v) => setDispatchAgent(v as AgentName)}
+                        disabled={dispatchAgents.length === 0}
+                        value={dispatchAgent || undefined}
+                        onValueChange={(v) => setDispatchAgent(v)}
                       >
-                        <SelectTrigger aria-label="快捷派发 Agent" data-testid="board-quick-dispatch-agent">
-                          <SelectValue />
+                        <SelectTrigger
+                          aria-label="快捷派发 Agent"
+                          data-testid="board-quick-dispatch-agent"
+                          disabled={dispatchAgents.length === 0}
+                        >
+                          <SelectValue
+                            placeholder={dispatchAgents.length === 0 ? "暂无可用 Agent" : "选择 Agent"}
+                          />
                         </SelectTrigger>
                         <SelectContent>
-                          {dispatchAgents.map((a) => (
-                            <SelectItem key={a} value={a}>
-                              {a}
-                            </SelectItem>
-                          ))}
+                          {dispatchAgents.map((a) => {
+                            const proto = getAgentProtocol(selectedDispatchNode, a);
+                            return (
+                              <SelectItem key={a} value={a}>
+                                <span className="inline-flex items-center gap-1.5 font-mono">
+                                  <span>{a}</span>
+                                  {proto === "acp" ? (
+                                    <span className="rounded-[3px] border border-border bg-muted px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                                      ACP
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </SelectItem>
+                            );
+                          })}
                         </SelectContent>
                       </Select>
 
@@ -596,6 +624,12 @@ export function BoardTopicInspector({
                       </Select>
                     </div>
 
+                    {selectedDispatchNode && dispatchAgents.length === 0 ? (
+                      <div className="rounded-[5px] border border-border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
+                        该节点未上报可用 Agent 能力，暂不可派发任务。
+                      </div>
+                    ) : null}
+
                     <Textarea
                       value={dispatchPrompt}
                       onChange={(e) => setDispatchPrompt(e.target.value)}
@@ -612,6 +646,7 @@ export function BoardTopicInspector({
                         disabled={
                           dispatchingRun ||
                           !selectedDispatchNode ||
+                          !dispatchAgent ||
                           !dispatchWorkdir.trim() ||
                           !dispatchPrompt.trim()
                         }
@@ -664,9 +699,16 @@ export function BoardTopicInspector({
                         </Button>
                       </div>
                       <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground tabular-nums">
-                        <span className="truncate">
-                          {r.node_id} · {r.agent}
-                          {r.plan_key ? ` · ${r.plan_key}` : ""}
+                        <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                          <span className="truncate">
+                            {r.node_id} · {r.agent}
+                            {r.plan_key ? ` · ${r.plan_key}` : ""}
+                          </span>
+                          {getAgentProtocol(nodesById.get(r.node_id), r.agent) === "acp" ? (
+                            <span className="shrink-0 rounded-[3px] border border-border bg-muted/60 px-1 py-px text-[9px] font-medium uppercase tracking-wider text-muted-foreground">
+                              ACP
+                            </span>
+                          ) : null}
                         </span>
                         <span className="shrink-0">{formatShortTime(r.created_at)}</span>
                       </div>

@@ -21,12 +21,13 @@ import {
   Sliders,
   XCircle
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { DEFAULT_NODE_NOTIFY_EVENTS, PUSH_EVENT_FILTER_OPTIONS } from "@/lib/browser-notify";
+import { apiClient } from "@/lib/api-client";
+import { getReadyAgentEntries } from "@/lib/capabilities";
 import {
   cn,
   type EventTone,
@@ -36,22 +37,39 @@ import {
   formatShortTime,
   summarizeRunEvent
 } from "@/lib/utils";
-import type { InspectorTab } from "@/stores/workbench-store";
+import {
+  cancelRun,
+  jumpToBoardTopic,
+  pickWorkspace,
+  redeliverChannel,
+  retryRun,
+  selectRunFromInspector,
+  toggleNodeDrain,
+  updateNodeConcurrency
+} from "@/lib/workbench-actions";
+import { useFleetStore } from "@/stores/fleet-store";
+import {
+  getDeliverySourceKey,
+  getNativeSessionKey,
+  useNativeActivityStore
+} from "@/stores/native-activity-store";
+import { useTaskStore } from "@/stores/task-store";
+import {
+  hasAuthenticatedSession,
+  type InspectorTab,
+  useWorkbenchStore
+} from "@/stores/workbench-store";
 import type {
-  ApiKeyRecord,
   DeliveryChannelKind,
   DeliverySourceKind,
-  NativeEventView,
-  NodeRecord,
-  NotificationDeliveryRecord,
   NotifyRouteMode,
-  PushEventFilterKey,
   RunEventItem,
   RunRecord
 } from "@/types";
-import type { NotifyDialogTab } from "./BrowserNotifyDialog";
 import { CopyButton } from "./CopyButton";
 import { NodeStatusDot, RunStatusBadge } from "./StatusBadge";
+
+const EMPTY_RUN_EVENTS: RunEventItem[] = [];
 
 function formatDeliveryChannelKind(kind: DeliveryChannelKind): string {
   switch (kind) {
@@ -164,69 +182,188 @@ function SortableQueuedRunRow({
 }
 
 export interface InspectorPaneProps {
-  activeTab: InspectorTab;
-  onTabChange: (tab: InspectorTab) => void;
   inDrawer?: boolean;
-  selectedRun: RunRecord | null;
-  allRuns: RunRecord[];
-  selectedNode: NodeRecord | null;
-  botKeys?: ApiKeyRecord[];
-  events: RunEventItem[];
-  canViewDeliveries?: boolean;
-  deliveryTarget?:
-    | { kind: "native_event"; event: NativeEventView }
-    | { kind: "run"; run: RunRecord }
-    | null;
-  deliveries?: NotificationDeliveryRecord[];
-  deliveriesLoading?: boolean;
-  redeliveringIds?: Record<string, boolean>;
-  onRedeliverChannel?: (
-    sourceKind: DeliverySourceKind,
-    sourceId: string,
-    deliveryId?: string
-  ) => void;
-  onSelectRun: (runId: string) => void;
-  onCancelRun: (runId: string, cascade: boolean) => void;
-  onRetryRun?: (runId: string) => void;
-  retryingRunIds?: Record<string, boolean>;
-  onOpenBoardTopic?: (topicId: string) => void;
-  onToggleNodeDrain: (node: NodeRecord) => void;
-  onUpdateNodeConcurrency: (nodeId: string, maxConcurrency: number) => void;
-  onUpdateNodeDefaultNotify?: (nodeId: string, keyId: string | null) => void;
-  onUpdateNodeDefaultNotifyEvents?: (nodeId: string, events: PushEventFilterKey[]) => void;
-  onOpenNotifyChannels?: (tab?: NotifyDialogTab) => void;
-  onPickWorkspace: (nodeId: string, workdir: string) => void;
 }
 
-const UNBOUND_NOTIFY_VALUE = "__unbound__";
+export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
+  const {
+    activeTab,
+    onTabChange,
+    authScope,
+    authStatus,
+    token,
+    centerMode,
+    composerNodeId,
+    retryingRunIds,
+    redeliveringIds,
+    openBrowserNotify
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      activeTab: s.activeTab,
+      onTabChange: s.setActiveTab,
+      authScope: s.authScope,
+      authStatus: s.authStatus,
+      token: s.token,
+      centerMode: s.centerMode,
+      composerNodeId: s.composer.nodeId,
+      retryingRunIds: s.retryingRunIds,
+      redeliveringIds: s.redeliveringIds,
+      openBrowserNotify: s.openBrowserNotify
+    }))
+  );
+  const { allRuns, selectedThreadId, selectedRunId } = useTaskStore(
+    useShallow((s) => ({
+      allRuns: s.runs,
+      selectedThreadId: s.selectedThreadId,
+      selectedRunId: s.selectedRunId
+    }))
+  );
+  const { nodes, selectedNodeId } = useFleetStore(
+    useShallow((s) => ({
+      nodes: s.nodes,
+      selectedNodeId: s.selectedNodeId
+    }))
+  );
+  const {
+    nativeEvents,
+    nativeViewMode,
+    selectedNativeSessionKey,
+    selectedNativeEventId,
+    deliveriesBySourceKey
+  } = useNativeActivityStore(
+    useShallow((s) => ({
+      nativeEvents: s.events,
+      nativeViewMode: s.viewMode,
+      selectedNativeSessionKey: s.selectedSessionKey,
+      selectedNativeEventId: s.selectedEventId,
+      deliveriesBySourceKey: s.deliveriesBySourceKey
+    }))
+  );
 
-export function InspectorPane({
-  activeTab,
-  onTabChange,
-  inDrawer = false,
-  selectedRun,
-  allRuns,
-  selectedNode,
-  botKeys = [],
-  events,
-  canViewDeliveries = false,
-  deliveryTarget = null,
-  deliveries = [],
-  deliveriesLoading = false,
-  redeliveringIds = {},
-  onRedeliverChannel,
-  onSelectRun,
-  onCancelRun,
-  onRetryRun,
-  retryingRunIds = {},
-  onOpenBoardTopic,
-  onToggleNodeDrain,
-  onUpdateNodeConcurrency,
-  onUpdateNodeDefaultNotify,
-  onUpdateNodeDefaultNotifyEvents,
-  onOpenNotifyChannels,
-  onPickWorkspace
-}: InspectorPaneProps) {
+  const selectedRun = useMemo(() => {
+    if (selectedRunId) {
+      const found = allRuns.find((r) => r.id === selectedRunId);
+      if (found) return found;
+    }
+    if (!selectedThreadId) return null;
+    const threadRuns = allRuns
+      .filter((r) => r.thread_id === selectedThreadId)
+      .slice()
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id));
+    return threadRuns[threadRuns.length - 1] ?? null;
+  }, [allRuns, selectedRunId, selectedThreadId]);
+
+  const activeRunId = selectedRun?.id ?? null;
+  const events = useTaskStore((s) =>
+    activeRunId ? s.eventsByRunId[activeRunId] ?? EMPTY_RUN_EVENTS : EMPTY_RUN_EVENTS
+  );
+
+  const selectedNode = useMemo(() => {
+    const id = selectedRun?.node_id ?? composerNodeId ?? selectedNodeId;
+    return nodes.find((n) => n.id === id) ?? nodes[0] ?? null;
+  }, [composerNodeId, nodes, selectedNodeId, selectedRun?.node_id]);
+
+  const activeNativeEvent = useMemo(() => {
+    if (selectedNativeEventId) {
+      const found = nativeEvents.find((e) => e.id === selectedNativeEventId);
+      if (found) return found;
+    }
+    if (nativeViewMode === "timeline") {
+      return nativeEvents[0] ?? null;
+    }
+    if (!selectedNativeSessionKey) return null;
+    return nativeEvents.find((e) => getNativeSessionKey(e) === selectedNativeSessionKey) ?? null;
+  }, [nativeEvents, nativeViewMode, selectedNativeEventId, selectedNativeSessionKey]);
+
+  const canViewDeliveries = authScope === "admin";
+  const deliveryTarget = useMemo(() => {
+    if (!canViewDeliveries) return null;
+    if (centerMode === "native" && activeNativeEvent) {
+      return { kind: "native_event" as const, event: activeNativeEvent };
+    }
+    if (selectedRun) {
+      return { kind: "run" as const, run: selectedRun };
+    }
+    return null;
+  }, [activeNativeEvent, canViewDeliveries, centerMode, selectedRun]);
+
+  const deliveries = useMemo(() => {
+    if (!deliveryTarget) return [];
+    const key =
+      deliveryTarget.kind === "native_event"
+        ? getDeliverySourceKey("native_event", deliveryTarget.event.id)
+        : getDeliverySourceKey("run", deliveryTarget.run.id);
+    return deliveriesBySourceKey[key] ?? [];
+  }, [deliveriesBySourceKey, deliveryTarget]);
+
+  const deliveryTargetKind: DeliverySourceKind | null = deliveryTarget?.kind ?? null;
+  const deliveryTargetId: string | null =
+    deliveryTarget?.kind === "native_event"
+      ? deliveryTarget.event.id
+      : deliveryTarget?.kind === "run"
+        ? deliveryTarget.run.id
+        : null;
+
+  const [deliveriesLoading, setDeliveriesLoading] = useState(false);
+  const hasSession = hasAuthenticatedSession(authStatus);
+
+  useEffect(() => {
+    if (
+      !hasSession ||
+      authStatus !== "authenticated" ||
+      authScope !== "admin" ||
+      activeTab !== "deliveries" ||
+      !deliveryTargetKind ||
+      !deliveryTargetId
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setDeliveriesLoading(true);
+    if (deliveryTargetKind === "native_event") {
+      const evId = deliveryTargetId;
+      void apiClient
+        .fetchNativeEventDetail(token, evId)
+        .then((res) => {
+          if (cancelled) return;
+          const native = useNativeActivityStore.getState();
+          native.upsertNativeEvent(res.event);
+          native.setDeliveries(getDeliverySourceKey("native_event", evId), res.deliveries);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setDeliveriesLoading(false);
+        });
+    } else {
+      const runId = deliveryTargetId;
+      void apiClient
+        .fetchRunDeliveries(token, runId)
+        .then((res) => {
+          if (cancelled) return;
+          useNativeActivityStore
+            .getState()
+            .setDeliveries(getDeliverySourceKey("run", runId), res.deliveries);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setDeliveriesLoading(false);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, authScope, authStatus, deliveryTargetId, deliveryTargetKind, hasSession, token]);
+
+  const onRedeliverChannel = canViewDeliveries ? redeliverChannel : undefined;
+  const onSelectRun = selectRunFromInspector;
+  const onCancelRun = cancelRun;
+  const onRetryRun = retryRun;
+  const onOpenBoardTopic = jumpToBoardTopic;
+  const onToggleNodeDrain = toggleNodeDrain;
+  const onUpdateNodeConcurrency = updateNodeConcurrency;
+  const onOpenNotifyChannels = canViewDeliveries ? openBrowserNotify : undefined;
+  const onPickWorkspace = pickWorkspace;
+
   const [expandedEvents, setExpandedEvents] = useState<Record<string, boolean>>({});
   const [wsQuery, setWsQuery] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -340,21 +477,10 @@ export function InspectorPane({
     );
   }, [selectedNode?.workspaces, wsQuery]);
 
-  const agentCapabilities = useMemo(() => {
-    const map = selectedNode?.capabilities?.agents ?? {};
-    return Object.entries(map).filter(([, cfg]) => cfg.enabled !== false && cfg.available !== false);
-  }, [selectedNode?.capabilities?.agents]);
-
-  const eligibleBotKeys = useMemo(() => {
-    if (!selectedNode) return [];
-    return botKeys.filter(
-      (k) =>
-        k.scope === "client" &&
-        k.revoked_at === null &&
-        k.has_webhook &&
-        (k.allowed_nodes.length === 0 || k.allowed_nodes.includes(selectedNode.id))
-    );
-  }, [botKeys, selectedNode]);
+  const agentCapabilities = useMemo(
+    () => getReadyAgentEntries(selectedNode),
+    [selectedNode]
+  );
 
   return (
     <aside
@@ -907,10 +1033,22 @@ export function InspectorPane({
                       <Badge
                         key={agentName}
                         variant="outline"
-                        className="font-mono text-[10px]"
-                        title={cfg.default_model ? `默认模型: ${cfg.default_model}` : undefined}
+                        className="font-mono text-[10px] gap-1"
+                        title={
+                          [
+                            cfg.protocol ? `协议: ${cfg.protocol.toUpperCase()}` : null,
+                            cfg.default_model ? `默认模型: ${cfg.default_model}` : null
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || undefined
+                        }
                       >
-                        {agentName}
+                        <span>{agentName}</span>
+                        {cfg.protocol === "acp" ? (
+                          <span className="rounded-[2px] border border-border/80 bg-muted px-1 text-[9px] uppercase tracking-wider text-muted-foreground">
+                            ACP
+                          </span>
+                        ) : null}
                         {cfg.default_model ? ` (${cfg.default_model})` : ""}
                       </Badge>
                     ))}
@@ -964,138 +1102,25 @@ export function InspectorPane({
                 </div>
               </div>
 
-              {onUpdateNodeDefaultNotify ? (
+              {onOpenNotifyChannels ? (
                 <div className="space-y-1.5 border-b border-border pb-2.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="node-default-notify" className="text-muted-foreground">
-                      默认 Bot 通知通道
-                    </label>
-                    {selectedNode.default_notify_key_id && selectedNode.default_notify_valid === false ? (
-                      <Badge variant="failed" data-testid="node-notify-invalid-badge" className="text-[10px]">
-                        通道失效/已吊销
-                      </Badge>
-                    ) : selectedNode.default_notify_key_id ? (
-                      <Badge variant="done" data-testid="node-notify-valid-badge" className="font-mono text-[10px]">
-                        {selectedNode.default_notify_webhook_host || "已绑定"}
-                      </Badge>
-                    ) : (
-                      <span className="text-[11px] text-muted-foreground">未绑定</span>
-                    )}
-                  </div>
-                  {eligibleBotKeys.length > 0 || selectedNode.default_notify_key_id ? (
-                    <Select
-                      value={selectedNode.default_notify_key_id ?? UNBOUND_NOTIFY_VALUE}
-                      onValueChange={(v) =>
-                        onUpdateNodeDefaultNotify(
-                          selectedNode.id,
-                          v === UNBOUND_NOTIFY_VALUE ? null : v
-                        )
-                      }
+                    <span className="text-muted-foreground">通知路由</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="inspector-open-notify-routes-btn"
+                      onClick={() => onOpenNotifyChannels("routes")}
+                      className="min-h-11 md:min-h-0 md:h-7"
                     >
-                      <SelectTrigger
-                        id="node-default-notify"
-                        aria-label="默认 Bot 通知通道"
-                        data-testid="node-default-notify-select"
-                      >
-                        <SelectValue placeholder="未绑定（不通知）" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value={UNBOUND_NOTIFY_VALUE} data-testid="node-notify-option-unbound">
-                          未绑定（不通知）
-                        </SelectItem>
-                        {eligibleBotKeys.map((k) => (
-                          <SelectItem key={k.id} value={k.id} data-testid={`node-notify-option-${k.id}`}>
-                            {k.name} ({k.notify_webhook_host || "webhook"})
-                          </SelectItem>
-                        ))}
-                        {selectedNode.default_notify_key_id &&
-                        !eligibleBotKeys.some((k) => k.id === selectedNode.default_notify_key_id) ? (
-                          <SelectItem value={selectedNode.default_notify_key_id}>
-                            {selectedNode.default_notify_key_name || selectedNode.default_notify_key_id}
-                            {selectedNode.default_notify_valid === false ? "（已失效）" : ""}
-                          </SelectItem>
-                        ) : null}
-                      </SelectContent>
-                    </Select>
-                  ) : (
-                    <div className="text-[11px] text-muted-foreground">
-                      可在「API Keys」为 client 凭证配置 Bot Webhook 后在此绑定
-                    </div>
-                  )}
-
-                  {selectedNode.default_notify_key_id && onUpdateNodeDefaultNotifyEvents ? (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-medium text-muted-foreground">
-                          默认 Bot 推送事件
-                        </span>
-                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                          {
-                            (
-                              selectedNode.default_notify_events ??
-                              DEFAULT_NODE_NOTIFY_EVENTS
-                            ).length
-                          }
-                          /{PUSH_EVENT_FILTER_OPTIONS.length}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {PUSH_EVENT_FILTER_OPTIONS.map((opt) => {
-                          const currentEvents =
-                            selectedNode.default_notify_events ??
-                            DEFAULT_NODE_NOTIFY_EVENTS;
-                          const active = currentEvents.includes(opt.key);
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              aria-pressed={active}
-                              data-testid={`node-notify-event-toggle-${opt.key}`}
-                              onClick={() => {
-                                const nextSet = new Set(currentEvents);
-                                if (active) {
-                                  nextSet.delete(opt.key);
-                                } else {
-                                  nextSet.add(opt.key);
-                                }
-                                const ordered = PUSH_EVENT_FILTER_OPTIONS.map((o) => o.key).filter((k) =>
-                                  nextSet.has(k)
-                                );
-                                onUpdateNodeDefaultNotifyEvents(selectedNode.id, ordered);
-                              }}
-                              className={cn(
-                                "min-h-11 md:min-h-0 md:h-7 rounded-md border px-2.5 md:px-2 text-xs md:text-[11px] font-medium transition-colors",
-                                active
-                                  ? "border-primary/40 bg-primary/10 text-foreground"
-                                  : "border-border bg-transparent text-muted-foreground hover:text-foreground"
-                              )}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  <div className="pt-1 text-[11px] leading-relaxed text-muted-foreground">
-                    <span>
-                      原生终端活动默认仅归集至任务中心；按「设备 + 项目」分流至 Bark / Discord 请前往
-                    </span>
-                    {onOpenNotifyChannels ? (
-                      <button
-                        type="button"
-                        data-testid="inspector-open-notify-routes-btn"
-                        onClick={() => onOpenNotifyChannels("routes")}
-                        className="ml-1 inline-flex min-h-11 md:min-h-0 items-center font-medium text-[var(--status-running)] hover:underline cursor-pointer"
-                      >
-                        通知渠道
-                      </button>
-                    ) : (
-                      <span className="ml-1 font-medium text-foreground">通知渠道</span>
-                    )}
-                    <span>配置。</span>
+                      <Bell className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      配置路由规则
+                    </Button>
                   </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground text-pretty">
+                    在「通知渠道 → 路由规则」按设备与项目统一配置 Bark / Discord / Bot Webhook 推送。
+                  </p>
                 </div>
               ) : null}
 

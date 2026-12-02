@@ -21,13 +21,12 @@ export class HubStreamClient {
 
   start(): void {
     this.stopped = false;
+    if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.closeSocket();
     this.connect();
-  }
-
-  updateToken(token: string): void {
-    if (this.token === token) return;
-    this.token = token;
-    this.restart();
   }
 
   restart(): void {
@@ -81,11 +80,13 @@ export class HubStreamClient {
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket || this.stopped) return;
       this.retryDelay = 1000;
       this.callbacks.onStatusChange("connected");
     };
 
     socket.onmessage = (event) => {
+      if (this.ws !== socket || this.stopped) return;
       if (typeof event.data !== "string") return;
       try {
         const parsed = JSON.parse(event.data) as StreamFrame;
