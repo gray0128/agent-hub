@@ -1,55 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { createRequire, registerHooks } from "node:module";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { shortCircuit: true, url: "mock:cloudflare-workers" };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".md") &&
-      !specifier.endsWith(".sh") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "mock:cloudflare-workers") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-      };
-    }
-    if (url.startsWith("file://") && (url.endsWith(".md") || url.endsWith(".sh"))) {
-      const content = fs.readFileSync(fileURLToPath(url), "utf8");
-      return {
-        format: "module",
-        source: `export default ${JSON.stringify(content)};`,
-        shortCircuit: true
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
+import "./helpers/ts-loader.mjs";
+import { createSqliteD1 } from "./helpers/sqlite-d1.mjs";
 
 const hereDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(hereDir, "../../..");
-const migrationsDir = path.resolve(hereDir, "../migrations");
 
 const workerModule = await import("../src/index.ts");
 const worker = workerModule.default;
@@ -69,68 +28,6 @@ const validateErrorEnvelope = ajv.compile({
   $defs: boardSchema.$defs,
   $ref: "#/$defs/ErrorEnvelope"
 });
-
-function createSqliteD1() {
-  const sqlite = new DatabaseSync(":memory:");
-  const migrationFiles = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of migrationFiles) {
-    const sql = fs.readFileSync(path.join(migrationsDir, file), "utf8");
-    sqlite.exec(sql);
-  }
-
-  function createStatement(sql, boundArgs = []) {
-    return {
-      bind(...params) {
-        return createStatement(sql, params.map((p) => (p === undefined ? null : p)));
-      },
-      async first() {
-        const stmt = sqlite.prepare(sql);
-        const row = stmt.get(...boundArgs);
-        return row === undefined ? null : { ...row };
-      },
-      async all() {
-        const stmt = sqlite.prepare(sql);
-        const rows = stmt.all(...boundArgs);
-        return { success: true, results: rows.map((r) => ({ ...r })) };
-      },
-      async run() {
-        const stmt = sqlite.prepare(sql);
-        const info = stmt.run(...boundArgs);
-        return {
-          success: true,
-          meta: {
-            changes: Number(info.changes ?? 0),
-            last_row_id: Number(info.lastInsertRowid ?? 0)
-          }
-        };
-      }
-    };
-  }
-
-  return {
-    sqlite,
-    prepare(sql) {
-      return createStatement(sql);
-    },
-    async batch(statements) {
-      sqlite.exec("BEGIN");
-      try {
-        const out = [];
-        for (const s of statements) {
-          out.push(await s.run());
-        }
-        sqlite.exec("COMMIT");
-        return out;
-      } catch (err) {
-        sqlite.exec("ROLLBACK");
-        throw err;
-      }
-    }
-  };
-}
 
 function createTestHarness() {
   const db = createSqliteD1();

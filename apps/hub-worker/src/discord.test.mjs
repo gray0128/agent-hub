@@ -1,57 +1,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
-import { registerHooks } from "node:module";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import "../test/helpers/ts-loader.mjs";
+import { createSqliteD1, migrationsDir } from "../test/helpers/sqlite-d1.mjs";
 
 // RFC-0002 Slice A–C behavior tests (03 §2.8, §4.5; 07 I-18..I-21, MG-8..MG-13). Every Discord credential and
 // ID below is a placeholder; Ed25519 key pairs are generated per test run.
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { shortCircuit: true, url: "mock:cloudflare-workers" };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".md") &&
-      !specifier.endsWith(".sh") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "mock:cloudflare-workers") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-      };
-    }
-    if (url.startsWith("file://") && (url.endsWith(".md") || url.endsWith(".sh"))) {
-      const content = fs.readFileSync(fileURLToPath(url), "utf8");
-      return { format: "module", shortCircuit: true, source: `export default ${JSON.stringify(content)};` };
-    }
-    return nextLoad(url, context);
-  }
-});
-
 const worker = (await import("./index.ts")).default;
 const { upsertNodeHello } = await import("./domains/nodes/repo.ts");
 const { sha256Hex } = await import("./ulid.ts");
-
-const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../migrations");
 
 const APP_ADMIN = "100000000000000001";
 const APP_CLIENT = "100000000000000002";
@@ -69,58 +29,6 @@ const TEXT_UNAUTHORIZED = "当前 Discord 账号未授权";
 const TEXT_STALE_CARD = "卡片已失效";
 const TEXT_FORBIDDEN = "当前 Bot 绑定的 Key 无权执行此动作";
 const TEXT_HANDLED = "已由其他入口处理";
-
-// ---------------------------------------------------------------------------
-// Harness: in-memory D1 over node:sqlite, worker.fetch / worker.queue, mock Discord REST
-// ---------------------------------------------------------------------------
-
-function createSqliteD1({ upToMigration } = {}) {
-  const sqlite = new DatabaseSync(":memory:");
-  const files = fs.readdirSync(migrationsDir).filter((f) => f.endsWith(".sql")).sort();
-  for (const file of files) {
-    if (upToMigration && file > upToMigration) break;
-    sqlite.exec(fs.readFileSync(path.join(migrationsDir, file), "utf8"));
-  }
-  function createStatement(sql, boundArgs = []) {
-    return {
-      bind(...params) {
-        return createStatement(sql, params.map((p) => (p === undefined ? null : p)));
-      },
-      async first() {
-        const row = sqlite.prepare(sql).get(...boundArgs);
-        return row === undefined ? null : { ...row };
-      },
-      async all() {
-        return { success: true, results: sqlite.prepare(sql).all(...boundArgs).map((r) => ({ ...r })) };
-      },
-      async run() {
-        const info = sqlite.prepare(sql).run(...boundArgs);
-        return {
-          success: true,
-          meta: { changes: Number(info.changes ?? 0), last_row_id: Number(info.lastInsertRowid ?? 0) }
-        };
-      }
-    };
-  }
-  return {
-    sqlite,
-    prepare(sql) {
-      return createStatement(sql);
-    },
-    async batch(statements) {
-      sqlite.exec("BEGIN");
-      try {
-        const out = [];
-        for (const s of statements) out.push(await s.run());
-        sqlite.exec("COMMIT");
-        return out;
-      } catch (err) {
-        sqlite.exec("ROLLBACK");
-        throw err;
-      }
-    }
-  };
-}
 
 async function startMockDiscord(t) {
   const state = {

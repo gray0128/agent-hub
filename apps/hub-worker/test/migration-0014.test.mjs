@@ -1,28 +1,10 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-const hereDir = path.dirname(fileURLToPath(import.meta.url));
-const migrationsDir = path.resolve(hereDir, "../migrations");
-
-function loadMigrationSql(filename) {
-  return fs.readFileSync(path.join(migrationsDir, filename), "utf8");
-}
+import "./helpers/ts-loader.mjs";
+import { createSqliteD1, loadMigrationSql } from "./helpers/sqlite-d1.mjs";
 
 function createPre0014Db() {
-  const sqlite = new DatabaseSync(":memory:");
-  const files = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql") && f < "0014_")
-    .sort();
-  for (const file of files) {
-    sqlite.exec(loadMigrationSql(file));
-  }
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  return sqlite;
+  return createSqliteD1({ beforeMigration: "0014_" }).sqlite;
 }
 
 function seedPre0014Fixtures(sqlite) {

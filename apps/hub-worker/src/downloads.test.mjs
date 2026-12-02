@@ -1,40 +1,6 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import { registerHooks } from "node:module";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".md") &&
-      !specifier.endsWith(".sh") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url.startsWith("file://") && (url.endsWith(".md") || url.endsWith(".sh"))) {
-      const content = fs.readFileSync(fileURLToPath(url), "utf8");
-      return {
-        format: "module",
-        source: `export default ${JSON.stringify(content)};`,
-        shortCircuit: true
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
+import "../test/helpers/ts-loader.mjs";
 
 const { handleBinaryDownload, handleBootstrapMd, handleClientBootstrapMd, handleInstallSh, handleSkillMd } =
   await import("./downloads.ts");

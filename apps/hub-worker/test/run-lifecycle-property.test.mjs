@@ -1,60 +1,20 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import "./helpers/ts-loader.mjs";
+import { createSqliteD1 } from "./helpers/sqlite-d1.mjs";
 
-// D5-F1 Real db.ts Randomized State-Machine Property Test (RFC-0003 §4.5.2):
+// D5-F1 Real domains/{runs,plans}/repo.ts Randomized State-Machine Property Test (RFC-0003 §4.5.2):
 // Replaces the retired evals/formal/{RunLifecycle.tla,RunLifecycle.cfg,statecheck_test.go}
 // shadow model by executing deterministic-seed randomized transitions directly against real
-// apps/hub-worker/src/db.ts and apps/hub-worker/src/plans.ts on node:sqlite with the complete
-// apps/hub-worker/migrations/*.sql chain applied.
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { shortCircuit: true, url: "mock:cloudflare-workers" };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".md") &&
-      !specifier.endsWith(".sh") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "mock:cloudflare-workers") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-      };
-    }
-    if (url.startsWith("file://") && (url.endsWith(".md") || url.endsWith(".sh"))) {
-      const content = fs.readFileSync(fileURLToPath(url), "utf8");
-      return {
-        format: "module",
-        source: `export default ${JSON.stringify(content)};`,
-        shortCircuit: true
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
+// apps/hub-worker/src/domains/{runs,plans}/repo.ts on shared strict sqlite-d1.mjs with the
+// complete apps/hub-worker/migrations/*.sql chain applied.
 
 const hereDir = path.dirname(fileURLToPath(import.meta.url));
-const migrationsDir = path.resolve(hereDir, "../migrations");
+const repoRoot = path.resolve(hereDir, "../../..");
+const regressionSeedsPath = path.join(repoRoot, "evals", "seeds", "regression_seeds.txt");
 
 const {
   applyRunStateFrame,
@@ -186,80 +146,48 @@ async function withVirtualClock(startMs, fn) {
   }
 }
 
-function createSqliteD1() {
-  const sqlite = new DatabaseSync(":memory:");
-  const migrationFiles = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  assert.ok(migrationFiles.length >= 12, `Expected >=12 migrations, got ${migrationFiles.length}`);
-  for (const file of migrationFiles) {
-    sqlite.exec(fs.readFileSync(path.join(migrationsDir, file), "utf8"));
-  }
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  const fkErrors = sqlite.prepare("PRAGMA foreign_key_check").all();
-  assert.equal(fkErrors.length, 0, `Fresh migration schema has FK errors: ${JSON.stringify(fkErrors)}`);
+function loadPropertySeeds() {
+  assert.equal(
+    fs.existsSync(regressionSeedsPath),
+    true,
+    `Missing regression seed corpus: ${regressionSeedsPath}`
+  );
+  const fileSeeds = fs
+    .readFileSync(regressionSeedsPath, "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/#.*$/, "").trim())
+    .filter(Boolean)
+    .map((raw) => {
+      const parsed = Number.parseInt(raw, 10);
+      assert.ok(Number.isFinite(parsed) && parsed > 0, `Invalid seed ${raw} in ${regressionSeedsPath}`);
+      return parsed;
+    });
+  assert.ok(fileSeeds.length >= 8, `Expected >=8 regression seeds, got ${fileSeeds.length}`);
 
-  function createStatement(sql, boundArgs = []) {
-    return {
-      bind(...params) {
-        return createStatement(
-          sql,
-          params.map((p) => (p === undefined ? null : p))
-        );
-      },
-      async first() {
-        const row = sqlite.prepare(sql).get(...boundArgs);
-        return row === undefined ? null : { ...row };
-      },
-      async all() {
-        const rows = sqlite.prepare(sql).all(...boundArgs);
-        return { success: true, results: rows.map((r) => ({ ...r })) };
-      },
-      async run() {
-        const info = sqlite.prepare(sql).run(...boundArgs);
-        return {
-          success: true,
-          meta: {
-            changes: Number(info.changes ?? 0),
-            last_row_id: Number(info.lastInsertRowid ?? 0)
-          }
-        };
-      }
-    };
-  }
+  const envRaw = (process.env.AHUB_PROP_SEEDS ?? "").trim();
+  const envSeeds = envRaw
+    ? envRaw
+        .split(",")
+        .map((s) => Number.parseInt(s.trim(), 10))
+        .filter((n) => Number.isFinite(n) && n > 0)
+    : [];
 
-  let batchTail = Promise.resolve();
-
-  return {
-    sqlite,
-    prepare(sql) {
-      return createStatement(sql);
-    },
-    batch(statements) {
-      const runBatch = async () => {
-        sqlite.exec("BEGIN");
-        try {
-          const out = [];
-          for (const s of statements) {
-            out.push(await s.run());
-          }
-          sqlite.exec("COMMIT");
-          return out;
-        } catch (err) {
-          sqlite.exec("ROLLBACK");
-          throw err;
-        }
-      };
-      const next = batchTail.then(runBatch, runBatch);
-      batchTail = next.catch(() => {});
-      return next;
+  const randomCount = Number.parseInt(process.env.AHUB_PROP_RANDOM_COUNT ?? "0", 10);
+  const soakSeeds = [];
+  if (Number.isFinite(randomCount) && randomCount > 0) {
+    const base = (Date.now() % 1_000_000_000) + 1;
+    for (let i = 0; i < randomCount; i++) {
+      soakSeeds.push(base + i * 7919);
     }
-  };
+  }
+
+  return Array.from(new Set([...(envSeeds.length > 0 ? envSeeds : fileSeeds), ...soakSeeds]));
 }
 
 function createClusterHarness(clock) {
   const db = createSqliteD1();
+  const fkErrors = db.sqlite.prepare("PRAGMA foreign_key_check").all();
+  assert.equal(fkErrors.length, 0, `Fresh migration schema has FK errors: ${JSON.stringify(fkErrors)}`);
   const queueMessages = [];
   const env = {
     DB: db,
@@ -674,8 +602,8 @@ async function fireLateTerminalReplays(db, env, sqlite, oracle, runRow, nowIsoSt
   assertAllInvariants(sqlite, oracle, nowIsoStr, `${label}/late-replay`);
 }
 
-test("F1 randomized property suite: real db.ts + plans.ts across 8 deterministic seeds × 100 steps", async () => {
-  const SEEDS = [101, 202, 303, 404, 505, 606, 707, 808];
+test("F1 randomized property suite: real domains/{runs,plans}/repo.ts across regression_seeds.txt × 100 steps", async () => {
+  const SEEDS = loadPropertySeeds();
   const STEPS_PER_SEED = 100;
 
   const coverage = {

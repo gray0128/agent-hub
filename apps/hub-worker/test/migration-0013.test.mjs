@@ -1,49 +1,12 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import { registerHooks } from "node:module";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import "./helpers/ts-loader.mjs";
+import { createSqliteD1, loadMigrationSql } from "./helpers/sqlite-d1.mjs";
 
 const { ROUTE_ID_RE } = await import("@ahub/contracts");
 
-const hereDir = path.dirname(fileURLToPath(import.meta.url));
-const migrationsDir = path.resolve(hereDir, "../migrations");
-
-function loadMigrationSql(filename) {
-  return fs.readFileSync(path.join(migrationsDir, filename), "utf8");
-}
-
 function createPre0013Db() {
-  const sqlite = new DatabaseSync(":memory:");
-  const files = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql") && f < "0013_")
-    .sort();
-  for (const file of files) {
-    sqlite.exec(loadMigrationSql(file));
-  }
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  return sqlite;
+  return createSqliteD1({ beforeMigration: "0013_" }).sqlite;
 }
 
 function seedPre0013Fixtures(sqlite) {

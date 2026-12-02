@@ -1,28 +1,7 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import http from "node:http";
-import { registerHooks } from "node:module";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import "../test/helpers/ts-loader.mjs";
 
 const { toBase64Url, fromBase64Url } = await import("./webhook-crypto.ts");
 const {

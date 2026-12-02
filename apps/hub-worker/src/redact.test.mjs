@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import "../test/helpers/ts-loader.mjs";
 import { buildPromptPreview, redactBoardData, redactJsonValue, redactSecrets } from "./redact.ts";
 
 test("redactSecrets masks tokens and passwords while keeping shell variables", () => {

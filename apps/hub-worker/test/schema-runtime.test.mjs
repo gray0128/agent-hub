@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
-import { createRequire, registerHooks } from "node:module";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import "./helpers/ts-loader.mjs";
+import { createSqliteD1 } from "./helpers/sqlite-d1.mjs";
 
 // D1-B Runtime 7/7 JSON Schema Gate (RFC-0003 §4.1):
 // Exercises real Worker HTTP handlers, queue consumers, Discord Bot cards, native events,
@@ -13,51 +14,9 @@ import { fileURLToPath } from "node:url";
 // node:sqlite D1 running the real migrations chain, validating real runtime outputs against all
 // 7 JSON Schemas in docs/schemas/*.schema.json.
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { shortCircuit: true, url: "mock:cloudflare-workers" };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      !specifier.endsWith(".md") &&
-      !specifier.endsWith(".sh") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "mock:cloudflare-workers") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-      };
-    }
-    if (url.startsWith("file://") && (url.endsWith(".md") || url.endsWith(".sh"))) {
-      const content = fs.readFileSync(fileURLToPath(url), "utf8");
-      return {
-        format: "module",
-        source: `export default ${JSON.stringify(content)};`,
-        shortCircuit: true
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
-
 const hereDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(hereDir, "../../..");
 const schemasDir = path.join(repoRoot, "docs", "schemas");
-const migrationsDir = path.resolve(hereDir, "../migrations");
 
 const worker = (await import("../src/index.ts")).default;
 const { computeAttentionState } = await import("../src/domains/native-activity/repo.ts");
@@ -115,64 +74,6 @@ function assertSchemaInvalid(file, refFragment, payload, label) {
   assert.ok(validate, `Could not resolve schema validator for ${ref}`);
   const ok = validate(payload);
   assert.equal(ok, false, `${label} unexpectedly passed ${file}${refFragment ?? ""}`);
-}
-
-function createSqliteD1() {
-  const sqlite = new DatabaseSync(":memory:");
-  const migrationFiles = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of migrationFiles) {
-    sqlite.exec(fs.readFileSync(path.join(migrationsDir, file), "utf8"));
-  }
-
-  function createStatement(sql, boundArgs = []) {
-    return {
-      bind(...params) {
-        return createStatement(sql, params.map((p) => (p === undefined ? null : p)));
-      },
-      async first() {
-        const row = sqlite.prepare(sql).get(...boundArgs);
-        return row === undefined ? null : { ...row };
-      },
-      async all() {
-        const rows = sqlite.prepare(sql).all(...boundArgs);
-        return { success: true, results: rows.map((r) => ({ ...r })) };
-      },
-      async run() {
-        const info = sqlite.prepare(sql).run(...boundArgs);
-        return {
-          success: true,
-          meta: {
-            changes: Number(info.changes ?? 0),
-            last_row_id: Number(info.lastInsertRowid ?? 0)
-          }
-        };
-      }
-    };
-  }
-
-  return {
-    sqlite,
-    prepare(sql) {
-      return createStatement(sql);
-    },
-    async batch(statements) {
-      sqlite.exec("BEGIN");
-      try {
-        const out = [];
-        for (const s of statements) {
-          out.push(await s.run());
-        }
-        sqlite.exec("COMMIT");
-        return out;
-      } catch (err) {
-        sqlite.exec("ROLLBACK");
-        throw err;
-      }
-    }
-  };
 }
 
 function makeMockWs(initialAttachment) {

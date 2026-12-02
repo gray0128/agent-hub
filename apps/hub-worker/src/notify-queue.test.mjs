@@ -1,42 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import crypto from "node:crypto";
 import http from "node:http";
-import { registerHooks } from "node:module";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-// Resolve bundler-style extensionless TS imports and mock cloudflare:workers for Node ESM test execution
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { shortCircuit: true, url: "mock:cloudflare-workers" };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const candidate = path.resolve(parentDir, `${specifier}.ts`);
-      if (fs.existsSync(candidate)) {
-        return nextResolve(`${specifier}.ts`, context);
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === "mock:cloudflare-workers") {
-      return {
-        shortCircuit: true,
-        format: "module",
-        source: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
+import "../test/helpers/ts-loader.mjs";
+import { createSqliteD1 } from "../test/helpers/sqlite-d1.mjs";
 
 const { processNotifyBatch } = await import("./domains/notifications/queue.ts");
 const { encryptJsonSecret, encryptWebhookConfig, decryptWebhookConfig, toBase64Url } = await import(
@@ -44,340 +11,284 @@ const { encryptJsonSecret, encryptWebhookConfig, decryptWebhookConfig, toBase64U
 );
 const { NodeHub } = await import("./node-hub.ts");
 
-function createMockDb(
-  initialRuns,
+function createRealNotifyDb(
+  initialRuns = [],
   initialKeys = [],
   initialNodes = [],
   initialNativeEvents = [],
   initialDeliveries = [],
   initialWebPush = []
 ) {
+  const db = createSqliteD1();
+  const { sqlite } = db;
+  const now = "2026-11-18T08:00:00.000Z";
   const runList = Array.isArray(initialRuns) ? initialRuns : [initialRuns];
-  const runs = new Map(runList.map((r) => [r.id, { created_by_key_id: null, ...r }]));
-  const keys = new Map(
-    initialKeys.map((k) => [
-      k.id,
-      {
-        scope: "client",
-        bound_node_id: null,
-        allowed_nodes_json: "[]",
-        revoked_at: null,
-        notify_webhook_ciphertext: "",
-        ...k
-      }
-    ])
-  );
-  const nodes = new Map(initialNodes.map((n) => [n.id, { default_notify_key_id: null, ...n }]));
-  const nativeEvents = new Map(
-    initialNativeEvents.map((e) => [e.id, { notify_key_id: null, notify_error: "", ack_at: null, ...e }])
-  );
-  const deliveries = new Map(initialDeliveries.map((d) => [d.id, { ...d }]));
-  const webPush = new Map(
-    initialWebPush.map((s) => [
-      s.id,
-      {
-        enabled: 1,
-        failure_count: 0,
-        last_sent_at: null,
-        last_error_code: "",
-        last_error_message: "",
-        revoked_at: null,
-        ...s
-      }
-    ])
-  );
+
+  const ensureNode = (nodeId, extra = {}) => {
+    if (!nodeId) return;
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO nodes (
+           id, display_name, os, arch, version, capabilities_json, workspaces_json,
+           status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
+      )
+      .run(
+        nodeId,
+        extra.display_name ?? nodeId,
+        extra.os ?? "darwin",
+        extra.arch ?? "arm64",
+        extra.version ?? "0.4.0",
+        extra.capabilities_json ?? "{}",
+        extra.workspaces_json ?? "[]",
+        extra.status ?? "online",
+        extra.max_concurrency ?? 4,
+        extra.active_runs_count ?? 0,
+        extra.last_seen_at ?? now,
+        extra.created_at ?? now,
+        extra.updated_at ?? now
+      );
+  };
+
+  for (const n of initialNodes) {
+    ensureNode(n.id, n);
+  }
+  for (const r of runList) {
+    ensureNode(r.node_id);
+  }
+  for (const e of initialNativeEvents) {
+    ensureNode(e.node_id);
+  }
+  for (const k of initialKeys) {
+    if (k.bound_node_id) ensureNode(k.bound_node_id);
+  }
+
+  const insertedKeys = new Set();
+  const ensureKey = (k) => {
+    if (!k?.id || insertedKeys.has(k.id)) return;
+    insertedKeys.add(k.id);
+    const sha = k.key_sha256 ?? crypto.createHash("sha256").update(`seed:${k.id}`).digest("hex");
+    sqlite
+      .prepare(
+        `INSERT INTO api_keys (
+           id, name, scope, bound_node_id, key_prefix, key_sha256,
+           allowed_nodes_json, allowed_board_prefixes_json, allow_unsandboxed, max_depth_limit,
+           notify_webhook_ciphertext, notify_webhook_host, revoked_at, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`
+      )
+      .run(
+        k.id,
+        k.name ?? k.id,
+        k.scope ?? "client",
+        k.bound_node_id ?? null,
+        k.key_prefix ?? `ahub_cli_${k.id.slice(-4)}`,
+        sha,
+        k.allowed_nodes_json ?? "[]",
+        k.allowed_board_prefixes_json ?? "[]",
+        k.allow_unsandboxed ?? 0,
+        k.max_depth_limit ?? 1,
+        k.notify_webhook_ciphertext ?? "",
+        k.notify_webhook_host ?? "",
+        k.revoked_at ?? null,
+        k.created_at ?? now
+      );
+  };
+
+  for (const k of initialKeys) {
+    ensureKey(k);
+  }
+  for (const e of initialNativeEvents) {
+    if (e.notify_key_id && !insertedKeys.has(e.notify_key_id)) {
+      ensureKey({ id: e.notify_key_id, scope: "client", notify_webhook_ciphertext: "" });
+    }
+  }
+
+  for (const r of runList) {
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO threads (
+           id, title, node_id, workdir, project_key, agent, native_session_id,
+           status, pinned, sort_order, last_run_id, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0, 100, ?8, ?9, ?9)`
+      )
+      .run(
+        r.thread_id,
+        r.summary ?? r.id,
+        r.node_id,
+        r.workdir ?? "/workspace/demo",
+        "demo",
+        r.agent ?? "agy",
+        r.native_session_id ?? null,
+        r.id,
+        r.created_at ?? now
+      );
+
+    sqlite
+      .prepare(
+        `INSERT INTO runs (
+           id, thread_id, root_run_id, parent_run_id, depth, max_depth,
+           node_id, workdir, agent, model, effort, sandbox, timeout_sec, prompt,
+           status, priority_order, created_by_key_id, resolved_model, resolved_effort,
+           native_session_id, remote_control_url, summary, output_md, output_bytes,
+           error_code, error_message, notify_policy_json, notify_status,
+           lease_expires_at, started_at, finished_at, duration_ms, created_at, updated_at
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5, ?6,
+           ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+           ?15, ?16, ?17, ?18, ?19,
+           ?20, ?21, ?22, ?23, ?24,
+           ?25, ?26, ?27, ?28,
+           ?29, ?30, ?31, ?32, ?33, ?34
+         )`
+      )
+      .run(
+        r.id,
+        r.thread_id,
+        r.root_run_id ?? r.id,
+        r.parent_run_id ?? null,
+        r.depth ?? 0,
+        r.max_depth ?? 1,
+        r.node_id,
+        r.workdir ?? "/workspace/demo",
+        r.agent ?? "agy",
+        r.model ?? "",
+        r.effort ?? "",
+        r.sandbox ?? 1,
+        r.timeout_sec ?? 900,
+        r.prompt ?? "seed prompt",
+        r.status ?? "done",
+        r.priority_order ?? 100,
+        r.created_by_key_id ?? null,
+        r.resolved_model ?? "",
+        r.resolved_effort ?? "",
+        r.native_session_id ?? null,
+        r.remote_control_url ?? "",
+        r.summary ?? "",
+        r.output_md ?? r.summary ?? "",
+        r.output_bytes ?? 0,
+        r.error_code ?? "",
+        r.error_message ?? "",
+        r.notify_policy_json ?? "{}",
+        r.notify_status ?? "none",
+        r.lease_expires_at ?? null,
+        r.started_at ?? null,
+        r.finished_at ?? null,
+        r.duration_ms ?? 0,
+        r.created_at ?? now,
+        r.updated_at ?? now
+      );
+  }
+
+  for (const e of initialNativeEvents) {
+    sqlite
+      .prepare(
+        `INSERT INTO native_events (
+           id, node_id, event_id, agent, event_kind, native_session_id,
+           workdir, title, summary, source, notify_key_id, notify_status,
+           notify_error, ack_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`
+      )
+      .run(
+        e.id,
+        e.node_id,
+        e.event_id ?? `ev:${e.id}`,
+        e.agent ?? "agy",
+        e.event_kind ?? "turn_summary",
+        e.native_session_id ?? "",
+        e.workdir ?? "/workspace/demo",
+        e.title ?? "",
+        e.summary ?? "",
+        e.source ?? "hook",
+        e.notify_key_id ?? null,
+        e.notify_status ?? "none",
+        e.notify_error ?? "",
+        e.ack_at ?? null,
+        e.created_at ?? now,
+        e.updated_at ?? e.created_at ?? now
+      );
+  }
+
+  for (const s of initialWebPush) {
+    const endpointSha =
+      s.endpoint_sha256 ?? crypto.createHash("sha256").update(`push:${s.id}`).digest("hex");
+    sqlite
+      .prepare(
+        `INSERT INTO web_push_subscriptions (
+           id, label, endpoint_sha256, endpoint_host, subscription_ciphertext,
+           node_filter_json, event_filter_json, enabled, failure_count,
+           last_sent_at, last_error_code, last_error_message, revoked_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`
+      )
+      .run(
+        s.id,
+        s.label ?? s.id,
+        endpointSha,
+        s.endpoint_host ?? "127.0.0.1",
+        s.subscription_ciphertext,
+        s.node_filter_json ?? "[]",
+        s.event_filter_json ?? '["run_needs_approval","run_failed","native_interaction_needed"]',
+        s.enabled ?? 1,
+        s.failure_count ?? 0,
+        s.last_sent_at ?? null,
+        s.last_error_code ?? "",
+        s.last_error_message ?? "",
+        s.revoked_at ?? null,
+        s.created_at ?? now,
+        s.updated_at ?? now
+      );
+  }
+
+  for (const d of initialDeliveries) {
+    sqlite
+      .prepare(
+        `INSERT INTO notification_deliveries (
+           id, source_kind, source_id, trigger_event, node_id,
+           channel_kind, channel_id, channel_label, target_host, route_mode,
+           status, attempts, http_status, error_code, error_message,
+           sent_at, created_at, updated_at, external_message_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)`
+      )
+      .run(
+        d.id,
+        d.source_kind,
+        d.source_id,
+        d.trigger_event,
+        d.node_id,
+        d.channel_kind,
+        d.channel_id,
+        d.channel_label ?? d.channel_id,
+        d.target_host ?? "127.0.0.1",
+        d.route_mode ?? "rule",
+        d.status ?? "queued",
+        d.attempts ?? 0,
+        d.http_status ?? null,
+        d.error_code ?? "",
+        d.error_message ?? "",
+        d.sent_at ?? null,
+        d.created_at ?? now,
+        d.updated_at ?? d.created_at ?? now,
+        d.external_message_id ?? ""
+      );
+  }
+
+  const makeReader = (table) => ({
+    get(id) {
+      return sqlite.prepare(`SELECT * FROM ${table} WHERE id = ?1`).get(id) ?? undefined;
+    }
+  });
 
   return {
-    runs,
-    keys,
-    nodes,
-    nativeEvents,
-    deliveries,
-    webPush,
-    prepare(sql) {
-      let args = [];
-      const stmt = {
-        bind(...params) {
-          args = params;
-          return stmt;
-        },
-        async first() {
-          if (sql.includes("FROM notification_deliveries WHERE id = ?1")) {
-            return deliveries.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM api_keys") && sql.includes("WHERE id = ?1")) {
-            return keys.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM web_push_subscriptions") && sql.includes("WHERE id = ?1")) {
-            return webPush.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM runs r") && sql.includes("WHERE r.id = ?1")) {
-            const r = runs.get(args[0]);
-            if (!r) return null;
-            const k = r.created_by_key_id ? keys.get(r.created_by_key_id) ?? null : null;
-            const n = nodes.get(r.node_id) ?? null;
-            const nk = n?.default_notify_key_id ? keys.get(n.default_notify_key_id) ?? null : null;
-            return {
-              ...r,
-              key_scope: k ? k.scope ?? null : null,
-              key_revoked_at: k ? k.revoked_at ?? null : null,
-              key_webhook_ciphertext: k ? k.notify_webhook_ciphertext ?? "" : null,
-              node_default_key_id: n ? n.default_notify_key_id ?? null : null,
-              node_key_scope: nk ? nk.scope ?? null : null,
-              node_key_revoked_at: nk ? nk.revoked_at ?? null : null,
-              node_key_bound_node_id: nk ? nk.bound_node_id ?? null : null,
-              node_key_allowed_nodes_json: nk ? nk.allowed_nodes_json ?? "[]" : null,
-              node_key_webhook_ciphertext: nk ? nk.notify_webhook_ciphertext ?? "" : null
-            };
-          }
-          if (sql.includes("FROM runs WHERE id = ?1")) {
-            const r = runs.get(args[0]);
-            if (!r) return null;
-            if (sql.includes("SELECT notify_status")) {
-              return { notify_status: r.notify_status ?? "none" };
-            }
-            return r;
-          }
-          if (sql.includes("FROM native_events e") && sql.includes("WHERE e.id = ?1")) {
-            const e = nativeEvents.get(args[0]);
-            if (!e) return null;
-            const n = nodes.get(e.node_id) ?? null;
-            const nk = n?.default_notify_key_id ? keys.get(n.default_notify_key_id) ?? null : null;
-            return {
-              ...e,
-              node_default_key_id: n ? n.default_notify_key_id ?? null : null,
-              node_key_scope: nk ? nk.scope ?? null : null,
-              node_key_revoked_at: nk ? nk.revoked_at ?? null : null,
-              node_key_bound_node_id: nk ? nk.bound_node_id ?? null : null,
-              node_key_allowed_nodes_json: nk ? nk.allowed_nodes_json ?? "[]" : null,
-              node_key_webhook_ciphertext: nk ? nk.notify_webhook_ciphertext ?? "" : null
-            };
-          }
-          if (sql.includes("FROM native_events") && sql.includes("WHERE id = ?1")) {
-            return nativeEvents.get(args[0]) ?? null;
-          }
-          if (sql.includes("SELECT COUNT(*) AS cnt") && sql.includes("FROM native_events e")) {
-            let cnt = 0;
-            const cutoff = args[0];
-            for (const ev of nativeEvents.values()) {
-              if (ev.event_kind === "interaction_needed" && ev.ack_at === null && ev.created_at >= cutoff) {
-                cnt += 1;
-              }
-            }
-            return { cnt };
-          }
-          if (sql.includes("SELECT id AS newer_id") && sql.includes("FROM native_events")) {
-            const [nodeId, agent, sessionId, createdAt, id] = args;
-            for (const ev of nativeEvents.values()) {
-              if (
-                ev.node_id === nodeId &&
-                ev.agent === agent &&
-                ev.native_session_id === sessionId &&
-                (ev.created_at > createdAt || (ev.created_at === createdAt && ev.id > id))
-              ) {
-                return { newer_id: ev.id };
-              }
-            }
-            return null;
-          }
-          if (sql.includes("SELECT 1 AS cooldown_hit") && sql.includes("FROM notification_deliveries")) {
-            const [channelKind, channelId, cutoffIso, nodeId, agent, sessionId] = args;
-            for (const d of deliveries.values()) {
-              if (
-                d.source_kind !== "native_event" ||
-                d.status !== "sent" ||
-                (d.trigger_event !== "turn_summary" && d.trigger_event !== "progress") ||
-                d.channel_kind !== channelKind ||
-                d.channel_id !== channelId ||
-                !d.sent_at ||
-                d.sent_at < cutoffIso
-              ) {
-                continue;
-              }
-              const ev = nativeEvents.get(d.source_id);
-              if (ev && ev.node_id === nodeId && ev.agent === agent && ev.native_session_id === sessionId) {
-                return { cooldown_hit: 1 };
-              }
-            }
-            return null;
-          }
-          if (sql.includes("SELECT 1 AS hit") && sql.includes("FROM native_events")) {
-            return null;
-          }
-          return null;
-        },
-        async all() {
-          if (sql.includes("FROM notification_deliveries") && sql.includes("GROUP BY source_id")) {
-            const sourceKind = args[0];
-            const idSet = new Set(args.slice(1));
-            const grouped = new Map();
-            for (const d of deliveries.values()) {
-              if (d.source_kind !== sourceKind || !idSet.has(d.source_id)) continue;
-              const cur = grouped.get(d.source_id) ?? {
-                source_id: d.source_id,
-                total: 0,
-                sent: 0,
-                queued: 0,
-                failed: 0
-              };
-              cur.total += 1;
-              if (d.status === "sent") cur.sent += 1;
-              else if (d.status === "queued") cur.queued += 1;
-              else if (d.status === "failed") cur.failed += 1;
-              grouped.set(d.source_id, cur);
-            }
-            return { results: Array.from(grouped.values()) };
-          }
-          if (
-            sql.includes("FROM notification_deliveries") &&
-            sql.includes("WHERE source_kind = ?1 AND source_id = ?2")
-          ) {
-            return {
-              results: Array.from(deliveries.values()).filter(
-                (d) => d.source_kind === args[0] && d.source_id === args[1]
-              )
-            };
-          }
-          return { results: [] };
-        },
-        async run() {
-          if (sql.includes("UPDATE notification_deliveries")) {
-            const requireQueued = sql.includes("AND status = 'queued'");
-            let changed = 0;
-            if (sql.includes("SET status = 'sent'")) {
-              const d = deliveries.get(args[3]);
-              if (d && (!requireQueued || d.status === "queued")) {
-                d.status = "sent";
-                d.attempts = args[0];
-                d.http_status = args[1];
-                d.error_code = "";
-                d.error_message = "";
-                d.sent_at = args[2];
-                d.updated_at = args[2];
-                changed = 1;
-              }
-            } else if (sql.includes("SET status = 'failed'")) {
-              const d = deliveries.get(args[5]);
-              if (d && (!requireQueued || d.status === "queued")) {
-                d.status = "failed";
-                d.attempts = args[0];
-                d.http_status = args[1];
-                d.error_code = args[2];
-                d.error_message = args[3];
-                d.updated_at = args[4];
-                changed = 1;
-              }
-            } else if (sql.includes("SET status = 'skipped'")) {
-              const d = deliveries.get(args[3]);
-              if (d && (!requireQueued || d.status === "queued")) {
-                d.status = "skipped";
-                d.error_code = args[0];
-                d.error_message = args[1];
-                d.updated_at = args[2];
-                changed = 1;
-              }
-            } else {
-              const d = deliveries.get(args[4]);
-              if (d && (!requireQueued || d.status === "queued")) {
-                d.attempts = args[0];
-                d.http_status = args[1];
-                if (sql.includes("'WEBHOOK_DELIVERY_FAILED'")) {
-                  d.error_code = "WEBHOOK_DELIVERY_FAILED";
-                  d.error_message = args[2];
-                  d.updated_at = args[3];
-                } else {
-                  d.error_code = "PUSH_UPSTREAM_TIMEOUT";
-                  d.error_message = args[2];
-                  d.updated_at = args[3];
-                }
-                changed = 1;
-              }
-            }
-            return { success: true, meta: { changes: changed } };
-          }
-          if (sql.includes("UPDATE web_push_subscriptions")) {
-            if (sql.includes("SET failure_count = 0")) {
-              const s = webPush.get(args[1]);
-              if (s) {
-                s.failure_count = 0;
-                s.last_sent_at = args[0];
-                s.last_error_code = "";
-                s.last_error_message = "";
-                s.updated_at = args[0];
-              }
-            } else if (sql.includes("SET revoked_at = COALESCE")) {
-              const s = webPush.get(args[2]);
-              if (s) {
-                s.revoked_at = s.revoked_at ?? args[0];
-                s.enabled = 0;
-                s.last_error_code = "SUBSCRIPTION_EXPIRED";
-                s.last_error_message = args[1];
-                s.updated_at = args[0];
-              }
-            } else if (sql.includes("failure_count = failure_count + 1")) {
-              if (sql.includes("last_error_code = 'PUSH_UPSTREAM_TIMEOUT'")) {
-                const s = webPush.get(args[2]);
-                if (s) {
-                  s.failure_count += 1;
-                  s.last_error_code = "PUSH_UPSTREAM_TIMEOUT";
-                  s.last_error_message = args[0];
-                  s.updated_at = args[1];
-                }
-              } else {
-                const s = webPush.get(args[3]);
-                if (s) {
-                  s.failure_count += 1;
-                  s.last_error_code = args[0];
-                  s.last_error_message = args[1];
-                  s.updated_at = args[2];
-                }
-              }
-            }
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.includes("UPDATE native_events")) {
-            if (sql.includes("SET notify_status = ?1")) {
-              const ev = nativeEvents.get(args[3]);
-              if (ev) {
-                ev.notify_status = args[0];
-                ev.notify_error = args[1];
-                ev.updated_at = args[2];
-              }
-            } else {
-              const isFailed = sql.includes("notify_status = 'failed'");
-              const ev = nativeEvents.get(args[1]);
-              if (ev) {
-                ev.notify_status = isFailed ? "failed" : "sent";
-                ev.notify_error = isFailed ? "CHANNEL_UNBOUND_OR_REVOKED" : "";
-                ev.updated_at = args[0];
-              }
-            }
-          } else if (sql.includes("UPDATE runs SET notify_status = ?1")) {
-            const r = runs.get(args[2]);
-            if (r) {
-              r.notify_status = args[0];
-              r.updated_at = args[1];
-            }
-          } else if (sql.includes("SET notify_status = 'failed'")) {
-            const r = runs.get(args[1]);
-            if (r) {
-              r.notify_status = "failed";
-              r.updated_at = args[0];
-            }
-          } else if (sql.includes("SET notify_status = 'sent'")) {
-            const r = runs.get(args[1]);
-            if (r) {
-              r.notify_status = "sent";
-              r.updated_at = args[0];
-            }
-          }
-          return { success: true, meta: { changes: 1 } };
-        }
-      };
-      return stmt;
-    }
+    ...db,
+    runs: makeReader("runs"),
+    keys: makeReader("api_keys"),
+    nodes: makeReader("nodes"),
+    nativeEvents: makeReader("native_events"),
+    deliveries: makeReader("notification_deliveries"),
+    webPush: makeReader("web_push_subscriptions")
   };
 }
+
+const createMockDb = createRealNotifyDb;
 
 function makeDeliveryRow(overrides) {
   return {
@@ -1966,8 +1877,8 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
         trigger_event: "turn_summary",
         node_id: "macmini",
         channel_kind: "bot_webhook",
-        channel_id: "key_bot_1",
-        channel_label: "bot-1",
+        channel_id: "key_bot_bypass",
+        channel_label: "bot-bypass",
         target_host: "hooks.example.com",
         route_mode: "rule",
         status: "queued",
@@ -2048,4 +1959,44 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
   // bypass_coalesce skips supersede check & proceeds into webhook resolution
   assert.notEqual(mockDb.deliveries.get("dlv_bypass").status, "skipped");
   assert.equal(mockDb.deliveries.get("dlv_bypass").error_code, "CHANNEL_UNBOUND_OR_REVOKED");
+});
+
+test("shared createSqliteD1 enforces D1_TYPE_ERROR on undefined bind, PRAGMA foreign_keys=ON, and serialized batch()", async () => {
+  const db = createSqliteD1();
+
+  assert.throws(
+    () => db.prepare("SELECT * FROM nodes WHERE id = ?1").bind(undefined),
+    /D1_TYPE_ERROR/
+  );
+
+  await assert.rejects(
+    () =>
+      db
+        .prepare(
+          `INSERT INTO threads (id, title, node_id, workdir, project_key, agent, created_at, updated_at)
+           VALUES ('thr_orphan', 'orphan', 'missing-node', '/tmp', 'demo', 'agy', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')`
+        )
+        .run(),
+    /FOREIGN KEY constraint failed/
+  );
+
+  const now = "2026-12-02T00:00:00.000Z";
+  await Promise.all([
+    db.batch([
+      db
+        .prepare(
+          `INSERT INTO nodes (id, display_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)`
+        )
+        .bind("batch-a", "Batch A", now)
+    ]),
+    db.batch([
+      db
+        .prepare(
+          `INSERT INTO nodes (id, display_name, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)`
+        )
+        .bind("batch-b", "Batch B", now)
+    ])
+  ]);
+  const countRow = await db.prepare("SELECT COUNT(*) AS cnt FROM nodes").first();
+  assert.equal(Number(countRow.cnt), 2);
 });
