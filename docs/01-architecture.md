@@ -9,13 +9,14 @@ flowchart TB
     WebUI["Web 任务中心\n(浏览器 / 移动端, Cloudflare Access)"]
     Bot["外部助手 / Grok Bot\n(运行 ahub CLI)"]
     LocalCaller["本地 Agent 调用方\n(通过 ahub CLI 委派)"]
+    DiscordApp["Discord 移动指令台\n(Slash Command / 按钮 / Modal)"]
 
     subgraph CF["Cloudflare Edge (ahub.bobocai.win)"]
-        Worker["Hub Worker\nREST API + 静态资源托管 + 自举模板"]
-        D1[("Cloudflare D1\n事实源: nodes / threads / runs / run_dependencies / run_events / native_events / board_topics / board_messages / board_events / web_push_subscriptions / notification_deliveries / api_keys")]
+        Worker["Hub Worker\nREST API + Discord Interactions + 静态资源托管 + 自举模板"]
+        D1[("Cloudflare D1 (16 表, 0001–0012)\nnodes / api_keys / threads / runs / run_dependencies / run_events /\nnative_events / board_topics / board_messages / board_events /\nweb_push_subscriptions / notification_channels / notification_routes /\nnotification_deliveries / discord_apps / discord_run_drafts")]
         DO["Durable Object: NodeHub\nWebSocket Hibernation 实时信道"]
         Queue[["Cloudflare Queue\nahub-outbound-notify"]]
-        Cron["Cron Trigger\n租约超时巡检 + 到期等待任务唤醒 + 原生/协同事件清理 + 提问过期"]
+        Cron["Cron Trigger\n租约超时巡检 + 到期/孤儿等待唤醒 + 原生/协同事件与草稿清理 + 提问过期"]
     end
 
     subgraph Nodes["工作节点机群 (纯出站 wss:// 与 HTTPS)"]
@@ -26,18 +27,21 @@ flowchart TB
     end
 
     BotHook["专属 Bot Webhook\n(AES-256-GCM 加密配置)"]
+    ExtChan["外部通知渠道\n(Bark Server v2 / Discord Webhook & Bot 交互卡片)"]
     PushSvc["浏览器厂商 Push Service\n(FCM / APNs / Mozilla, RFC 8291/8292)"]
     SW["Web Service Worker (sw.js)\n零回源解密弹窗 + 点击深链"]
 
     WebUI -- "HTTPS + wss://.../ws/stream" --> Worker
     Bot -- "HTTPS + ahub run / plan / retry / board" --> Worker
     LocalCaller -- "HTTPS + wss://.../ws/stream (run_id / topic_id)" --> Worker
+    DiscordApp -- "HTTPS Ed25519 POST /api/v1/discord/interactions/:app_id" --> Worker
 
     Worker --> D1
     Worker -- "broadcast run.updated / native_event.upserted / delivery.updated / board.*" --> DO
     Worker --> Queue
     Cron --> Worker
     Queue -- "按 delivery_id 独立异步投递" --> BotHook
+    Queue -- "按路由规则异步投递 (Bark / Discord)" --> ExtChan
     Queue -- "VAPID + aes128gcm 加密推送" --> PushSvc
     Queue -- "回写账本并触发 DO 实时广播" --> DO
     PushSvc -- "系统后台唤醒 (无需 Access Cookie)" --> SW
@@ -55,8 +59,14 @@ flowchart TB
 
 ### 2.1 为什么用 D1 作为唯一事实源
 
-- **跨设备持久状态**：`nodes`（含节点默认外部通知通道外键 `default_notify_key_id`）、`threads`、`runs`（8 态含 `waiting`，含 `plan_id`、`plan_key`、`scheduled_at`、`retry_of_run_id`、`actor_profile` 与 `board_topic_id`）、`run_dependencies`（粗粒度跨机有向无环依赖边）、`run_events`、`native_events`（本地原生会话幂等事件与人工确认账本）、`board_topics` / `board_messages` / `board_events`（跨机共享协同主题、结构化交接与双向阻塞问答）、`web_push_subscriptions`（AES-256-GCM 密文保存浏览器推送订阅、节点与事件过滤规则）、`notification_deliveries`（受控 `Run`、原生 `NativeEvent` 与协同板提问 `board_message` 共用的多通道投递明细账本）与 `api_keys`（含协同板频道前缀白名单 `allowed_board_prefixes_json`）全部持久化在 D1 SQLite 中，用户在手机、笔记本或任意桌面浏览器打开 Web 任务中心都能读取完整历史。
-- **三域正交隔离与协同桥接**：受控执行域（`threads` / `runs` / `run_dependencies` / `run_events`）、原生旁路域（`native_events`）与跨机协同域（`board_topics` / `board_messages` / `board_events`）在 D1 中物理隔离、互不混流：`native_events` 按 `(node_id, agent, native_session_id || workdir)` 逻辑聚合；协同板**不绑定单一 `node_id`、`workdir` 或 `agent`**，也不申请调度锁或进程租约。Slice 2 将受控 `Run` 状态机扩展为 8 态（在 `queued` 前增加零资源占用的 `waiting` 状态支持前置依赖与定时触发），并通过 `runs.board_topic_id` 建立执行域向协同域的单向自动汇聚：绑定协同主题的 `Run` 到达终态（`done` / `failed` / `cancelled`）时，控制面自动向该主题追加一条脱敏 `kind = 'handoff'` 摘要消息（不触发额外推送）。
+- **跨设备持久状态（16 张核心表，迁移 `0001`–`0013`）**：全部业务状态持久化在 D1 SQLite 中，用户在手机、笔记本或任意桌面浏览器打开 Web 任务中心都能读取完整历史：
+  - **节点与凭证（2 表）**：`nodes`（自 `0013_retire_node_default_notify.sql` 起已移除历史 `default_notify_key_id` 与 `default_notify_events_json` 两列并将既有绑定迁入 `notification_routes`）与 `api_keys`（含协同板频道前缀白名单 `allowed_board_prefixes_json` 与每 Key 独立加密 Webhook）。
+  - **受控执行域（4 表）**：`threads`、`runs`（8 态含 `waiting`，含 `plan_id`、`plan_key`、`scheduled_at`、`retry_of_run_id`、`actor_profile`、`board_topic_id`、`labels_json`、`result_schema_json` 与 `result_json`）、`run_dependencies`（粗粒度跨机有向无环依赖边）与 `run_events`。
+  - **原生旁路域（1 表）**：`native_events`（本地原生会话幂等事件与人工确认账本）。
+  - **跨机协同域（3 表）**：`board_topics`、`board_messages` 与 `board_events`（跨机共享协同主题、结构化交接与双向阻塞问答）。
+  - **多渠道通知与路由域（4 表）**：`web_push_subscriptions`（AES-256-GCM 密文保存浏览器推送订阅与节点/事件过滤规则）、`notification_channels`（自建 Bark Server v2、Discord Incoming Webhook 与 Discord Bot 交互卡片渠道，`discord_transport` 为 `'webhook' | 'bot'`）、`notification_routes`（按设备 `node_id` + 项目 `project_match` + 事件过滤键定向路由至 `bark`、`discord` 或 `bot_webhook`）与 `notification_deliveries`（受控 `Run`、原生 `NativeEvent` 与协同板提问 `board_message` 共用的多通道投递明细账本，含内部列 `external_message_id` 且绝不对外回显）。
+  - **Discord 移动指令台域（2 表）**：`discord_apps`（按 Bot 独立登记、绑定 `admin`/`client` Key 与非空操作者白名单）与 `discord_run_drafts`（`run` 二次确认草稿，15 分钟有效期）。
+- **三域正交隔离与协同桥接**：受控执行域（`threads` / `runs` / `run_dependencies` / `run_events`）、原生旁路域（`native_events`）与跨机协同域（`board_topics` / `board_messages` / `board_events`）在 D1 中物理隔离、互不混流：`native_events` 按 `(node_id, agent, native_session_id || workdir)` 逻辑聚合；协同板**不绑定单一 `node_id`、`workdir` 或 `agent`**，也不申请调度锁或进程租约。受控 `Run` 状态机保持 8 态（在 `queued` 前设置零资源占用的 `waiting` 状态支持前置依赖与定时触发），并通过 `runs.board_topic_id` 建立执行域向协同域的单向自动汇聚：绑定协同主题的 `Run` 到达终态（`done` / `failed` / `cancelled`）时，控制面自动向该主题追加一条脱敏 `kind = 'handoff'` 摘要消息（不触发额外推送）。
 - **确定性并发控制**：支持基于 `Compare-And-Swap (CAS)` 条件的状态迁移、幂等键去重与同机按工作区目录（`workdir`）的并发排队控制。
 - **不直接用 Cloudflare Queues 存任务**：Queues 单条消息上限为 `128 KB`、免费方案消息保留期仅 `24 小时`，且不支持按节点、工作区、状态进行条件检索或由前端直接取消已入队任务。
 
@@ -69,14 +79,24 @@ flowchart TB
 
 ### 2.3 为什么 Cloudflare Queues 仅用于云端对外异步多渠道通知
 
-`ahub-outbound-notify` 队列专门承接控制面对外部 Bot Webhook 与标准浏览器 Web Push 的异步投递，与 `NodeHub` DO 实时信道相互隔离：
+`ahub-outbound-notify` 队列专门承接控制面对外部 Bot Webhook、外部通知渠道（自建 Bark Server v2、Discord Incoming Webhook 与 Discord Bot 交互卡片）以及标准浏览器 Web Push 的异步投递，与 `NodeHub` DO 实时信道相互隔离：
 
-1. **受控 `Run` 多目标扇出（`ahub_run_completed` 与 Web Push）**：当受控 `Run` 到达终态（`done` / `failed` / `cancelled`）或首次进入 `needs_approval` 审批检查点时，沿用 `--notify` / `node_default` Bot 路由隔离边界（禁止 `client` 静默任务及 `depth >= 1` 子任务落入 `node_default`）；同时匹配激活的 `admin` Web Push 订阅（其中 `client` Key 创建的 `depth = 0` 任务仅在 `needs_approval` 与 `failed` 时向管理员推送 Web Push，不在 `done` / `cancelled` 弹窗；`depth >= 1` 子任务静默）。处于 `waiting` 状态的任务不产生排队期通知，仅在被取消转入 `cancelled` 时按上述策略结算，且终态自动回写 `board_topic_id` 的系统 `handoff` 消息永不触发额外通知推送。
-2. **本地原生会话多目标扇出（`native_events`）**：支持 `interaction_needed`、`turn_summary` 与 `progress`；Bot Webhook 仍严格按 `nodes.default_notify_key_id` Fail-Closed（节点未绑定时仅跳过 Bot 通道，**不再阻断浏览器 Web Push 通道**）；Web Push 按 `node_filter_json` 与 `event_filter_json`（`native_<event_kind>`）独立扇出，Bot 载荷继续固定携带 `action_required: "notify_user_only"` 只读转达契约。
-3. **跨机协同板阻塞提问直发（`board_message`，仅限 `kind = 'question'`）**：仅当发布 `kind = 'question'` 时写入 `notification_deliveries`（`source_kind = 'board_message'`、`trigger_event = 'question_opened'`、`node_id = source_node || 'board'`）并向 `NOTIFY_QUEUE` 入队高优 Web Push（`Urgency: high`，事件过滤键 `board_question_opened` 默认开启，当 `node_filter_json` 为空数组 `[]` 或 `source_node` 非空且命中过滤集合时投递，深链 `/?workspace=inbox&source=board&id=<msg_id>`）；`note` / `handoff` / `artifact` 在 Slice 1a 不开放 `--notify`，绝不写入 `notification_deliveries` 或触发打扰式推送。
-4. **独立投递账本与每渠道隔离入队**：入库期将每个匹配目标写入 `notification_deliveries`（`status = 'queued'`），并向 `NOTIFY_QUEUE` 投递独立的 `{ kind: "delivery", delivery_id }` 消息，使单条 Web Push `5xx` / `429` 重试绝不重复触发已成功的 Bot Webhook 或其他设备。
-5. **零外部依赖边缘 Web Push 引擎（`apps/hub-worker/src/web-push.ts`）**：纯基于 Workers 原生 `crypto.subtle` 实现 RFC 8292 VAPID `ES256` 签名与 RFC 8291 / RFC 8188 `aes128gcm` 载荷加密（维持 `apps/hub-worker/package.json` 零运行时 npm 依赖），明文 JSON 控制在 `<= 3072` UTF-8 字节内供 `sw.js` 在 Cloudflare Access Cookie 过期时仍可离线零回源解密；严格校验 Push 端点域名 SSRF 白名单（`fcm.googleapis.com`、`*.push.apple.com`、`*.push.services.mozilla.com`、`*.notify.windows.com`，仅在显式测试环境变量 `ALLOW_LOOPBACK_PUSH_FOR_TEST === "true"` 时放行本地回环测试网关）。
-6. **投递期 Fail-Closed 与 DO 实时回推**：Bot 消费端在发送 HTTP POST 前实时联表复核目标 `client` Key 未吊销、节点权限未移除且通道未中途换绑；Web Push 在 `404` / `410` 时自动吊销失效订阅（`revoked_at`），`400` / `401` / `403` / `413` 不重试，`429` / `5xx` / 超时按指数退避最多重试至第 5 次。`notify-queue.ts` 更新 `notification_deliveries` 及外层 `runs.notify_status` / `native_events.notify_status`（或广播 `board_message` 投递更新）后，统一调用 `NodeHub` DO 内部接口向全局 `admin` `/ws/stream` 广播 `delivery.updated` 与对应的业务帧。
+1. **受控 `Run` 三轨扇出**：当受控 `Run` 到达终态（`done` / `failed` / `cancelled`）或首次进入 `needs_approval` 审批检查点时，由单一决策引擎 `planNotificationDeliveries` 按三轨模型扇出：① Per-Key 回调轨（`route_mode = 'key'`，`client` Key 显式传入 `--notify` 时 Fail-Closed 回调发起方加密 Webhook）；② 统一路由规则轨（`route_mode = 'rule'`，`depth = 0` 命中 `(node_id, project_match, event_filter)` 的 `notification_routes` 规则，指向 `bark`、`discord` 或 `bot_webhook`）；③ 浏览器推送轨（`route_mode = 'web_push'`，`client` Key 创建的 `depth = 0` 任务仅在 `needs_approval` 与 `failed` 时向管理员推送，不在 `done` / `cancelled` 弹窗；`depth >= 1` 子任务对 `rule` 与 `web_push` 静默）。`node_default` 与 `global_legacy` 已在 `0013` 退役。处于 `waiting` 状态的任务不产生排队期通知，仅在被取消转入 `cancelled` 时按上述策略结算，且终态自动回写 `board_topic_id` 的系统 `handoff` 消息永不触发额外通知推送。
+2. **本地原生会话多目标扇出（`native_events`）**：支持 `interaction_needed`、`turn_summary` 与 `progress`。原生活动默认仅归集至任务中心，管理员可按需通过 `notification_routes` 按「设备 + 项目」定向路由至 Bark / Discord / Bot Webhook，Web Push 同步按 `node_filter_json` 与 `event_filter_json`（`native_<event_kind>`）独立扇出。投递至外部 Bot 的载荷固定携带 `action_required: "notify_user_only"` 只读转达契约。
+3. **跨机协同板阻塞提问直发（`board_message`，仅限 `kind = 'question'`）**：仅当发布 `kind = 'question'` 时写入 `notification_deliveries`（`source_kind = 'board_message'`、`trigger_event = 'question_opened'`、`node_id = source_node || 'board'`），同时匹配高优 Web Push 订阅（`Urgency: high`，事件过滤键 `board_question_opened`）与命中 `(source_node, channel)` 的 `notification_routes` 规则（支持 Bark、Discord Webhook、Discord Bot 交互卡片与 `bot_webhook`；若 Discord Bot 绑定 `client` Key，提问卡片不渲染 `ans`/`ansm` 作答按钮）；`note` / `handoff` / `artifact` 不开放 `--notify`，绝不写入 `notification_deliveries` 或触发打扰式推送。
+4. **独立投递账本、每渠道隔离入队与跨入口卡片刷新**：入库期将每个匹配目标写入 `notification_deliveries`（`status = 'queued'`），并向 `NOTIFY_QUEUE` 投递独立的 `{ kind: "delivery", delivery_id, bypass_coalesce? }` 消息，使任一渠道（Bark、Discord、Bot Webhook 或单台浏览器 Web Push）的 `5xx` / `429` 重试绝不重复触发其他已成功通道；Web / CLI / Cron 终结待审批任务、原生活动或协同板提问后，另向 `NOTIFY_QUEUE` 异步入队 `{ kind: "discord_card_sync", source_kind, source_id }` 按 `external_message_id` 反向刷新 Discord 交互卡片（RFC-0002 Slice D）。所有外部渠道密文（`api_keys.notify_webhook_ciphertext`、`notification_channels.config_ciphertext`、`discord_apps.bot_token_ciphertext`、`web_push_subscriptions.subscription_ciphertext`）统一经 `webhook-crypto` `v1`/`v2` 双密钥环（`WEBHOOK_ENCRYPTION_KEY` + 可选 `WEBHOOK_ENCRYPTION_KEY_PREV`）执行 `AES-256-GCM` 加密落库。
+5. **零外部依赖边缘推送与 Discord Bot 交互卡片**：
+   - **Web Push（`apps/hub-worker/src/web-push.ts`）**：纯基于 Workers 原生 `crypto.subtle` 实现 RFC 8292 VAPID `ES256` 签名与 RFC 8291 / RFC 8188 `aes128gcm` 载荷加密（维持 `apps/hub-worker/package.json` 零运行时 npm 依赖），明文 JSON 控制在 `<= 3072` UTF-8 字节内供 `sw.js` 在 Cloudflare Access Cookie 过期时离线零回源解密；严格校验 Push 端点域名 SSRF 白名单（`fcm.googleapis.com`、`*.push.apple.com`、`*.push.services.mozilla.com`、`*.notify.windows.com`，仅在显式测试变量 `ALLOW_LOOPBACK_PUSH_FOR_TEST === "true"` 时放行本地回环测试网关）。
+   - **Bark / Discord 外部渠道**：支持自建 Bark Server v2、Discord Incoming Webhook（`discord_transport = 'webhook'`）与 Discord Bot 频道消息（`discord_transport = 'bot'`）。`bot` 传输渠道按事件附带 `custom_id` 交互按钮（放行、重试、回答提问、确认原生活动）与深链跳转按钮，发送成功后将 Discord `message.id` 写入 `notification_deliveries.external_message_id`（仅供控制面内部使用，不对外回显）；全部外部出站请求统一施加 `10 秒` 超时（`AbortSignal.timeout(10_000)`）。
+6. **投递期 Fail-Closed 与 DO 实时回推**：消费端在发起外部请求前实时联表复核目标凭证与渠道有效性（Bot Key 未吊销、节点权限未移除；Bark / Discord 渠道未停用；`discord_transport = 'bot'` 关联的 `discord_apps` 未停用/未删除且绑定 Key 未吊销）；Web Push 遇 `404` / `410` 自动吊销失效订阅（`revoked_at`），Discord Bot 遇 `429` 按 `retry_after` 限幅退避重试，`400` / `401` / `403` / `413` 不重试，`429` / `5xx` / 超时按指数退避最多重试至第 5 次。`notify-queue.ts` 更新 `notification_deliveries`（带 `AND status = 'queued'` 保护避免覆写已合并 `skipped` 行）及外层 `notify_status` 后，统一调用 `NodeHub` DO 内部接口向全局 `admin` `/ws/stream` 广播 `delivery.updated` 与对应的业务帧。
+
+### 2.4 共享契约包 `@ahub/contracts` 与跨语言 Schema 真源
+
+为消除控制面与前端之间的类型、枚举、正则双写漂移（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.1），仓库在 pnpm workspace 中维护两层职责正交的契约资产：
+
+1. **跨语言机器契约真源（`docs/schemas/*.schema.json`）**：全部 7 套 Draft 2020-12 JSON Schema（`plan-create`、`run-create`、`run-record`、`native-event`、`board`、`discord`、`ws-frames`）定义 Worker、Web 与 Go 二进制共同遵守的线协议边界，在 `make eval-schema` 与 Worker `make test-unit` 中覆盖全部 7 套 Schema 的真实运行时输出校验。
+2. **TypeScript 单一共享契约包（`packages/contracts`，包名 `@ahub/contracts`）**：零运行时依赖，作为 `apps/hub-worker` 与 `apps/web` 的唯一 TypeScript 契约源，统一导出领域实体类型、状态与错误码枚举（`ErrorCode`）、通知事件过滤键与默认值（如 `DEFAULT_PUSH_EVENT_FILTER`）、无状态格式正则与容量常量（如 `LABEL_KEY_RE`、`SNOWFLAKE_RE`、`MAX_ALLOWED_USERS`）以及纯函数派生规则（如 `deriveNativeAttentionState`）。
+3. **严格边界隔离**：`packages/contracts` 仅允许包含纯类型、常量与无副作用纯函数，严禁引入 D1 SQL、Cloudflare Worker `Env` 绑定、浏览器 DOM API 或 React / Zustand 状态。
 
 ## 3. 物理会话亲和性模型：`Thread` 与 `Run` 分离
 
@@ -97,7 +117,7 @@ WebSocket 连接在跨公网环境下可能因机器休眠、网络切换或代�
 1. **落库先行**：客户端调用 `POST /api/v1/runs` 或 `POST /api/v1/plans` 后，Worker 首先将记录写入 D1（无阻塞前置于 `queued`；存在未完成 `depends_on` 或未来 `scheduled_at` 时置为 `waiting`，绝不持有租约或 `(node_id, workdir)` 互斥锁），随即向调用方返回 `202` / `201`（直接 `queued` 的单个 `/runs` 可进入短等待）。
 2. **即时唤醒与依赖推进**：Worker 仅对初始或推进为 `queued` 的目标 `node_id` 通知 DO `NodeHub`，若目标节点存在活跃 WebSocket 则立刻下发 `hub.wake` 信令驱动 `POST /api/v1/nodes/:id/claim`；当任意上游 `Run` 到达 `done` 时，控制面立即扫描 `run_dependencies` 中依赖该任务的 `waiting` 下游，若全部前置已 `done` 且 `scheduled_at` 已到期（或为空），执行 CAS `waiting -> queued` 并下发 `hub.wake`。
 3. **重连必扫**：无论节点因休眠唤醒还是网络闪断重新连上 `/ws/node`，在 `node.hello` 握手完成后，节点守护进程**必须立即执行一次 `claim`**，拉取离线期间积压在 D1 中的待执行任务（`waiting` 任务不会进入可认领集合）。
-4. **租约与超时巡检、定时唤醒及留存清理**：节点认领任务后获得有效期为 `90 秒` 的租约（`lease_expires_at`），执行期间每 `30 秒` 续期一次。Worker 每分钟通过 Cron Trigger（`scheduled`）巡检租约过期但仍处于 `claimed`、`running` 或 `needs_approval` 的任务（配合 `POST /api/v1/runs/:id/approval` 在总超时预算内的有界驻留与 `POST /api/v1/runs/:id/resolve` 人工放行收口，防止审批节点断联造成工作区互斥锁永久残留）：由于本地代码修改操作通常不具备天然幂等性，超时失联任务默认标记为 `failed`（`error_code = 'NODE_LEASE_EXPIRED'`）、自动触发关联 `board_topic_id` 终态 `handoff` 回写并通知发起方，避免节点意外重启后盲目重放造成工作区冲突；同时 Cron 扫描 `status = 'waiting' AND scheduled_at <= now` 且全部前置依赖均已 `done` 的定时任务执行 CAS `waiting -> queued` 并按 `node_id` 合并下发 `hub.wake`；并依据 `NATIVE_EVENTS_RETENTION_DAYS`（默认 `30` 天）与 `BOARD_EVENTS_RETENTION_DAYS`（默认 `90` 天）分批滚动清理过期的 `native_events`、`board_events`（保留 `board_topics` 与 `board_messages` 实体）与 `notification_deliveries`，扫描 `question_expires_at < now` 的 `open` 协同板提问执行 CAS 转 `expired`（无剩余 `open` 提问时自动恢复主题 `previous_status`），保持 `threads` / `runs` 既有留存策略不变。
+4. **租约与超时巡检、定时/孤儿唤醒及留存清理**：节点认领任务后获得有效期为 `90 秒` 的租约（`lease_expires_at`），执行期间每 `30 秒` 续期一次。Worker 每分钟通过 Cron Trigger（`scheduled`）巡检租约过期但仍处于 `claimed`、`running` 或 `needs_approval` 的任务（配合 `POST /api/v1/runs/:id/approval` 在总超时预算内的有界驻留与 `POST /api/v1/runs/:id/resolve` 人工放行收口，防止审批节点断联造成工作区互斥锁永久残留）：由于本地代码修改操作通常不具备天然幂等性，超时失联任务默认标记为 `failed`（`error_code = 'NODE_LEASE_EXPIRED'`）、自动触发关联 `board_topic_id` 终态 `handoff` 回写并通知发起方，避免节点意外重启后盲目重放造成工作区冲突；同时 Cron 扫描 `status = 'waiting' AND (scheduled_at IS NULL OR scheduled_at <= now)` 且全部前置依赖均已 `done` 的定时与纯依赖孤儿任务，执行 CAS `waiting -> queued` 并按 `node_id` 合并下发 `hub.wake`；并依据 `NATIVE_EVENTS_RETENTION_DAYS`（默认 `30` 天）与 `BOARD_EVENTS_RETENTION_DAYS`（默认 `90` 天）分批滚动清理过期的 `native_events`、`board_events`（保留 `board_topics` 与 `board_messages` 实体）、`notification_deliveries` 与已过期 `discord_run_drafts`，扫描 `question_expires_at < now` 的 `open` 协同板提问执行 CAS 转 `expired`（无剩余 `open` 提问时自动恢复主题 `previous_status`），保持 `threads` / `runs` 既有留存策略不变。
 
 ## 5. 跨机 Agent 互调防递归死循环门禁
 
@@ -122,15 +142,16 @@ WebSocket 连接在跨公网环境下可能因机器休眠、网络切换或代�
 - **受控子进程抑制原生推送**：受控 `Run` 子进程环境中始终存在 `AHUB_RUN_ID` 与 `AHUB_DEPTH`；即使宿主全局挂载了 Hook，`ahub native-emit` 在读取配置前就会命中环境门禁并以 `inside_ahub_run` 退出码 `0` 静默跳过，彻底杜绝受控任务双重通知。
 - **外部 Bot 回调禁止反向派单**：投递至外部 Bot 的 `ahub_native_event` 载荷强制标记 `action_required: "notify_user_only"`，配合 Bot Routine 规则仅作只读转述，严禁代答审批或在回调回合内调用 `ahub run` 引发死循环。
 
-## 7. 三级安全认证与权限边界
+## 7. 多主体安全认证与权限边界
 
-系统严格隔离人机界面、外部调用方与边缘节点的权限边界，绝不复用全局高权限密钥：
+系统严格隔离人机界面、外部调用方、Discord Bot 移动入口与边缘节点的权限边界，绝不复用全局高权限密钥：
 
 | 主体类型 | 认证方式 | 权限边界与约束 |
 | --- | --- | --- |
-| **Web 任务中心用户** | Cloudflare Access（Zero Trust）签发的 `Cf-Access-Jwt-Assertion` 请求头（RS256 JWKS 验签）或同源 `CF_Authorization` Cookie（强校验 `Origin` 与 `Sec-Fetch-Site` 防 CSRF）；本地开发模式可回退 `admin` Bearer Token | 拥有控制台完整读写能力，包括查看所有节点与任务、创建/取消任务、读写全部协同板频道并**独占答复**协同板提问、绑定节点默认通知通道、查阅/确认/重推原生活动与投递账本、管理浏览器 Web Push 订阅以及签发与吊销 API Key |
-| **`admin` API Key** | `Authorization: Bearer ahub_adm_<secret>` | 仅供管理员自动化脚本或初始化部署使用，可管理节点、全部协同板频道及提问答复、默认通知绑定、原生活动（含 `ahub activity`）、Web Push 订阅与全部凭证 |
-| **`client` API Key** | `Authorization: Bearer ahub_cli_<secret>`（参考 `/dl/client-bootstrap.md` 与 `AHUB_CONFIG_DIR` 多 Bot 隔离） | 分发给 Grok Bot 或允许对外派单/协同的本地 Agent。受控执行侧强制校验 `bound_node_id` 与 `allowed_nodes_json` 交集、创建者归属（`created_by_key_id`）、`allow_unsandboxed` 与 `max_depth_limit`；协同板侧按 `allowed_board_prefixes_json` 执行**段边界前缀 Fail-Closed 授权**（默认 `[]` 拒绝所有协同板读写返回 `403 FORBIDDEN_SCOPE`），且严禁代答提问（`POST /api/v1/board/messages/:id/answer` 返回 `403 FORBIDDEN_SCOPE`）；`/ws/stream` 强制要求 `?run_id=<id>` 或拥有频道前缀权限的 `?topic_id=<tid>&after_cursor=<c>`，绝不推送 `native_events`、`delivery.updated` 或其他主题/任务帧；调用 `/api/v1/native-events*`、`/api/v1/runs/:id/deliveries`、`/api/v1/runs/:id/redeliver`、`/api/v1/push/*` 与 `/api/v1/push-subscriptions*` 一律返回 `403 FORBIDDEN_SCOPE`；支持每 Key 独立 `AES-256-GCM` 加密 Webhook；非 `admin` 视图自动剥离节点 `default_notify_*` 元数据，控制面全链路返回脱敏 `prompt`（仅节点 `POST /api/v1/nodes/:id/claim` 返回明文指令） |
-| **`node:<node_id>` API Key** | `Authorization: Bearer ahub_nod_<secret>` | 每台工作节点独享一枚。仅允许以该 `node_id` 建立 `/ws/node` 连接、认领并回写本机任务事件与结果，以及上报本节点的 `POST /api/v1/nodes/:id/native-events`（拒绝 `admin` / `client` 或跨节点代报）；对全部 `admin` 原生活动、Web Push 管理接口、`/ws/stream` 及全部 `/api/v1/board/*` 协同板接口一律返回 `403 FORBIDDEN_SCOPE`；`ahub native-emit` 仅读取 `node.json` 节点令牌，而 `ahub board` 严禁读取 `node.json` 守护令牌。单机泄露或退役时可在 Web 面板一键吊销，不影响其他机器 |
+| **Web 任务中心用户** | Cloudflare Access（Zero Trust）签发的 `Cf-Access-Jwt-Assertion` 请求头（RS256 JWKS 验签）或同源 `CF_Authorization` Cookie（强校验 `Origin` 与 `Sec-Fetch-Site` 防 CSRF）；本地开发模式可回退 `admin` Bearer Token | 拥有控制台完整读写能力，包括查看所有节点与任务、创建/取消任务、读写全部协同板频道并**独占答复**协同板提问、管理外部通知渠道（Bark / Discord）与路由规则、管理 Discord Bot 登记与命令同步、查阅/确认/重推原生活动与投递账本、管理浏览器 Web Push 订阅以及签发与吊销 API Key |
+| **`admin` API Key** | `Authorization: Bearer ahub_adm_<secret>` | 仅供管理员自动化脚本或初始化部署使用，可管理节点、全部协同板频道及提问答复、外部通知渠道与路由规则、Discord Bot 登记、原生活动（含 `ahub activity`）、Web Push 订阅与全部凭证 |
+| **`client` API Key** | `Authorization: Bearer ahub_cli_<secret>`（参考 `/dl/client-bootstrap.md` 与 `AHUB_CONFIG_DIR` 多 Bot 隔离） | 分发给 Grok Bot 或允许对外派单/协同的本地 Agent。受控执行侧强制校验 `bound_node_id` 与 `allowed_nodes_json` 交集、创建者归属（`created_by_key_id`）、`allow_unsandboxed` 与 `max_depth_limit`；协同板侧按 `allowed_board_prefixes_json` 执行**段边界前缀 Fail-Closed 授权**（默认 `[]` 拒绝所有协同板读写返回 `403 FORBIDDEN_SCOPE`），且严禁代答提问（`POST /api/v1/board/messages/:id/answer` 返回 `403 FORBIDDEN_SCOPE`）；`/ws/stream` 强制要求 `?run_id=<id>` 或拥有频道前缀权限的 `?topic_id=<tid>&after_cursor=<c>`（入口转发至 `NodeHub` 前剥离客户端伪造的 `x-ahub-*` 内部头），绝不推送 `native_events`、`delivery.updated` 或其他主题/任务帧；调用 `/api/v1/native-events*`、`/api/v1/runs/:id/deliveries`、`/api/v1/runs/:id/redeliver`、`/api/v1/push/*`、`/api/v1/push-subscriptions*`、`/api/v1/notify-channels*`、`/api/v1/notify-routes*` 与 `/api/v1/discord/apps*` 一律返回 `403 FORBIDDEN_SCOPE`；支持每 Key 独立 `AES-256-GCM` 加密 Webhook；控制面全链路返回脱敏 `prompt`（仅节点 `POST /api/v1/nodes/:id/claim` 返回明文指令） |
+| **`discord_app`（Discord Bot 入站主体）** | `POST /api/v1/discord/interactions/:application_id` 携带 `X-Signature-Ed25519` + `X-Signature-Timestamp`（Ed25519 验签，与 `authenticateRequest` 分离分派，忽略 Bearer 与 Access Cookie） | 按 `application_id` 查 `discord_apps` 校验签名、`abs(now - ts) <= 300s` 防重放及路径与载荷 `application_id` 一致；仅接受服务器上下文（`contexts: [0]`）且操作者 `member.user.id` 必须命中非空 `allowed_user_ids` 白名单（Fail-Closed）；通过后构造 `AuthPrincipal.kind = "discord_app"` 并完整继承所绑定 `admin` 或 `client` Key 的 `scope`、`bound_node_id`、`allowed_nodes` 与 `allowed_board_prefixes` 边界（绑定 Key 吊销立即失效）；派单固定 `depth = 0`、走 `discord_run_drafts` 二次确认与幂等去重并由服务端注入 `ahub.source=discord` 与 `ahub.discord_app=<application_id>` 标签；取消动作强制二次确认 |
+| **`node:<node_id>` API Key** | `Authorization: Bearer ahub_nod_<secret>` | 每台工作节点独享一枚。仅允许以该 `node_id` 建立 `/ws/node` 连接、认领并回写本机任务事件与结果，以及上报本节点的 `POST /api/v1/nodes/:id/native-events`（拒绝 `admin` / `client` 或跨节点代报）；对全部 `admin` 原生活动、通知渠道/路由、Discord Bot 管理、Web Push 管理接口、`/ws/stream` 及全部 `/api/v1/board/*` 协同板接口一律返回 `403 FORBIDDEN_SCOPE`；`ahub node serve` 与 `ahub native-emit` 仅读取显式标志或 `node.json` 节点令牌，而 `ahub board` 严禁读取 `node.json` 守护令牌。单机泄露或退役时可在 Web 面板一键吊销，不影响其他机器 |
 
 所有 API Key 在 D1 中仅保存 `SHA-256` 哈希摘要与短前缀 `key_prefix`，明文仅在签发响应中返回一次。

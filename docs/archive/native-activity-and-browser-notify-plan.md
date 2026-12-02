@@ -1,5 +1,7 @@
 # 独立「原生活动记录」与浏览器通知渠道调研及架构方案报告
 
+> **归档声明**：本文档为历史架构设计与调研归档（已于 `v0.1.7` 全量交付上线，并依据 [RFC-0003](../rfcs/RFC-0003-architecture-consolidation.md) §4.5.3 移入 `docs/archive/`）。**本文件已被现行权威规范取代**，最新契约请以 [01-architecture.md](../01-architecture.md)、[02-data-and-state-contracts.md](../02-data-and-state-contracts.md)、[03-api-and-ws-protocol.md](../03-api-and-ws-protocol.md)、[04-ahub-cli-and-node-daemon.md](../04-ahub-cli-and-node-daemon.md)、[05-web-frontend-spec.md](../05-web-frontend-spec.md)、[06-roadmap-and-verification.md](../06-roadmap-and-verification.md) 与 [07-eval-framework.md](../07-eval-framework.md) 为准。
+
 > **文档状态**：已实施归档（已于 `v0.1.7` / `71ee56a` 全量交付上线）
 > **适用范围**：`apps/hub-worker`（Cloudflare Workers / D1 / Durable Object `NodeHub` / Queues）、`apps/web`（`radix-nova` 三栏控制台 + Service Worker）、`cmd/ahub` 与 `internal/cli`（`ahub native-emit` / `ahub activity`）
 > **基线版本**：`v0.1.6`（提交 `e573ce4`）

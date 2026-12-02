@@ -16,6 +16,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -39,6 +42,23 @@ type boardPushHit struct {
 	Path       string
 	AuthHeader string
 	Urgency    string
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 type testHarness struct {
@@ -61,8 +81,9 @@ type testHarness struct {
 	pushSrv        *httptest.Server
 	discord        *mockDiscord
 
-	mu      sync.Mutex
-	daemons []*exec.Cmd
+	mu         sync.Mutex
+	daemons    []*exec.Cmd
+	daemonLogs map[string]*lockedBuffer
 }
 
 func repoRoot(t *testing.T) string {
@@ -489,11 +510,16 @@ func (h *testHarness) makeWorkspaceDir(name string) string {
 
 func (h *testHarness) startDaemon(nodeID, nodeToken, delegationToken, projectRoot string, maxConcurrency int, extraEnv ...string) *exec.Cmd {
 	h.t.Helper()
+	return h.startDaemonWithHubURL(h.hubURL, nodeID, nodeToken, delegationToken, projectRoot, maxConcurrency, extraEnv...)
+}
+
+func (h *testHarness) startDaemonWithHubURL(hubURL, nodeID, nodeToken, delegationToken, projectRoot string, maxConcurrency int, extraEnv ...string) *exec.Cmd {
+	h.t.Helper()
 	cfgPath := filepath.Join(h.tmpDir, fmt.Sprintf("node-%s.json", nodeID))
 	cfg := config.NodeConfig{
 		NodeID:               nodeID,
 		DisplayName:          nodeID,
-		HubURL:               h.hubURL,
+		HubURL:               hubURL,
 		Token:                nodeToken,
 		DelegationToken:      delegationToken,
 		MaxConcurrency:       maxConcurrency,
@@ -513,7 +539,7 @@ func (h *testHarness) startDaemon(nodeID, nodeToken, delegationToken, projectRoo
 		h.t.Fatal(err)
 	}
 
-	logBuf := &bytes.Buffer{}
+	logBuf := &lockedBuffer{}
 	cmd := exec.Command(h.ahubBin, "node", "serve", "--config", cfgPath)
 	env := append(os.Environ(),
 		"AHUB_CONFIG_DIR="+h.configDir,
@@ -532,6 +558,10 @@ func (h *testHarness) startDaemon(nodeID, nodeToken, delegationToken, projectRoo
 
 	h.mu.Lock()
 	h.daemons = append(h.daemons, cmd)
+	if h.daemonLogs == nil {
+		h.daemonLogs = make(map[string]*lockedBuffer)
+	}
+	h.daemonLogs[nodeID] = logBuf
 	h.mu.Unlock()
 
 	client := api.NewClient(h.hubURL, h.adminToken)
@@ -685,7 +715,7 @@ func TestInvariantSuite(t *testing.T) {
 		}
 	})
 
-	t.Run("I2_V01_ThreadAffinityAndFork", func(t *testing.T) {
+	t.Run("V01_ThreadAffinityAndFork", func(t *testing.T) {
 		r1 := h.mustRunCLIJSON(`{"session_id":"sess_affinity_abc","directives":[{"op":"sleep","ms":20}]}`,
 			"run", "--node", "macmini", "--dir", "proj-alpha", "--agent", "agy", "--wait", "15s", "-")
 		if r1.NativeSessionID == nil || *r1.NativeSessionID != "sess_affinity_abc" {
@@ -849,7 +879,7 @@ func TestInvariantSuite(t *testing.T) {
 		}
 	})
 
-	t.Run("I4_EventMonotonicityAndBigOutput", func(t *testing.T) {
+	t.Run("V07_EventMonotonicityAndBigOutput", func(t *testing.T) {
 		prompt := `{"directives":[{"op":"emit_ndjson","count":75,"interval_ms":1,"kind":"tool_use"},{"op":"corrupt_stdout","bytes":131072},{"op":"big_output","bytes":131072}]}`
 		rec := h.mustRunCLIJSON(prompt, "run", "--node", "macmini", "--dir", betaDir, "--agent", "agy", "--wait", "20s", "-")
 		if rec.Status != "done" || rec.OutputBytes < 131072 || len(rec.Summary) > 4096 || rec.Truncated == nil || !*rec.Truncated {
@@ -945,7 +975,7 @@ func TestInvariantSuite(t *testing.T) {
 		}
 	})
 
-	t.Run("I7_V05_LeaseExpireAndReap", func(t *testing.T) {
+	t.Run("V05_LeaseExpireAndReap", func(t *testing.T) {
 		ephRoot := filepath.Join(h.tmpDir, "workspaces", "eph-root")
 		ephDir := h.makeWorkspaceDir(filepath.Join("eph-root", "proj-eph"))
 		ephCmd := h.startDaemon("ephemeral-node", ephTok, "", ephRoot, 1)
@@ -1060,14 +1090,53 @@ func TestInvariantSuite(t *testing.T) {
 			}
 		}
 
-		// 4. Queues webhook notification delivery on --notify webhook
-		rec := h.mustRunCLIJSON(`{"directives":[{"op":"sleep","ms":30}]}`,
+		// 4. Retired global_legacy (WEBHOOK_URL / GROK_WEBHOOK_URL) fails closed for admin --notify webhook,
+		//    while Track 1 (client key) --notify webhook delivers cleanly via NOTIFY_QUEUE.
+		adminLegacyRec := h.mustRunCLIJSON(`{"directives":[{"op":"sleep","ms":30}]}`,
 			"run", "--node", "macmini", "--dir", alphaDir, "--agent", "agy", "--notify", "webhook", "--wait", "0s", "-")
-		if rec.WebhookArmed == nil || !*rec.WebhookArmed {
+		if adminLegacyRec.WebhookArmed == nil || !*adminLegacyRec.WebhookArmed {
 			t.Fatalf("expected webhook_armed=true when --notify webhook")
 		}
+		h.mustRunCLIJSON("", "wait", adminLegacyRec.ID, "--timeout", "10s")
+		deadlineLegacy := time.Now().Add(3 * time.Second)
+		for {
+			r, err := client.GetRun(context.Background(), adminLegacyRec.ID, false, 1024)
+			if err == nil && r.NotifyStatus == "failed" {
+				break
+			}
+			if time.Now().After(deadlineLegacy) {
+				t.Fatalf("expected admin --notify webhook to fail closed (global_legacy retired), got %+v", r)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		stLegacyDlv, rawLegacyDlv := h.doJSON(http.MethodGet, "/api/v1/runs/"+adminLegacyRec.ID+"/deliveries", h.adminToken, nil)
+		if stLegacyDlv != http.StatusOK || !strings.Contains(string(rawLegacyDlv), `"route_mode":"key"`) || !strings.Contains(string(rawLegacyDlv), `"error_code":"CHANNEL_UNBOUND_OR_REVOKED"`) {
+			t.Fatalf("expected fail-closed CHANNEL_UNBOUND_OR_REVOKED delivery for admin --notify webhook, got (%d): %s", stLegacyDlv, string(rawLegacyDlv))
+		}
 		select {
-		case hookPayload := <-h.webhookCh:
+		case stray := <-h.webhookCh:
+			t.Fatalf("retired global_legacy WEBHOOK_URL/GROK_WEBHOOK_URL unexpectedly received callback: %+v", stray)
+		case <-time.After(300 * time.Millisecond):
+		}
+
+		whClientCh := make(chan map[string]interface{}, 4)
+		whClientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			whClientCh <- body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer whClientSrv.Close()
+		_, whClientTok := h.createKeyWithWebhook("webhook-track1-client", "client", "", []string{"macmini"}, 1, whClientSrv.URL+"/hook", "sec_wh_track1")
+
+		rec := h.mustRunCLIJSON(`{"directives":[{"op":"sleep","ms":30}]}`,
+			"--token", whClientTok, "run", "--node", "macmini", "--dir", alphaDir, "--agent", "agy", "--notify", "webhook", "--wait", "0s", "-")
+		if rec.WebhookArmed == nil || !*rec.WebhookArmed {
+			t.Fatalf("expected webhook_armed=true when client --notify webhook")
+		}
+		select {
+		case hookPayload := <-whClientCh:
 			if hookPayload["event"] != "ahub_run_completed" || hookPayload["run_id"] != rec.ID {
 				t.Fatalf("unexpected webhook payload: %+v", hookPayload)
 			}
@@ -1642,7 +1711,7 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 	botBSrv := makeBotServer(botBCh)
 	defer botBSrv.Close()
 
-	botAKeyID, _ := h.createKeyWithWebhook("bot-a", "client", "", []string{"macmini"}, 1, botASrv.URL+"/hook", "sec_bot_a")
+	botAKeyID, botATok := h.createKeyWithWebhook("bot-a", "client", "", []string{"macmini"}, 1, botASrv.URL+"/hook", "sec_bot_a")
 	_, botBTok := h.createKeyWithWebhook("bot-b", "client", "", []string{"macmini", "mbp"}, 1, botBSrv.URL+"/hook", "sec_bot_b")
 	adminKeyTok := h.createKey("ops-admin", "admin", "", []string{}, 1)
 
@@ -1670,31 +1739,70 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		return resp.StatusCode, raw
 	}
 
-	// 1. Bind macmini default notify channel to Bot A & verify admin vs client node visibility (R3.1)
-	st, raw := doJSON(http.MethodPatch, "/api/v1/nodes/macmini", h.adminToken, map[string]interface{}{
+	// 1. Verify B2 retirement of nodes.default_notify_* & bind equivalent bot_webhook route via POST /api/v1/notify-routes
+	stRetiredKey, rawRetiredKey := doJSON(http.MethodPatch, "/api/v1/nodes/macmini", h.adminToken, map[string]interface{}{
 		"default_notify_key_id": botAKeyID,
 	})
-	if st != http.StatusOK {
-		t.Fatalf("PATCH node default_notify_key_id failed (%d): %s", st, string(raw))
+	if stRetiredKey != http.StatusBadRequest || !strings.Contains(string(rawRetiredKey), "BAD_REQUEST") {
+		t.Fatalf("PATCH node with retired default_notify_key_id must return 400 BAD_REQUEST, got (%d): %s", stRetiredKey, string(rawRetiredKey))
+	}
+	stRetiredEvents, rawRetiredEvents := doJSON(http.MethodPatch, "/api/v1/nodes/macmini", h.adminToken, map[string]interface{}{
+		"default_notify_events": []string{"run_done"},
+	})
+	if stRetiredEvents != http.StatusBadRequest || !strings.Contains(string(rawRetiredEvents), "BAD_REQUEST") {
+		t.Fatalf("PATCH node with retired default_notify_events must return 400 BAD_REQUEST, got (%d): %s", stRetiredEvents, string(rawRetiredEvents))
 	}
 
-	stAdminNodes, rawAdminNodes := doJSON(http.MethodGet, "/api/v1/nodes", h.adminToken, nil)
-	if stAdminNodes != http.StatusOK || !strings.Contains(string(rawAdminNodes), botAKeyID) || !strings.Contains(string(rawAdminNodes), `"default_notify_valid":true`) {
-		t.Fatalf("admin GET /api/v1/nodes missing default_notify metadata: (%d) %s", stAdminNodes, string(rawAdminNodes))
-	}
-	stClientNodes, rawClientNodes := doJSON(http.MethodGet, "/api/v1/nodes", botBTok, nil)
-	if stClientNodes != http.StatusOK {
-		t.Fatalf("client GET /api/v1/nodes failed (%d): %s", stClientNodes, string(rawClientNodes))
-	}
-	for _, hiddenField := range []string{"default_notify_key_id", "default_notify_key_name", "default_notify_webhook_host", "default_notify_valid", botAKeyID} {
-		if strings.Contains(string(rawClientNodes), hiddenField) {
-			t.Fatalf("client GET /api/v1/nodes leaked %q: %s", hiddenField, string(rawClientNodes))
+	for _, pair := range []struct {
+		label string
+		tok   string
+	}{
+		{"admin", h.adminToken},
+		{"client", botBTok},
+	} {
+		stNodes, rawNodes := doJSON(http.MethodGet, "/api/v1/nodes", pair.tok, nil)
+		if stNodes != http.StatusOK {
+			t.Fatalf("%s GET /api/v1/nodes failed (%d): %s", pair.label, stNodes, string(rawNodes))
+		}
+		for _, retiredField := range []string{
+			"default_notify_key_id",
+			"default_notify_key_name",
+			"default_notify_webhook_host",
+			"default_notify_valid",
+			"default_notify_events",
+		} {
+			if strings.Contains(string(rawNodes), retiredField) {
+				t.Fatalf("%s GET /api/v1/nodes exposed retired field %q: %s", pair.label, retiredField, string(rawNodes))
+			}
 		}
 	}
 
-	// 2. Admin/Web run with target="none" routes to Bot A; prompt is redacted in REST & webhook but raw during claim execution (R1.2)
+	stBotARoute, rawBotARoute := doJSON(http.MethodPost, "/api/v1/notify-routes", h.adminToken, map[string]interface{}{
+		"name":         "macmini Bot A controlled runs",
+		"node_id":      "macmini",
+		"channel_kind": "bot_webhook",
+		"channel_id":   botAKeyID,
+		"event_filter": []string{"run_needs_approval", "run_failed", "run_done", "run_cancelled"},
+		"enabled":      true,
+	})
+	if stBotARoute != http.StatusCreated {
+		t.Fatalf("POST /api/v1/notify-routes (bot_webhook) failed (%d): %s", stBotARoute, string(rawBotARoute))
+	}
+	var botARouteEnv struct {
+		Route struct {
+			ID           string `json:"id"`
+			ChannelValid bool   `json:"channel_valid"`
+		} `json:"route"`
+	}
+	_ = json.Unmarshal(rawBotARoute, &botARouteEnv)
+	if botARouteEnv.Route.ID == "" || !botARouteEnv.Route.ChannelValid {
+		t.Fatalf("expected valid bot_webhook route, got: %s", string(rawBotARoute))
+	}
+	botARouteID := botARouteEnv.Route.ID
+
+	// 2. Admin/Web run with target="none" still triggers Track 2 (rule -> Bot A); prompt is redacted in REST & webhook but raw during claim execution (R1.2)
 	promptWithSecret := "Inspect $HOME with token=raw_secret_prompt_999"
-	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", h.adminToken, map[string]interface{}{
+	st, raw := doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", h.adminToken, map[string]interface{}{
 		"node_id": "macmini",
 		"workdir": wsMac,
 		"agent":   "agy",
@@ -1742,19 +1850,24 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 			t.Fatalf("expected webhook prompt_preview redacted, got %q", preview)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatalf("expected admin target=none run to notify bound Bot A within 8s")
+		t.Fatalf("expected admin target=none run to notify Bot A via rule route within 8s")
+	}
+	stAdmDlv, rawAdmDlv := doJSON(http.MethodGet, "/api/v1/runs/"+adminRunEnv.Run.ID+"/deliveries", h.adminToken, nil)
+	if stAdmDlv != http.StatusOK || !strings.Contains(string(rawAdmDlv), `"route_mode":"rule"`) || !strings.Contains(string(rawAdmDlv), `"channel_kind":"bot_webhook"`) {
+		t.Fatalf("expected rule bot_webhook delivery for admin run, got (%d): %s", stAdmDlv, string(rawAdmDlv))
 	}
 
-	// 3. Client key (Bot B) run with target="none" MUST NOT leak to macmini's bound Bot A (R1.1)
+	// 3. Three-track isolation, key > rule deduplication, and depth>=1 storm guard
+	// 3a. Client key (Bot B) on mbp (no matching rule) with target="none" -> zero deliveries anywhere
 	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", botBTok, map[string]interface{}{
-		"node_id": "macmini",
-		"workdir": wsMac,
+		"node_id": "mbp",
+		"workdir": wsMbp,
 		"agent":   "agy",
 		"prompt":  `{"directives":[{"op":"sleep","ms":15}]}`,
 		"notify":  map[string]string{"target": "none"},
 	})
 	if st != http.StatusCreated && st != http.StatusAccepted {
-		t.Fatalf("botB silent run create failed (%d): %s", st, string(raw))
+		t.Fatalf("botB silent mbp run create failed (%d): %s", st, string(raw))
 	}
 	var botBRunEnv struct {
 		Run api.RunRecord `json:"run"`
@@ -1768,11 +1881,11 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if botBChecked.NotifyStatus != "none" {
-		t.Fatalf("expected client key target=none notify_status=none, got %q", botBChecked.NotifyStatus)
+		t.Fatalf("expected client key target=none on unrouted node notify_status=none, got %q", botBChecked.NotifyStatus)
 	}
 	select {
 	case leak := <-botACh:
-		t.Fatalf("cross-Bot leakage: Bot B target=none run notified Bot A: %+v", leak)
+		t.Fatalf("cross-Bot leakage: Bot B target=none run on mbp notified Bot A: %+v", leak)
 	case leakB := <-botBCh:
 		t.Fatalf("unexpected Bot B notification for target=none: %+v", leakB)
 	case leakG := <-h.webhookCh:
@@ -1780,7 +1893,67 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 	case <-time.After(350 * time.Millisecond):
 	}
 
-	// 4. Admin API key with explicit --notify grok routes to node_default (macmini -> Bot A) and global_legacy (mbp -> webhookCh) (R2.1)
+	// 3b. Client key (Bot A) on macmini with explicit --notify grok while botARoute also targets Bot A:
+	//     Track 1 (key) wins dedup precedence over Track 2 (rule) -> exactly 1 delivery with route_mode="key"
+	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", botATok, map[string]interface{}{
+		"node_id": "macmini",
+		"workdir": wsMac,
+		"agent":   "agy",
+		"prompt":  `{"directives":[{"op":"sleep","ms":15}]}`,
+		"notify":  map[string]string{"target": "grok"},
+	})
+	if st != http.StatusCreated && st != http.StatusAccepted {
+		t.Fatalf("botA dedup run create failed (%d): %s", st, string(raw))
+	}
+	var botADedupEnv struct {
+		Run api.RunRecord `json:"run"`
+	}
+	_ = json.Unmarshal(raw, &botADedupEnv)
+	h.mustRunCLIJSON("", "wait", botADedupEnv.Run.ID, "--timeout", "10s")
+	select {
+	case hit := <-botACh:
+		if hit["run_id"] != botADedupEnv.Run.ID {
+			t.Fatalf("expected Bot A dedup hit for %s, got %+v", botADedupEnv.Run.ID, hit)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("expected Bot A dedup delivery within 8s")
+	}
+	select {
+	case dup := <-botACh:
+		t.Fatalf("key>rule deduplication broken: received duplicate Bot A delivery: %+v", dup)
+	case <-time.After(350 * time.Millisecond):
+	}
+	stDedupDlv, rawDedupDlv := doJSON(http.MethodGet, "/api/v1/runs/"+botADedupEnv.Run.ID+"/deliveries", h.adminToken, nil)
+	if stDedupDlv != http.StatusOK || !strings.Contains(string(rawDedupDlv), `"route_mode":"key"`) || strings.Contains(string(rawDedupDlv), `"route_mode":"rule"`) {
+		t.Fatalf("expected single route_mode=key delivery for key>rule dedup, got (%d): %s", stDedupDlv, string(rawDedupDlv))
+	}
+
+	// 3c. Sub-task (depth=1) on macmini with target="none" -> Track 2 (rule) suppressed by storm guard
+	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", h.adminToken, map[string]interface{}{
+		"node_id":       "macmini",
+		"workdir":       wsMacOther,
+		"agent":         "agy",
+		"parent_run_id": botBRunEnv.Run.ID,
+		"prompt":        `{"directives":[{"op":"sleep","ms":15}]}`,
+		"notify":        map[string]string{"target": "none"},
+	})
+	if st != http.StatusCreated && st != http.StatusAccepted {
+		t.Fatalf("depth=1 child run create failed (%d): %s", st, string(raw))
+	}
+	var childRunEnv struct {
+		Run api.RunRecord `json:"run"`
+	}
+	_ = json.Unmarshal(raw, &childRunEnv)
+	h.mustRunCLIJSON("", "wait", childRunEnv.Run.ID, "--timeout", "10s")
+	select {
+	case leak := <-botACh:
+		t.Fatalf("depth>=1 storm guard broken: sub-task notified rule Bot A: %+v", leak)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	// 4. Three-track Fail-Closed & retired global_legacy verification:
+	//    Admin API key with explicit --notify grok fails closed on Track 1 (CHANNEL_UNBOUND_OR_REVOKED),
+	//    still delivers healthy Track 2 rule (macmini -> Bot A), and NEVER falls back to GROK_WEBHOOK_URL (mbp).
 	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", adminKeyTok, map[string]interface{}{
 		"node_id": "macmini",
 		"workdir": wsMac,
@@ -1798,10 +1971,25 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 	select {
 	case hit := <-botACh:
 		if hit["run_id"] != admBoundEnv.Run.ID {
-			t.Fatalf("expected Bot A hit for %s, got %+v", admBoundEnv.Run.ID, hit)
+			t.Fatalf("expected Bot A rule hit for %s, got %+v", admBoundEnv.Run.ID, hit)
 		}
 	case <-time.After(8 * time.Second):
-		t.Fatalf("adminKey bound run did not deliver to Bot A within 8s")
+		t.Fatalf("adminKey routed run did not deliver to Bot A within 8s")
+	}
+	deadlineAdmDlv := time.Now().Add(3 * time.Second)
+	for {
+		stDlv, rawDlv := doJSON(http.MethodGet, "/api/v1/runs/"+admBoundEnv.Run.ID+"/deliveries", h.adminToken, nil)
+		if stDlv == http.StatusOK &&
+			strings.Contains(string(rawDlv), `"route_mode":"key"`) &&
+			strings.Contains(string(rawDlv), `"error_code":"CHANNEL_UNBOUND_OR_REVOKED"`) &&
+			strings.Contains(string(rawDlv), `"route_mode":"rule"`) &&
+			strings.Contains(string(rawDlv), `"status":"sent"`) {
+			break
+		}
+		if time.Now().After(deadlineAdmDlv) {
+			t.Fatalf("expected both fail-closed key delivery and sent rule delivery for adminKey --notify grok on macmini, got (%d): %s", stDlv, string(rawDlv))
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	st, raw = doJSON(http.MethodPost, "/api/v1/runs?wait_ms=0", adminKeyTok, map[string]interface{}{
@@ -1818,13 +2006,26 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		Run api.RunRecord `json:"run"`
 	}
 	_ = json.Unmarshal(raw, &admUnboundEnv)
-	select {
-	case hit := <-h.webhookCh:
-		if hit["run_id"] != admUnboundEnv.Run.ID {
-			t.Fatalf("expected global GROK_WEBHOOK_URL hit for %s, got %+v", admUnboundEnv.Run.ID, hit)
+	h.mustRunCLIJSON("", "wait", admUnboundEnv.Run.ID, "--timeout", "10s")
+	deadlineUnbound := time.Now().Add(3 * time.Second)
+	for {
+		r, err := adminClient.GetRun(context.Background(), admUnboundEnv.Run.ID, false, 1024)
+		if err == nil && r.NotifyStatus == "failed" {
+			break
 		}
-	case <-time.After(8 * time.Second):
-		t.Fatalf("adminKey unbound run did not deliver to GROK_WEBHOOK_URL within 8s")
+		if time.Now().After(deadlineUnbound) {
+			t.Fatalf("expected adminKey mbp --notify grok to fail closed (global_legacy retired), got %+v", r)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stUnbDlv, rawUnbDlv := doJSON(http.MethodGet, "/api/v1/runs/"+admUnboundEnv.Run.ID+"/deliveries", h.adminToken, nil)
+	if stUnbDlv != http.StatusOK || !strings.Contains(string(rawUnbDlv), `"route_mode":"key"`) || !strings.Contains(string(rawUnbDlv), `"error_code":"CHANNEL_UNBOUND_OR_REVOKED"`) {
+		t.Fatalf("expected CHANNEL_UNBOUND_OR_REVOKED delivery for adminKey mbp --notify grok, got (%d): %s", stUnbDlv, string(rawUnbDlv))
+	}
+	select {
+	case stray := <-h.webhookCh:
+		t.Fatalf("retired global_legacy GROK_WEBHOOK_URL unexpectedly received callback for %s: %+v", admUnboundEnv.Run.ID, stray)
+	case <-time.After(350 * time.Millisecond):
 	}
 
 	// 5. Native events default (0011 4-item controlled-run default) skips Bot A, routes to Bark/Discord by (node, project), and opt-in delivers to Bot A via node.json (R1.3)
@@ -2033,9 +2234,9 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		}
 	}
 
-	// 5c. Opt-in native_* on macmini -> ahub native-emit ignores poisoned AHUB_TOKEN/AHUB_URL env vars and delivers redacted ahub_native_event to Bot A
-	stOptIn, rawOptIn := doJSON(http.MethodPatch, "/api/v1/nodes/macmini", h.adminToken, map[string]interface{}{
-		"default_notify_events": []string{
+	// 5c. Opt-in native_* on macmini bot_webhook route -> ahub native-emit ignores poisoned AHUB_TOKEN/AHUB_URL env vars and delivers redacted ahub_native_event to Bot A
+	stOptIn, rawOptIn := doJSON(http.MethodPatch, "/api/v1/notify-routes/"+botARouteID, h.adminToken, map[string]interface{}{
+		"event_filter": []string{
 			"run_needs_approval",
 			"run_failed",
 			"run_done",
@@ -2046,7 +2247,7 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		},
 	})
 	if stOptIn != http.StatusOK {
-		t.Fatalf("PATCH macmini opt-in native default_notify_events failed (%d): %s", stOptIn, string(rawOptIn))
+		t.Fatalf("PATCH macmini bot_webhook route opt-in native events failed (%d): %s", stOptIn, string(rawOptIn))
 	}
 
 	emitCmd := exec.Command(
@@ -2082,7 +2283,7 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 		t.Fatalf("native event webhook not delivered to Bot A within 8s")
 	}
 
-	// 6. Revoke Bot A -> subsequent native-emit fails closed with DEFAULT_CHANNEL_INVALID_OR_REVOKED and zero global fallback
+	// 6. Revoke Bot A -> subsequent native-emit fails closed with CHANNEL_UNBOUND_OR_REVOKED and zero global fallback
 	stRevoke, rawRevoke := doJSON(http.MethodDelete, "/api/v1/keys/"+botAKeyID, h.adminToken, nil)
 	if stRevoke != http.StatusOK {
 		t.Fatalf("DELETE botA key failed (%d): %s", stRevoke, string(rawRevoke))
@@ -2106,13 +2307,17 @@ func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
 	if err := json.Unmarshal(revokedOut, &emitRevokedEnv); err != nil {
 		t.Fatalf("decode native-emit revoked json: %v (%s)", err, string(revokedOut))
 	}
-	if emitRevokedEnv.Event.NotifyStatus != "failed" || emitRevokedEnv.Event.NotifyError != "DEFAULT_CHANNEL_INVALID_OR_REVOKED" {
-		t.Fatalf("expected failed/DEFAULT_CHANNEL_INVALID_OR_REVOKED after key revoke, got %+v", emitRevokedEnv.Event)
+	if emitRevokedEnv.Event.NotifyStatus != "failed" || emitRevokedEnv.Event.NotifyError != "CHANNEL_UNBOUND_OR_REVOKED" {
+		t.Fatalf("expected failed/CHANNEL_UNBOUND_OR_REVOKED after key revoke, got %+v", emitRevokedEnv.Event)
 	}
 	select {
 	case stray := <-h.webhookCh:
 		t.Fatalf("revoked channel leaked to global webhook: %+v", stray)
 	case <-time.After(350 * time.Millisecond):
+	}
+	stDelBotRoute, rawDelBotRoute := doJSON(http.MethodDelete, "/api/v1/notify-routes/"+botARouteID, h.adminToken, nil)
+	if stDelBotRoute != http.StatusOK {
+		t.Fatalf("DELETE botARoute failed (%d): %s", stDelBotRoute, string(rawDelBotRoute))
 	}
 
 	// 7. M3 E2E: /ws/stream admin snapshot & broadcast isolation, --kind progress, 12-route 403 matrix, ahub activity --json, ack & superseded
@@ -3268,3 +3473,840 @@ func TestInvariant_BoardCoordinationAndQuestions(t *testing.T) {
 		}
 	})
 }
+
+func (h *testHarness) triggerScheduled() {
+	h.t.Helper()
+	resp, err := http.Get(h.hubURL + "/cdn-cgi/handler/scheduled")
+	if err != nil {
+		h.t.Fatalf("GET /cdn-cgi/handler/scheduled failed: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("expected 200 from /cdn-cgi/handler/scheduled, got %d: %s", resp.StatusCode, string(raw))
+	}
+}
+
+func assertActiveRunsCountConserved(t *testing.T, h *testHarness, client *api.Client, nodeID string, expectedCount int, stage string) int {
+	t.Helper()
+	d1NodeCount := h.queryD1Count(fmt.Sprintf("SELECT active_runs_count FROM nodes WHERE id = '%s';", nodeID))
+	d1ActualActive := h.queryD1Count(fmt.Sprintf("SELECT COUNT(*) FROM runs WHERE node_id = '%s' AND status IN ('claimed', 'running', 'needs_approval');", nodeID))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nodes, err := client.ListNodes(ctx, false)
+	if err != nil {
+		t.Fatalf("I-7 [%s] ListNodes(%s) failed: %v", stage, nodeID, err)
+	}
+	apiCount := -1
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			apiCount = n.ActiveRunsCount
+			break
+		}
+	}
+	if apiCount < 0 {
+		t.Fatalf("I-7 [%s] node %s not found in /api/v1/nodes", stage, nodeID)
+	}
+	if d1NodeCount != d1ActualActive {
+		t.Fatalf("I-7 [%s] node %s D1 active_runs_count=%d != actual active runs=%d", stage, nodeID, d1NodeCount, d1ActualActive)
+	}
+	if apiCount != d1ActualActive {
+		t.Fatalf("I-7 [%s] node %s API active_runs_count=%d != actual active runs=%d", stage, nodeID, apiCount, d1ActualActive)
+	}
+	if expectedCount >= 0 && d1NodeCount != expectedCount {
+		t.Fatalf("I-7 [%s] node %s active_runs_count=%d, want %d", stage, nodeID, d1NodeCount, expectedCount)
+	}
+	return d1NodeCount
+}
+
+func TestInvariant_I2_TerminalImmutability(t *testing.T) {
+	h := newTestHarness(t)
+	wsRoot := filepath.Join(h.tmpDir, "workspaces", "i2-root")
+	wsDir := h.makeWorkspaceDir(filepath.Join("i2-root", "proj-i2"))
+	nodeTok := h.createKey("i2-node-key", "node", "i2-node", []string{"i2-node"}, 0)
+	h.startDaemon("i2-node", nodeTok, "", wsRoot, 1)
+
+	adminClient := api.NewClient(h.hubURL, h.adminToken)
+
+	d1TerminalDigest := func(runID string) string {
+		sql := fmt.Sprintf(
+			"SELECT status || ':' || COALESCE(finished_at,'') || ':' || COALESCE(error_code,'') || ':' || hex(COALESCE(summary,'')) || ':' || hex(COALESCE(output_md,'')) || ':' || COALESCE(lease_expires_at,'') FROM runs WHERE id = '%s';",
+			runID,
+		)
+		return h.execD1SQL(sql)
+	}
+
+	waitLeaseOwner := func(runID string) string {
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			lo := strings.TrimSpace(h.execD1SQL(fmt.Sprintf("SELECT COALESCE(lease_owner, '') FROM runs WHERE id = '%s';", runID)))
+			if lo != "" {
+				return lo
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("I-2 timed out waiting for lease_owner on %s", runID)
+		return ""
+	}
+
+	waitTerminal := func(runID, wantStatus string) *api.RunRecord {
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			rec, err := adminClient.GetRun(ctx, runID, true, 0)
+			cancel()
+			if err == nil && rec.Status == wantStatus {
+				return rec
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		last, _ := adminClient.GetRun(ctx, runID, true, 0)
+		t.Fatalf("I-2 run %s did not reach %q: %+v", runID, wantStatus, last)
+		return nil
+	}
+
+	type terminalCase struct {
+		name           string
+		wantStatus     string
+		replayAltState string
+		createAndReach func(t *testing.T) (runID string, origLease string)
+	}
+
+	cases := []terminalCase{
+		{
+			name:           "done",
+			wantStatus:     "done",
+			replayAltState: "failed",
+			createAndReach: func(t *testing.T) (string, string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				created, _, err := adminClient.CreateRun(ctx, api.CreateRunRequest{
+					NodeID:  "i2-node",
+					Workdir: wsDir,
+					Agent:   "agy",
+					Prompt:  `{"summary":"i2 done summary","response":"I2_DONE_ORIGINAL_BODY","directives":[{"op":"sleep","ms":350}]}`,
+				}, 0)
+				if err != nil {
+					t.Fatalf("create done run: %v", err)
+				}
+				lo := waitLeaseOwner(created.ID)
+				return created.ID, lo
+			},
+		},
+		{
+			name:           "failed",
+			wantStatus:     "failed",
+			replayAltState: "done",
+			createAndReach: func(t *testing.T) (string, string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				created, _, err := adminClient.CreateRun(ctx, api.CreateRunRequest{
+					NodeID:  "i2-node",
+					Workdir: wsDir,
+					Agent:   "agy",
+					Prompt:  `{"summary":"i2 failed summary","response":"I2_FAILED_ORIGINAL_BODY","directives":[{"op":"sleep","ms":350},{"op":"exit","code":1,"message":"i2 intentional failure"}]}`,
+				}, 0)
+				if err != nil {
+					t.Fatalf("create failed run: %v", err)
+				}
+				lo := waitLeaseOwner(created.ID)
+				return created.ID, lo
+			},
+		},
+		{
+			name:           "cancelled",
+			wantStatus:     "cancelled",
+			replayAltState: "done",
+			createAndReach: func(t *testing.T) (string, string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				created, _, err := adminClient.CreateRun(ctx, api.CreateRunRequest{
+					NodeID:  "i2-node",
+					Workdir: wsDir,
+					Agent:   "agy",
+					Prompt:  `{"summary":"i2 cancelled summary","response":"I2_CANCEL_ORIGINAL_BODY","directives":[{"op":"sleep","ms":20000}]}`,
+				}, 0)
+				if err != nil {
+					t.Fatalf("create cancelled run: %v", err)
+				}
+				lo := waitLeaseOwner(created.ID)
+				// Wait until run enters running/claimed before cancelling so lease_owner is active.
+				deadline := time.Now().Add(6 * time.Second)
+				for time.Now().Before(deadline) {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+					cur, err := adminClient.GetRun(rCtx, created.ID, false, 512)
+					rCancel()
+					if err == nil && (cur.Status == "running" || cur.Status == "claimed") {
+						break
+					}
+					time.Sleep(30 * time.Millisecond)
+				}
+				cancelCtx, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancelFn()
+				if _, err := adminClient.CancelRun(cancelCtx, created.ID, false, "i2 terminal cancel"); err != nil {
+					t.Fatalf("cancel run %s: %v", created.ID, err)
+				}
+				return created.ID, lo
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("Terminal_"+tc.name, func(t *testing.T) {
+			runID, origLease := tc.createAndReach(t)
+			before := waitTerminal(runID, tc.wantStatus)
+			if before.FinishedAt == nil || *before.FinishedAt == "" {
+				t.Fatalf("I-2 expected non-empty finished_at for %s run %s", tc.wantStatus, runID)
+			}
+			beforeDigest := d1TerminalDigest(runID)
+
+			leases := []string{origLease, "i2-node:stale-replayed-nonce"}
+			for _, lease := range leases {
+				// 1) Replay delayed heartbeat directly to real Worker.
+				hbStatus, hbRaw := h.doJSON(http.MethodPost, "/api/v1/runs/"+runID+"/heartbeat", nodeTok, map[string]string{
+					"lease_owner": lease,
+				})
+				switch hbStatus {
+				case http.StatusOK:
+					var hb api.HeartbeatResponse
+					if err := json.Unmarshal(hbRaw, &hb); err != nil {
+						t.Fatalf("I-2 decode heartbeat response: %v (%s)", err, string(hbRaw))
+					}
+					if hb.Status != tc.wantStatus {
+						t.Fatalf("I-2 heartbeat returned status=%q, want %q", hb.Status, tc.wantStatus)
+					}
+					if hb.LeaseExpiresAt != nil {
+						t.Fatalf("I-2 heartbeat unexpectedly extended lease_expires_at=%q on terminal %s run", *hb.LeaseExpiresAt, tc.wantStatus)
+					}
+					wantAbort := tc.wantStatus == "failed" || tc.wantStatus == "cancelled"
+					if hb.ShouldAbort != wantAbort {
+						t.Fatalf("I-2 heartbeat should_abort=%v, want %v for %s", hb.ShouldAbort, wantAbort, tc.wantStatus)
+					}
+				case http.StatusConflict:
+					var env api.ErrorEnvelope
+					if err := json.Unmarshal(hbRaw, &env); err != nil || env.Error.Code != "INVALID_STATE_TRANSITION" {
+						t.Fatalf("I-2 expected 409 INVALID_STATE_TRANSITION on heartbeat, got %s", string(hbRaw))
+					}
+				default:
+					t.Fatalf("I-2 unexpected heartbeat status %d on terminal %s run: %s", hbStatus, tc.wantStatus, string(hbRaw))
+				}
+
+				// 2) Replay delayed complete attempting both cross-state transition and same-state overwrite.
+				for _, targetStatus := range []string{tc.replayAltState, tc.wantStatus} {
+					compStatus, compRaw := h.doJSON(http.MethodPost, "/api/v1/runs/"+runID+"/complete", nodeTok, map[string]interface{}{
+						"lease_owner":   lease,
+						"status":        targetStatus,
+						"summary":       "CORRUPTED_REPLAY_SUMMARY",
+						"output_md":     "CORRUPTED_REPLAY_OUTPUT_MD",
+						"output_bytes":  26,
+						"duration_ms":   99999,
+						"error_code":    "CORRUPTED_REPLAY_ERR",
+						"error_message": "should never overwrite terminal run",
+					})
+					if compStatus != http.StatusConflict {
+						t.Fatalf("I-2 delayed complete (%s -> %s, lease=%q) expected HTTP 409, got %d: %s",
+							tc.wantStatus, targetStatus, lease, compStatus, string(compRaw))
+					}
+					var env api.ErrorEnvelope
+					if err := json.Unmarshal(compRaw, &env); err != nil {
+						t.Fatalf("I-2 decode complete 409 envelope: %v (%s)", err, string(compRaw))
+					}
+					if env.Error.Code != "INVALID_STATE_TRANSITION" {
+						t.Fatalf("I-2 expected INVALID_STATE_TRANSITION, got %q (%s)", env.Error.Code, string(compRaw))
+					}
+				}
+			}
+
+			// 3) Trigger Cron lease scan & admin reap-leases.
+			h.triggerScheduled()
+			reapStatus, reapRaw := h.doJSON(http.MethodPost, "/api/v1/admin/reap-leases", h.adminToken, nil)
+			if reapStatus != http.StatusOK {
+				t.Fatalf("I-2 reap-leases returned %d: %s", reapStatus, string(reapRaw))
+			}
+
+			// 4) Assert byte-for-byte immutability in both REST (?view=full) and D1.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			after, err := adminClient.GetRun(ctx, runID, true, 0)
+			cancel()
+			if err != nil {
+				t.Fatalf("I-2 reload run %s failed: %v", runID, err)
+			}
+			afterDigest := d1TerminalDigest(runID)
+
+			if after.Status != before.Status {
+				t.Fatalf("I-2 status mutated: before=%q after=%q", before.Status, after.Status)
+			}
+			if (before.FinishedAt == nil) != (after.FinishedAt == nil) || (before.FinishedAt != nil && *before.FinishedAt != *after.FinishedAt) {
+				t.Fatalf("I-2 finished_at mutated: before=%v after=%v", before.FinishedAt, after.FinishedAt)
+			}
+			if after.ErrorCode != before.ErrorCode {
+				t.Fatalf("I-2 error_code mutated: before=%q after=%q", before.ErrorCode, after.ErrorCode)
+			}
+			if after.Summary != before.Summary {
+				t.Fatalf("I-2 summary mutated: before=%q after=%q", before.Summary, after.Summary)
+			}
+			if after.OutputMD != before.OutputMD {
+				t.Fatalf("I-2 output_md mutated: before=%q after=%q", before.OutputMD, after.OutputMD)
+			}
+			if after.LeaseExpiresAt != nil {
+				t.Fatalf("I-2 lease_expires_at became non-nil on terminal run: %q", *after.LeaseExpiresAt)
+			}
+			if afterDigest != beforeDigest {
+				t.Fatalf("I-2 D1 terminal row bytes mutated:\n  before=%s\n  after =%s", beforeDigest, afterDigest)
+			}
+		})
+	}
+}
+
+type wsChaosSession struct {
+	down     *websocket.Conn
+	up       *websocket.Conn
+	cancel   context.CancelFunc
+	welcomed atomic.Bool
+}
+
+type wsChaosProxy struct {
+	srv         *httptest.Server
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
+	dropMode    atomic.Int32 // 0 = pass all, 1 = drop >= 66% (seq%3 != 0), 2 = drop 100%
+
+	wakesSeen          atomic.Int64
+	wakesDropped       atomic.Int64
+	sessions           atomic.Int64
+	handshakedSessions atomic.Int64
+	forcedDisconnects  atomic.Int64
+
+	mu      sync.Mutex
+	current *wsChaosSession
+}
+
+func newWSChaosProxy(t *testing.T, targetHubURL string) *wsChaosProxy {
+	t.Helper()
+	parsed, err := url.Parse(targetHubURL)
+	if err != nil {
+		t.Fatalf("parse target hub URL %q: %v", targetHubURL, err)
+	}
+	httpProxy := httputil.NewSingleHostReverseProxy(parsed)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+
+	p := &wsChaosProxy{
+		rootCtx:    rootCtx,
+		rootCancel: rootCancel,
+	}
+
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			httpProxy.ServeHTTP(w, r)
+			return
+		}
+
+		downConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		downConn.SetReadLimit(4 << 20)
+
+		upURL := *parsed
+		if upURL.Scheme == "https" {
+			upURL.Scheme = "wss"
+		} else {
+			upURL.Scheme = "ws"
+		}
+		upURL.Path = r.URL.Path
+		upURL.RawQuery = r.URL.RawQuery
+
+		upHeader := http.Header{}
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			upHeader.Set("Authorization", auth)
+		}
+
+		sessCtx, sessCancel := context.WithCancel(p.rootCtx)
+		upConn, _, err := websocket.Dial(sessCtx, upURL.String(), &websocket.DialOptions{HTTPHeader: upHeader})
+		if err != nil {
+			sessCancel()
+			_ = downConn.CloseNow()
+			return
+		}
+		upConn.SetReadLimit(4 << 20)
+
+		sess := &wsChaosSession{down: downConn, up: upConn, cancel: sessCancel}
+		p.mu.Lock()
+		p.current = sess
+		p.mu.Unlock()
+		p.sessions.Add(1)
+
+		defer func() {
+			sessCancel()
+			_ = downConn.CloseNow()
+			_ = upConn.CloseNow()
+			p.mu.Lock()
+			if p.current == sess {
+				p.current = nil
+			}
+			p.mu.Unlock()
+		}()
+
+		errCh := make(chan error, 2)
+		// Node -> Hub
+		go func() {
+			for {
+				mt, data, readErr := downConn.Read(sessCtx)
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				if writeErr := upConn.Write(sessCtx, mt, data); writeErr != nil {
+					errCh <- writeErr
+					return
+				}
+			}
+		}()
+		// Hub -> Node (with deterministic >= 66% hub.wake drop when chaos enabled)
+		go func() {
+			for {
+				mt, data, readErr := upConn.Read(sessCtx)
+				if readErr != nil {
+					errCh <- readErr
+					return
+				}
+				if mt == websocket.MessageText {
+					var hdr struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(data, &hdr) == nil {
+						switch hdr.Type {
+						case "hub.welcome":
+							if writeErr := downConn.Write(sessCtx, mt, data); writeErr != nil {
+								errCh <- writeErr
+								return
+							}
+							if sess.welcomed.CompareAndSwap(false, true) {
+								p.handshakedSessions.Add(1)
+							}
+							continue
+						case "hub.wake":
+							seq := p.wakesSeen.Add(1)
+							mode := p.dropMode.Load()
+							// mode 2 drops 100%; mode 1 drops 2 of every 3 (seq%3 != 0 => >= 66.7%).
+							if mode == 2 || (mode == 1 && seq%3 != 0) {
+								p.wakesDropped.Add(1)
+								continue
+							}
+						}
+					}
+				}
+				if writeErr := downConn.Write(sessCtx, mt, data); writeErr != nil {
+					errCh <- writeErr
+					return
+				}
+			}
+		}()
+
+		<-errCh
+	}))
+
+	t.Cleanup(func() {
+		p.Close()
+	})
+	return p
+}
+
+func (p *wsChaosProxy) forceDisconnect() bool {
+	p.mu.Lock()
+	sess := p.current
+	p.mu.Unlock()
+	if sess == nil {
+		return false
+	}
+	p.forcedDisconnects.Add(1)
+	sess.cancel()
+	_ = sess.down.CloseNow()
+	_ = sess.up.CloseNow()
+	return true
+}
+
+func (p *wsChaosProxy) Close() {
+	p.rootCancel()
+	p.mu.Lock()
+	sess := p.current
+	p.current = nil
+	p.mu.Unlock()
+	if sess != nil {
+		sess.cancel()
+		_ = sess.down.CloseNow()
+		_ = sess.up.CloseNow()
+	}
+	p.srv.Close()
+}
+
+func TestInvariant_I4_DisconnectZeroStarvation(t *testing.T) {
+	h := newTestHarness(t)
+	proxy := newWSChaosProxy(t, h.hubURL)
+
+	wsRoot := filepath.Join(h.tmpDir, "workspaces", "i4-root")
+	dirA := h.makeWorkspaceDir(filepath.Join("i4-root", "chaos-a"))
+	dirB := h.makeWorkspaceDir(filepath.Join("i4-root", "chaos-b"))
+	chaosTok := h.createKey("chaos-node-key", "node", "chaos-node", []string{"chaos-node"}, 0)
+
+	h.startDaemonWithHubURL(proxy.srv.URL, "chaos-node", chaosTok, "", wsRoot, 2)
+
+	waitHandshakedSession := func(want int64, timeout time.Duration) {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if proxy.handshakedSessions.Load() >= want {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("I-4 timed out waiting for handshaked WS session >= %d (got %d, sessions=%d)", want, proxy.handshakedSessions.Load(), proxy.sessions.Load())
+	}
+
+	waitHandshakedSession(1, 6*time.Second)
+
+	client := api.NewClient(h.hubURL, h.adminToken)
+	enqueue := func(idx, sleepMs int) string {
+		dir := dirA
+		if idx%2 == 1 {
+			dir = dirB
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		run, _, err := client.CreateRun(ctx, api.CreateRunRequest{
+			NodeID:  "chaos-node",
+			Workdir: dir,
+			Agent:   "agy",
+			Prompt:  fmt.Sprintf(`{"summary":"i4 run %d","directives":[{"op":"sleep","ms":%d}]}`, idx, sleepMs),
+		}, 0)
+		if err != nil {
+			t.Fatalf("I-4 enqueue run %d failed: %v", idx, err)
+		}
+		return run.ID
+	}
+
+	waitStatus := func(runID string, wantStatuses ...string) {
+		want := make(map[string]bool, len(wantStatuses))
+		for _, s := range wantStatuses {
+			want[s] = true
+		}
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			r, err := client.GetRun(ctx, runID, false, 256)
+			cancel()
+			if err == nil && want[r.Status] {
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		t.Fatalf("I-4 run %s did not reach %v", runID, wantStatuses)
+	}
+
+	var runIDs []string
+	// Wave 1: Drop 100% of hub.wake while Session #1 is idle & connected so runs 0..3 stay queued.
+	proxy.dropMode.Store(2)
+	for i := 0; i < 4; i++ {
+		sleepMs := 80
+		if i < 2 {
+			// First two runs (one per workdir) stay running long enough for Disconnect #2 to sever mid-flight.
+			sleepMs = 500
+		}
+		runIDs = append(runIDs, enqueue(i, sleepMs))
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Wait until proxy observed & dropped the Wave 1 hub.wake frames.
+	wakeDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(wakeDeadline) && proxy.wakesDropped.Load() < 4 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Disconnect #1 while runs 0..3 are starved in queued because all hub.wake frames were dropped.
+	if !proxy.forceDisconnect() {
+		t.Fatalf("I-4 expected active WS session for forced disconnect #1")
+	}
+
+	// Wave 2: Enqueue runs 4..5 while disconnected / reconnecting.
+	for i := 4; i < 6; i++ {
+		runIDs = append(runIDs, enqueue(i, 80))
+	}
+
+	// Switch to >= 66% hub.wake drop and wait for Session #2 handshake sweep.
+	proxy.dropMode.Store(1)
+	waitHandshakedSession(2, 8*time.Second)
+	// Confirm Session #2's mandatory handshake claim started runs 0 and 1 (one per workdir).
+	waitStatus(runIDs[0], "running", "done")
+	waitStatus(runIDs[1], "running", "done")
+
+	// Enqueue runs 6..7 while Session #2 is connected (more hub.wake frames dropped), then Disconnect #2.
+	for i := 6; i < 8; i++ {
+		runIDs = append(runIDs, enqueue(i, 80))
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if !proxy.forceDisconnect() {
+		t.Fatalf("I-4 expected active WS session for forced disconnect #2")
+	}
+
+	// Wait for Session #3 handshake; convergence budget <= 10s starts upon reconnect.
+	waitHandshakedSession(3, 8*time.Second)
+	reconnectAt := time.Now()
+	convergenceDeadline := reconnectAt.Add(10 * time.Second)
+
+	for {
+		allDone := true
+		var pending []string
+		for _, id := range runIDs {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			r, err := client.GetRun(ctx, id, false, 256)
+			cancel()
+			if err != nil || r.Status != "done" {
+				allDone = false
+				st := "err"
+				if r != nil {
+					st = r.Status
+				}
+				pending = append(pending, fmt.Sprintf("%s=%s", id, st))
+			}
+		}
+		if allDone {
+			break
+		}
+		if time.Now().After(convergenceDeadline) {
+			d1Dump := h.execD1SQL("SELECT id, status, workdir, COALESCE(lease_owner,''), COALESCE(lease_expires_at,''), COALESCE(error_code,'') FROM runs WHERE node_id = 'chaos-node';")
+			h.mu.Lock()
+			var dLog string
+			if buf := h.daemonLogs["chaos-node"]; buf != nil {
+				dLog = buf.String()
+			}
+			h.mu.Unlock()
+			t.Fatalf("I-4 violated: runs did not converge within 10s after reconnect (elapsed=%s, wakesSeen=%d, wakesDropped=%d, disconnects=%d): pending=%v\nd1:\n%s\ndaemon log:\n%s",
+				time.Since(reconnectAt), proxy.wakesSeen.Load(), proxy.wakesDropped.Load(), proxy.forcedDisconnects.Load(), pending, d1Dump, dLog)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Verify real chaos actually occurred (not a vacuous pass).
+	seen := proxy.wakesSeen.Load()
+	dropped := proxy.wakesDropped.Load()
+	disconnects := proxy.forcedDisconnects.Load()
+	sessions := proxy.sessions.Load()
+	if seen < 4 {
+		t.Fatalf("I-4 expected >= 4 hub.wake frames observed by proxy, got %d", seen)
+	}
+	if dropped*2 < seen {
+		t.Fatalf("I-4 expected >= 50%% hub.wake drop rate, got dropped=%d / seen=%d", dropped, seen)
+	}
+	if disconnects < 2 || sessions < 3 {
+		t.Fatalf("I-4 expected >= 2 forced disconnects and >= 3 WS sessions, got disconnects=%d sessions=%d", disconnects, sessions)
+	}
+
+	// Verify zero starved/non-done runs in D1.
+	queuedLeft := h.queryD1Count("SELECT COUNT(*) FROM runs WHERE node_id = 'chaos-node' AND status = 'queued';")
+	if queuedLeft != 0 {
+		t.Fatalf("I-4 violated: %d queued runs starved on chaos-node", queuedLeft)
+	}
+	nonDone := h.queryD1Count("SELECT COUNT(*) FROM runs WHERE node_id = 'chaos-node' AND status != 'done';")
+	if nonDone != 0 {
+		t.Fatalf("I-4 violated: %d non-done runs remain on chaos-node", nonDone)
+	}
+	assertActiveRunsCountConserved(t, h, client, "chaos-node", 0, "I4-post-convergence")
+}
+
+func TestInvariant_I7_ActiveRunsCountConservation(t *testing.T) {
+	h := newTestHarness(t)
+	client := api.NewClient(h.hubURL, h.adminToken)
+
+	wsRootMain := filepath.Join(h.tmpDir, "workspaces", "i7-main")
+	dirA := h.makeWorkspaceDir(filepath.Join("i7-main", "proj-a"))
+	dirB := h.makeWorkspaceDir(filepath.Join("i7-main", "proj-b"))
+	dirC := h.makeWorkspaceDir(filepath.Join("i7-main", "proj-c"))
+
+	wsRootChild := filepath.Join(h.tmpDir, "workspaces", "i7-child")
+	dirChild := h.makeWorkspaceDir(filepath.Join("i7-child", "proj-child"))
+
+	mainTok := h.createKey("i7-main-key", "node", "i7-node", []string{"i7-node"}, 0)
+	childTok := h.createKey("i7-child-key", "node", "i7-child-node", []string{"i7-child-node"}, 0)
+
+	mainCmd := h.startDaemon("i7-node", mainTok, "", wsRootMain, 3)
+	h.startDaemon("i7-child-node", childTok, "", wsRootChild, 2)
+
+	// Phase 1: Idle baseline == 0.
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 0, "idle-baseline")
+	assertActiveRunsCountConserved(t, h, client, "i7-child-node", 0, "idle-baseline")
+
+	waitRunStatus := func(runID string, wantStatuses ...string) *api.RunRecord {
+		want := make(map[string]bool, len(wantStatuses))
+		for _, s := range wantStatuses {
+			want[s] = true
+		}
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			r, err := client.GetRun(ctx, runID, false, 512)
+			cancel()
+			if err == nil && want[r.Status] {
+				return r
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		last, _ := client.GetRun(ctx, runID, false, 512)
+		t.Fatalf("I-7 run %s did not reach any of %v (last=%+v)", runID, wantStatuses, last)
+		return nil
+	}
+
+	// Phase 2: Mixed concurrent runs (3 active + 1 queued) -> mid-flight conservation -> completion to 0.
+	var batchIDs []string
+	batchDirs := []string{dirA, dirB, dirC, dirC}
+	batchMs := []int{600, 600, 200, 80}
+	for i := range batchDirs {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		r, _, err := client.CreateRun(ctx, api.CreateRunRequest{
+			NodeID:  "i7-node",
+			Workdir: batchDirs[i],
+			Agent:   "agy",
+			Prompt:  fmt.Sprintf(`{"directives":[{"op":"sleep","ms":%d}]}`, batchMs[i]),
+		}, 0)
+		cancel()
+		if err != nil {
+			t.Fatalf("I-7 create concurrent run %d: %v", i, err)
+		}
+		batchIDs = append(batchIDs, r.ID)
+	}
+
+	// Wait until at least 2 runs are active simultaneously, then assert exact conservation.
+	midDeadline := time.Now().Add(6 * time.Second)
+	observedActive := 0
+	for time.Now().Before(midDeadline) {
+		actual := h.queryD1Count("SELECT COUNT(*) FROM runs WHERE node_id = 'i7-node' AND status IN ('claimed','running','needs_approval');")
+		if actual >= 2 {
+			observedActive = assertActiveRunsCountConserved(t, h, client, "i7-node", -1, "mixed-concurrent-active")
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if observedActive < 2 {
+		t.Fatalf("I-7 expected >= 2 concurrent active runs on i7-node, observed %d", observedActive)
+	}
+	for _, id := range batchIDs {
+		waitRunStatus(id, "done")
+	}
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 0, "after-concurrent-done")
+
+	// Phase 3: Cascade cancel across parent (i7-node), child (i7-child-node), and waiting dependent (i7-node).
+	ctxP, cancelP := context.WithTimeout(context.Background(), 5*time.Second)
+	parentRun, _, err := client.CreateRun(ctxP, api.CreateRunRequest{
+		NodeID:  "i7-node",
+		Workdir: dirA,
+		Agent:   "agy",
+		Prompt:  `{"directives":[{"op":"sleep","ms":20000}]}`,
+	}, 0)
+	cancelP()
+	if err != nil {
+		t.Fatalf("I-7 create cascade parent: %v", err)
+	}
+	waitRunStatus(parentRun.ID, "claimed", "running")
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 1, "cascade-parent-active")
+
+	ctxC, cancelC := context.WithTimeout(context.Background(), 5*time.Second)
+	childRun, _, err := client.CreateRun(ctxC, api.CreateRunRequest{
+		NodeID:      "i7-child-node",
+		Workdir:     dirChild,
+		Agent:       "agy",
+		ParentRunID: parentRun.ID,
+		Prompt:      `{"directives":[{"op":"sleep","ms":20000}]}`,
+	}, 0)
+	cancelC()
+	if err != nil {
+		t.Fatalf("I-7 create cascade child: %v", err)
+	}
+	waitRunStatus(childRun.ID, "claimed", "running")
+	assertActiveRunsCountConserved(t, h, client, "i7-child-node", 1, "cascade-child-active")
+
+	ctxW, cancelW := context.WithTimeout(context.Background(), 5*time.Second)
+	waitingDep, _, err := client.CreateRun(ctxW, api.CreateRunRequest{
+		NodeID:    "i7-node",
+		Workdir:   dirB,
+		Agent:     "agy",
+		DependsOn: []string{parentRun.ID},
+		Prompt:    `{"directives":[{"op":"sleep","ms":50}]}`,
+	}, 0)
+	cancelW()
+	if err != nil {
+		t.Fatalf("I-7 create waiting dependent: %v", err)
+	}
+	if waitingDep.Status != "waiting" {
+		t.Fatalf("I-7 expected waiting status for dependent, got %s", waitingDep.Status)
+	}
+	// waiting run must contribute 0 to active_runs_count.
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 1, "cascade-with-waiting-dep")
+
+	ctxCancel, cancelFn := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err = client.CancelRun(ctxCancel, parentRun.ID, true, "i7 cascade cancel")
+	cancelFn()
+	if err != nil {
+		t.Fatalf("I-7 cascade cancel failed: %v", err)
+	}
+	waitRunStatus(parentRun.ID, "cancelled")
+	waitRunStatus(childRun.ID, "cancelled")
+	waitRunStatus(waitingDep.ID, "cancelled")
+
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 0, "after-cascade-cancel")
+	assertActiveRunsCountConserved(t, h, client, "i7-child-node", 0, "after-cascade-cancel")
+
+	// Phase 4: SIGKILL daemon holding BOTH running and needs_approval runs + Cron lease expiry -> converges to 0.
+	ctxR1, cancelR1 := context.WithTimeout(context.Background(), 5*time.Second)
+	runningRun, _, err := client.CreateRun(ctxR1, api.CreateRunRequest{
+		NodeID:  "i7-node",
+		Workdir: dirA,
+		Agent:   "agy",
+		Prompt:  `{"directives":[{"op":"sleep","ms":20000}]}`,
+	}, 0)
+	cancelR1()
+	if err != nil {
+		t.Fatalf("I-7 create sigkill running run: %v", err)
+	}
+
+	ctxR2, cancelR2 := context.WithTimeout(context.Background(), 5*time.Second)
+	approvalRun, _, err := client.CreateRun(ctxR2, api.CreateRunRequest{
+		NodeID:  "i7-node",
+		Workdir: dirB,
+		Agent:   "agy",
+		Prompt:  `{"directives":[{"op":"soft_approval","url":"https://claude.ai/code/session_i7","hold_ms":20000,"then":"resume"}]}`,
+	}, 0)
+	cancelR2()
+	if err != nil {
+		t.Fatalf("I-7 create sigkill approval run: %v", err)
+	}
+
+	waitRunStatus(runningRun.ID, "running")
+	waitRunStatus(approvalRun.ID, "needs_approval")
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 2, "before-sigkill-running-and-approval")
+
+	// Hard kill daemon so no complete/heartbeat can fire, wait past LEASE_TTL_SECONDS=3, then trigger Cron.
+	h.stopDaemon(mainCmd, syscall.SIGKILL)
+	time.Sleep(3500 * time.Millisecond)
+	h.triggerScheduled()
+
+	r1After := waitRunStatus(runningRun.ID, "failed")
+	r2After := waitRunStatus(approvalRun.ID, "failed")
+	if r1After.ErrorCode != "NODE_LEASE_EXPIRED" || r2After.ErrorCode != "NODE_LEASE_EXPIRED" {
+		t.Fatalf("I-7 expected NODE_LEASE_EXPIRED after SIGKILL+Cron reap, got r1=%s/%s r2=%s/%s",
+			r1After.Status, r1After.ErrorCode, r2After.Status, r2After.ErrorCode)
+	}
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 0, "after-sigkill-cron-reap")
+
+	// Phase 5: Restart daemon and confirm idle count stays conserved at 0 after a fresh run.
+	mainCmd2 := h.startDaemon("i7-node", mainTok, "", wsRootMain, 3)
+	defer h.stopDaemon(mainCmd2, syscall.SIGKILL)
+	postRun := h.mustRunCLIJSON(`{"directives":[{"op":"sleep","ms":20}]}`,
+		"run", "--node", "i7-node", "--dir", dirA, "--agent", "agy", "--wait", "15s", "-")
+	if postRun.Status != "done" {
+		t.Fatalf("I-7 post-recovery run failed: %+v", postRun)
+	}
+	assertActiveRunsCountConserved(t, h, client, "i7-node", 0, "after-recovery-idle")
+}
+

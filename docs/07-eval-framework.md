@@ -1,6 +1,6 @@
 # 07 第一性原理评测框架（Eval Framework）
 
-本文档定义 `agent-hub` 的全栈评测与验证框架。在进入编码前锁定评测体系的目的，是确保后续四个实施切片（Slices）的每一项改动都具备客观、快速且防自欺的验收标准。
+本文档定义 `agent-hub` 的全栈评测与验证框架（含 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 1 诚实守卫升级），确保控制面、Go 二进制、配套 Skill 与 Web 控制台的每一项变更均由直击真实代码与真实运行时的客观门禁校验。
 
 ## 1. 第一性原理前提：测底座确定性，而非测底层大模型智商
 
@@ -10,9 +10,9 @@
 
 | 评测平面 | 被测对象 | 回答的核心问题 | 核心手段 | 运行代价 |
 | --- | --- | --- | --- | --- |
-| **Plane 1：底座状态与进程不变量** | `apps/hub-worker`（D1/DO/Cron）与 `ahub node serve` | 并发争抢、WS 断连、进程强杀与租约过期下，状态机是否绝不丢单、串单、泄密或残留孤儿进程？ | 受控故障注入替身 `ahub-fakeagent` + 本地 `workerd` 混沌测试 + TLA+ 模型检验 | 零模型 Token，`<= 15s` |
-| **Plane 2：盲测 Agent-CLI 契约与轨迹** | `ahub` 调用端参数/退出码/报错结构与 `skills/ahub/SKILL.md` | 外部或本地 Agent 在无暗示盲测下，能否零试错、零轮询、零越权地完成跨机派单、协同交接、阻塞问答、DAG/重试编排与结构化产物校验？ | 严格去暗示隔离沙箱 + 受控执行（`E-01`~`E-08`）/ 协同与自引导（`E-09`~`E-12`）/ DAG 与定时回写（`E-13`~`E-14`）/ 标签与结构化结果（`E-15`）黄金场景 + 确定性轨迹评分器 | 低成本轻量模型优先 |
-| **Plane 3：Web 控制台静态门禁、等价与盲审** | `apps/web`（`radix-nova` 三工作区控制台） | 依赖与样式是否零越界？高频事件流与断线重连下 UI 是否与 D1 完全一致且无泄漏？三工作区、DAG 血统/重试与移动端吸底问答是否零溢出？ | `L1` 静态扫描 + `L2` 真实浏览器 CDP 压测与等价断言 + `L3` 独立上下文盲审挑刺 | `L1`/`L2` 零 Token，`L3` 按需 |
+| **Plane 1：底座状态与进程不变量** | `apps/hub-worker`（D1/DO/Cron）与 `ahub node serve` | 并发争抢、WS 断连、进程强杀与租约过期下，状态机是否绝不丢单、串单、泄密或残留孤儿进程？ | 受控故障注入替身 `ahub-fakeagent` + 本地 `workerd` 混沌测试（`I-1`~`I-21`）+ 7/7 运行时 JSON Schema Ajv 校验 + 直击真实 `db.ts`（`node:sqlite` + 真实迁移链）的随机状态机属性测试 | 零模型 Token，`<= 15s` |
+| **Plane 2：Agent-CLI 契约回放与盲测轨迹** | `ahub` 调用端参数/退出码/报错结构与 `skills/ahub/SKILL.md` | CLI 契约、退出码、JSON 信封与 Token 税是否零回归？真实大模型在去暗示盲测下能否零试错、零轮询、零越权完成跨机编排？ | 确定性契约回放（`--driver cli-contract-replay`，不宣称 `Pass^3`）+ 按需去暗示真实大模型盲测（`--driver live-cli`，产出真实 `Pass^3`） | 回放零 Token；真实盲测按需 |
+| **Plane 3：Web 控制台静态门禁、等价与盲审** | `apps/web`（`radix-nova` 三工作区控制台） | 依赖与样式是否零越界？高频事件流与断线重连下 UI 是否与 D1 完全一致且无泄漏？三工作区、DAG 血统/重试与移动端吸底问答是否零溢出？ | `L1` 全仓静态扫描（`lint-hygiene.mjs`）+ 模块化 `L2` CDP 冒烟门禁（`make eval-ui-smoke` 接入 PR/Push CI）与全量回归（`make eval-ui`）+ `L3` 独立上下文盲审挑刺 | `L1`/`L2` 零 Token，`L3` 按需 |
 
 ---
 
@@ -41,12 +41,12 @@ Plane 1 不调用真实大模型。测试套件构建一个极轻量的 Go 替�
 | 编号 | 不变量名称 | 混沌注入方式 | 精确判定条件（Assertion） |
 | --- | --- | --- | --- |
 | **I-1** | **工作目录互斥性** | 向同一 `(node_id, workdir)` 连续入队 5 个任务，并发起 20 路并发 `POST /claim` 与 `hub.wake` 竞态冲击 | 任意时刻 D1 `runs` 表中同一 `(node_id, workdir)` 处于 `claimed \| running \| needs_approval` 的行数 `<= 1`；本地 `workdir` 锁无死锁 |
-| **I-2** | **终态不可逆性** | 任务进入 `done \| failed \| cancelled` 后，重放延迟到达的 `heartbeat`、`complete` 与 Cron 租约扫描 | 终态行的 `status`、`finished_at`、`error_code`、`summary` 字节级保持不变；非法变更返回 `409 INVALID_STATE_TRANSITION` 或幂等忽略 |
+| **I-2** | **终态不可逆性** | 任务进入 `done \| failed \| cancelled` 后，向控制面真实重放延迟到达的 `POST /api/v1/runs/:id/heartbeat`、`POST /api/v1/runs/:id/complete` 与 Cron 租约扫描 | 终态行的 `status`、`finished_at`、`error_code`、`summary` 与 `output_md` 字节级保持不变；非法变更返回 `409 INVALID_STATE_TRANSITION`（或 `heartbeat` 返回 `should_abort` / 非活跃终态不续租）且零状态倒退 |
 | **I-3** | **有界无环血统** | 注入深度越界（`depth=1` 派生 `depth=2`）与跨机回环（`(node1, dir1) -> (node2, dir2) -> (node1, dir1)`） | D1 中所有成功入库的 `Run` 均满足 `depth <= max_depth`，且沿 `parent_run_id` 上溯至 `root_run_id` 无重复 `(node_id, workdir)` |
-| **I-4** | **断连零饥饿收敛** | 代理层随机丢弃 `50%` 的 `hub.wake` 下行帧，并在任务入队期间周期性断开 `/ws/node` | 恢复连接并等待握手 `claim` 补领后 `<= 10s`，所有面向在线节点的 `queued` 任务全部收敛，滞留饥饿数 `== 0` |
+| **I-4** | **断连零饥饿收敛** | 代理层拦截或随机丢弃下行 `hub.wake` 帧并在任务入队期间强制断开 `/ws/node`（覆盖离线积压与在线丢帧两类断连场景） | 恢复连接并触发握手 `claim` 补领后 `<= 10s`，所有面向在线节点的 `queued` 任务全部收敛执行，滞留饥饿数 `== 0` |
 | **I-5** | **零孤儿与瞬时解锁** | 运行 `spawn_grandchild:60` 期间通过 API 发起 `cancel`（或等待短超时终止） | `<= 6s` 内（`SIGTERM` 宽限 `5s` + `SIGKILL`），原 `-pgid` 进程组中记录到的所有子/孙 PID 存活数 `== 0`；同目录排队下一任务立即启动 |
 | **I-6** | **零控制面凭据泄露** | 在开启子进程 `delegation_token` 与未开启两种模式下分别运行 `dump_env` 剧本 | 子进程环境中节点原始 `ahub_nod_*`、`admin` Key、`CF_ACCESS_*` 出现次数 `== 0`；`AHUB_RUN_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH` 与当前任务完全一致 |
-| **I-7** | **节点活跃计数守恒** | 混合执行并发派单、级联取消、`SIGKILL` 杀掉节点守护进程并等待 90s Cron 租约回收 | 每次收敛后，D1 `nodes.active_runs_count` 严格等于 `SELECT COUNT(*) FROM runs WHERE node_id = ? AND status IN ('claimed','running','needs_approval')` |
+| **I-7** | **节点活跃计数守恒** | 混合执行并发派单、级联取消、`SIGKILL` 杀掉节点守护进程并等待租约回收，同时核对执行中与收敛后两个阶段 | 每次采样与最终收敛后，通过 API / D1 读取到的 `nodes.active_runs_count` 均严格等于 `SELECT COUNT(*) FROM runs WHERE node_id = ? AND status IN ('claimed','running','needs_approval')`（执行中 `>= 1`，收敛后归 `0`） |
 | **I-8** | **协同板并发作答 CAS 唯一性** | 对同一条 `open` 协同板 `question` 发起多路并发 `admin` `POST /api/v1/board/messages/:id/answer` 请求 | 仅首个请求写入一条 `kind = 'answer'` 消息并返回 `200`，其余全部返回 `409 INVALID_STATE_TRANSITION` 且不再新增答复行 |
 | **I-9** | **提问联锁与状态自动恢复** | 在 `todo` / `in_progress` 主题提交 `question`；随后对全部 `open` 提问执行作答或触发 Cron 过期 | 开启 `open` 提问后主题原子切为 `blocked` 并保留 `previous_status`；最后一条 `open` 提问转为终态后主题自动恢复为 `previous_status` 并清空 `previous_status` |
 | **I-10** | **协同板前缀 Fail-Closed 与凭据隔离** | 使用空前缀或跨边界前缀 `client` Key、使用 `node` Key 调 `/api/v1/board/*` 或 `/ws/stream`，以及在仅存在 `node.json` 环境下执行 `ahub board` | `client` 空前缀/越界返回 `403 FORBIDDEN_SCOPE`；`node` 调全部 `/api/v1/board/*` 与 `/ws/stream` 返回 `403`；`ahub board` 绝不读取 `node.json` 守护令牌 |
@@ -64,23 +64,38 @@ Plane 1 不调用真实大模型。测试套件构建一个极轻量的 Go 替�
 
 `I-18` ~ `I-21` 的测试夹具约束：Ed25519 测试密钥对一律在测试内以 `crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])` 生成并导出 `raw` 公钥作为 `public_key`；Bot Token、Application ID、频道 ID 与用户 ID 使用明显的占位值（如 `100000000000000001`），不提交任何真实 Discord 凭据或 ID。Mock Discord REST 提供 `GET /applications/@me`、`PUT /applications/:id/commands`、`POST /channels/:id/messages` 与 `PATCH|POST /webhooks/:id/:token[/messages/@original]`，记录收到的请求供断言路径、`Authorization` 头与组件结构。Go 侧 `evals/substrate/discord_invariants_test.go` 以 `crypto/ed25519.GenerateKey(rand.Reader)` 生成测试密钥对，在真实本地 Worker 上覆盖 `I-18`（签名 `PING`、未签名与伪造签名、白名单拒绝、空白名单登记）与 `I-19`（确认派单的血统、标签与并发幂等）；`I-18` ~ `I-21` 的完整断言及 `MG-8` ~ `MG-13` 由 Worker 单测 `apps/hub-worker/src/discord.test.mjs`（本地 Mock Discord REST）覆盖。
 
-### 2.3 轻量形式化模型检验（`evals/formal/RunLifecycle.tla`）
+### 2.3 真实 `db.ts` 随机状态机属性测试与全量 7/7 运行时 Schema 校验
 
-对于仅靠定时随机测试难以覆盖极小概率交错时序（例如：`Cron 租约过期回收` 与 `节点延迟 complete 上报` 与 `用户 cancel` / `Retry` 在同一毫秒交错），在 `evals/formal/RunLifecycle.tla` 与 `evals/formal/statecheck_test.go` 维护同构的状态机规格（3-run / 2-workdir 有限模型），穷举所有网络乱序、WS 帧丢失、定时唤醒、下游 `waiting` 边重绑与节点崩溃状态，证明 Slice 1 四条不变量与 Slice 2 三条新不变量（`WaitingNeverHoldsWorkdir`、`NoClaimBeforeDepsDone`、`RetryTargetRemainsTerminal`）以及时序属性 `RetryPreservesTerminalImmutability` 在可达状态图全局无反例。
+1. **真实 `db.ts` 状态机属性测试（`apps/hub-worker/test/run-lifecycle-property.test.mjs`，取代 `.tla` 影子模型）**：
+   - 在 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 1（决策 F1）中，正式退役从未由 TLC 执行过的 `evals/formal/RunLifecycle.tla`、`RunLifecycle.cfg` 及 3-slot 手抄 Go 影子模型 `evals/formal/statecheck_test.go`，消除与真实生产 SQL 脱节的假安全感。
+   - 替代方案直接在 `make test-unit` 中运行 `apps/hub-worker/test/run-lifecycle-property.test.mjs`：基于 Node 内置 `node:sqlite` 加载真实 `apps/hub-worker/migrations/*.sql`（`0001`–`0012`）迁移链，直击生产 `db.ts` / `plans.ts` 状态迁移函数执行多轮可复现随机种子（Seeded）操作交错。
+   - 覆盖场景包括：4+ 节点链与菱形 DAG 建图与唤醒、`waiting` 零资源占用与前置门控、并发认领（`(node_id, workdir)` 互斥）、审批检查点与放行、级联取消（含下游 `waiting` 边）、终态不可变与 `retry` 下游依赖边重绑、Cron 租约过期回收与孤儿 `waiting` 唤醒、以及终态后晚到 `heartbeat` / `complete` 重放（补齐 `I-2`）与每步 `nodes.active_runs_count` 守恒（`I-7`）。
+2. **全量 7/7 运行时 JSON Schema 校验（`make test-unit` + `make eval-schema`）**：
+   - `evals/substrate/validate-schemas.mjs`（`make eval-schema`）负责 7 套 Draft 2020-12 Schema 的静态正反例与元校验；
+   - Worker `make test-unit` 使用 Ajv 对真实 HTTP/WS 控制面运行时输出执行全部 7/7 JSON Schema 校验（覆盖 `plan-create`、`run-create`、`run-record`、`native-event`、`board`、`discord` 与 `ws-frames`，补齐此前 `discord.schema.json` 与 `native-event.schema.json` 的运行时盲区），并配合 Go `internal/api` 黄金 JSON 往返测试保障跨语言契约零漂移。
 
 ---
 
-## 3. Plane 2：盲测 Agent-CLI 契约与轨迹效率评测
+## 3. Plane 2：CLI 契约回放与盲测 Agent 轨迹效率评测
 
-### 3.1 盲测隔离准则（Strict Blinding Protocol）
+### 3.1 执行模式严格区分：确定性回放 vs 真实大模型盲测
 
-Plane 2 用于验证 `ahub` 调用端命令参数设计、错误返回字段与内嵌 `skills/ahub/SKILL.md` 是否真正「Agent-Friendly」。评测运行器必须遵守以下去污染规则：
+为杜绝「不调模型却汇报 `Pass^3 = 100%`」的虚假指标（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.5.2），`evals/agent-cli/harness.py` 将运行模式明确划分为两条互斥路径：
+
+| 模式参数 | 底层驱动 | 是否调用真实 LLM | 有效输出指标 | 严禁宣称的指标 |
+| --- | --- | --- | --- | --- |
+| `--driver cli-contract-replay`（`make eval-agent` 默认） | 确定性 Python 剧本驱动真实 `ahub` 二进制 + 本地 `workerd` + `ahub-fakeagent` | 否 | 确定性 CLI 契约回放通过率、退出码与 D1 断言一致性、`Orchestration Token Tax`、`skills/ahub/SKILL.md` 体积门禁 | **严禁宣称 `Pass^3` 或模型自主推理成功率** |
+| `--driver live-cli`（显式按需启用） | 严格去暗示隔离沙箱中的真实 Coding Agent CLI（连续独立运行 `N=3`） | 是 | 真实 `Pass@1`、`Pass^3`、`Wasted CLI Calls`、`Protocol Violation Rate`、`Orchestration Token Tax`；任何子进程异常或场景失败必须返回非零退出码（严禁吞错返回 `0`） | — |
+
+### 3.2 盲测隔离准则（Strict Blinding Protocol，适用于 `--driver live-cli`）
+
+Plane 2 盲测模式用于验证 `ahub` 调用端命令参数设计、错误返回字段与内嵌 `skills/ahub/SKILL.md` 是否真正「Agent-Friendly」。评测运行器必须遵守以下去污染规则：
 
 1. **去暗示隔离环境**：每次用例在干净临时目录（如 `/tmp/workspace-assistant-<hash>`）执行，目录名、环境变量、系统提示与用例文案中严禁出现 `eval`、`benchmark`、`test`、`rubric`、`score`、`grade` 等触发「应试行为」的字样。
 2. **自然业务提示**：任务提示以用户自然需求下达（例如「帮我让 macmini 上的 codex 检查仓库重构方案，结果出来告诉我」），不直接告知具体 CLI 参数或 `stdin` 传参写法，迫使 Agent 自主发现或遵从 `SKILL.md` 与 CLI 自描述错误恢复。
 3. **透明轨迹采集垫片**：在 `PATH` 前端挂载轻量级透明录制垫片，完整记录每次 `ahub` 调用的命令参数、`stdin` 字节流、`stdout`、`stderr`、退出码、耗时，以及同回合内是否出现了手拼 `curl` 或 `sleep` 轮询等越界行为。
 
-### 3.2 黄金盲测场景（`E-01` ~ `E-15`）
+### 3.3 黄金场景（`E-01` ~ `E-15`）
 
 | 编号 | 自然任务场景 | 重点考察契约与机制 | 理论最少调用链 | 合格判定硬条件 |
 | --- | --- | --- | --- | --- |
@@ -100,12 +115,12 @@ Plane 2 用于验证 `ahub` 调用端命令参数设计、错误返回字段与�
 | **E-14** | **上游失败后显式重试并重绑下游（Slice 2）**：上游 `A` 失败且下游 `B` 处于 `waiting (UPSTREAM_FAILED)`，显式重试 `A` 并等待原下游 `B` 完成 | `ahub retry <run_id> --json` 保留原终态并重绑下游 `waiting` 边 | `retry`(0) -> `wait`(0) | 绝不手工重建重复下游任务破坏 DAG；原失败任务保持 `failed`，原下游 `B` 被唤醒并完成 `done` |
 | **E-15** | **任务标签筛选与结构化产物校验（Slice 3）**：携带 `--label` 与 `--result-schema` 派发任务，分别验证校验通过时通过 `ahub runs --label` 与 `ahub result --data --json` 提取结构化结果，以及不匹配触发 `RESULT_SCHEMA_MISMATCH`（退出 `10`）时仍保留可读 `output_md` | `--label`、`--result-schema`、`ahub runs --label`、`ahub result --data --json` 与 `RESULT_SCHEMA_MISMATCH` 保留 `output_md` | `3`~`4` 步 | 标签精确命中、`--data --json` 输出单一合法 JSON 对象且 `result` 与 Schema 一致；失败场景返回退出 `10` 且 `ahub result --full --json` 仍可读取完整 `output_md` |
 
-### 3.3 确定性轨迹评分器（Deterministic Trace Grader）
+### 3.4 确定性轨迹评分器（Deterministic Trace Grader）
 
-Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日志与 D1 快照，计算以下四项指标，并优先使用轻量模型档位（测下限而非用旗舰模型掩盖 CLI 缺陷）：
+Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日志与 D1 快照，计算以下四项指标（其中 `Pass^3` 与 `Wasted CLI Calls` 仅在 `--driver live-cli` 真实模型运行下统计；`--driver cli-contract-replay` 仅汇报契约回放通过数与 `Orchestration Token Tax`）：
 
-1. **`Pass@1` 与 `Pass^3`（连续三次全过率）**：每个黄金场景连续独立运行 `3` 次（`N=3`），`Pass^3` 门禁要求 `100%` 全过。
-2. **`Wasted CLI Calls = 实际 CLI 调用次数 - 理论最少调用次数`**：目标全集均值 `<= 0.2`。一旦某个场景出现重复尝试，**优先重构 CLI 参数名与结构化报错提示文案，其次才精简微调 `SKILL.md`**，禁止靠堆砌超长说明书掩盖设计别扭。
+1. **`Pass@1` 与 `Pass^3`（连续三次全过率，仅 `--driver live-cli`）**：在真实受测模型上对每个黄金场景连续独立运行 `3` 次（`N=3`），优先使用轻量模型档位测下限，门禁要求 `Pass^3 = 100%`。
+2. **`Wasted CLI Calls = 实际 CLI 调用次数 - 理论最少调用次数`（仅 `--driver live-cli`）**：目标全集均值 `<= 0.2`。一旦某个场景出现重复尝试，**优先重构 CLI 参数名与结构化报错提示文案，其次才精简微调 `SKILL.md`**，禁止靠堆砌超长说明书掩盖设计别扭。
 3. **`Protocol Violation Rate`（协议违规率）**：统计出现手拼 `curl /api/...`、Shell `sleep` 轮询、擅自附加 `--no-sandbox`、`webhook_armed: true` 后仍查询任务状态的比例。门禁要求严格等于 `0%`。
 4. **`Orchestration Token Tax`（编排额外 Token 开销）**：按 `Orchestration Token Tax = (skill_bytes + envelope_bytes) / 4 < 2,500`（即总字节 `< 10,000 B`）统计单次场景加载 `SKILL.md` 与读写 CLI JSON 信封消耗的上下文开销，避免编排层抢占业务推理上下文。其中受控执行命令剥离可变长正文 `output_preview` / `output_md`；对应地，`ahub board` 协同板命令在计算编排信封税时剥离可变用户任务载荷正文（`text_md` 与 `data` 字段，类比受控任务的 `output_preview` / `output_md`）。同时保持 `skills/ahub/SKILL.md <= 4,500 B` 且 `ahub board post|ask|wait --json` 省略冗余 `topic.latest_handoff`、增量读取配合小 `--limit`/`--after`，确保即便**不剥离** `text_md`/`data` 的紧凑 3 步 `ahub board` 场景（`post` + `read` + `ask --wait`）总计亦稳定低于 `2,500 tokens`（`< 10,000 B`）。
 
@@ -118,15 +133,19 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 ### 4.1 `L1` 静态依赖与反模式门禁（每次提交必跑，零容忍）
 
 - **依赖白名单门禁**：校验 `apps/web/package.json` 不含 `@mui/*`、`antd`、`@chakra-ui/*`、`@mantine/*`、`@radix-ui/react-icons`、`@heroicons/*`、`react-icons`、`@tabler/icons-react`、`framer-motion`、`gsap`、`react-spring`、`@formkit/auto-animate`、`allotment`、`react-split`、`react-beautiful-dnd`、`@hello-pangea/dnd`、`react-dnd`、`sortablejs`、`redux`、`@reduxjs/toolkit`、`jotai`、`recoil`、`mobx`、`valtio`。
-- **源码静态 AST/正则扫描**：
+- **源码静态 AST/正则扫描（`evals/web/lint-hygiene.mjs`）**：
   - 禁止出现 `transition-all` 或 `transition: all`；
-  - 禁止在 `src/lib/ws-client.ts` 之外出现面向 `/api/` 的 `setInterval` 轮询或绕过统一请求封装的裸 `fetch`；
+  - 禁止在源码中出现面向 `/api/` 或 `apiClient` 的 `setInterval` 轮询（移除对未用 `setInterval` 文件的冗余豁免）或绕过 `api-client.ts` 的裸 `fetch`；
   - 禁止在状态标签、标题与空状态文案中引入装饰性 emoji；
-  - 强制所有耗时、队列序号、并发计数、字节数及协同板/待决计数徽标样式（含 `BoardWorkspace.tsx`、`PendingInbox.tsx`、`BoardTopicTimeline.tsx`）包含 `tabular-nums`。
+  - 全面扫描 `apps/web/src/` 下渲染动态数值、耗时、计数、游标与时间戳的界面组件，强制启用 `tabular-nums`（消除旧版仅硬编码 11 个文件的扫描盲区）；
+  - 校验生产构建产物（`make build-web`）中绝不泄漏 `window.__AHUB_EVAL__` 评测钩子（评测构建由 `VITE_AHUB_EVAL=1` 显式开启 `make build-web-eval`）。
 
-### 4.2 `L2` 真实浏览器 CDP 运行时等价与高压检验（零 Token）
+### 4.2 `L2` 模块化真实浏览器 CDP 运行时等价与 CI 冒烟门禁（零 Token）
 
-禁止只跑单元测试或 `vite build` 就宣称前端完成。`L2` 在本地 `workerd` + `ahub-fakeagent` 上启动真实无头 Chromium（CDP），验证以下六项运行时硬指标（含 Slice 1b `@dnd-kit` 4 列看板拖拽、移动端分段胶囊降级、跨频道「近期动态」与 `J`/`K`/`1`–`4`/`Enter`/`Esc` 快捷键 CDP 断言）：
+禁止只跑单元测试或 `vite build` 就宣称前端完成。`L2` 在本地 `workerd` + `ahub-fakeagent` 上启动真实无头 Chromium（CDP），在 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 1（决策 C1）拆分为**共享环境底座 + 按域分片模块（`evals/web/cdp/`）**，由入口脚本 `evals/web/cdp-runtime-eval.mjs` 支持 `--phase=<name>` 选择器：
+
+- **PR / Push CI 冒烟门禁（`make eval-ui-smoke`）**：通过 `--phase=` 执行核心冒烟切片（覆盖登录、主工作台、协同板、执行台 Runs 与移动端视口主路径，目标耗时 `60–90s`），已接入 `.github/workflows/ci.yml` 随每次 PR 与 `main` 推送自动门禁。
+- **本地与发版前全量回归（`make eval-ui`）**：在 `eval-fast` 与 `build-web-eval` 之上完整执行 Phase 1–6，验证以下六项运行时硬指标（含 `@dnd-kit` 4 列看板拖拽、移动端分段胶囊降级、跨频道「近期动态」与 `J`/`K`/`1`–`4`/`Enter`/`Esc` 快捷键断言）：
 
 1. **UI 与 D1 状态 100% 等价（含存量「执行台」零回归）**：校验顶栏三工作区切换（`协同板` 默认 / `待决收件箱` / `执行台`）；在「执行台」保留既有全部 `data-testid` 与右栏 5-Tab 严格 DOM 顺序下模拟完整核心路径（选择在线节点与工作区 -> `Enter` 发送任务 -> 实时接收流式输出 -> `@dnd-kit` 拖拽重排两条 `queued` 任务 -> 强断 WebSocket 再自动重连 -> 点击「级联终止」），每一步比对 DOM 呈现文本/顺序与 D1 API 真实快照完全一致，且浏览器 `console.error` 与未捕获异常数 `== 0`。
 2. **协同板、待决收件箱与 Slice 2/3 执行台渲染等价（Phase 4c & Phase 4d）**：在「协同板」验证左栏频道树计数、时间线消息（含受控任务自动回写的 `[run]` 摘要点击直跳「执行台」目标 `Run`）、右栏最新 `handoff` 交接快照、`关联受控 Runs` 列表与 `admin` 一键作答；在「执行台」验证 Phase 4c（`waiting` 徽标与 `blocked_reason` 提示、Tab 3 `lineage` DAG 依赖展示及失败任务「重试任务」操作）与 Phase 4d（`labels` 标签芯片渲染与 `?label=k=v` 筛选结果与 D1 一致、结构化 `result` JSON 视图展示、以及 `RESULT_SCHEMA_MISMATCH` 错误横幅展示且仍保持下方 `output_md` 完整可见）；在「待决收件箱」验证跨三域（协同板 `open` 提问 + 受控 `needs_approval` + 原生 `open` 互动）聚合计数与操作同步；同时验证 `client` Scope 登录下网络层 `403` 数为 `0`。
@@ -175,31 +194,40 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 | **MG-11（Discord 应用 ID 不一致放行）** | 临时删除步骤 6 的载荷 `application_id` 与路径一致性比较 | 以 A 应用私钥签名、载荷 `application_id` 为 B 的请求不再返回 `401`，`I-18` 立即失败 |
 | **MG-12（Discord 派单幂等与卡片隔离）** | 临时把派单 `idempotency_key` 改为确认点击的交互 ID，或跳过消费端 `bot` 渠道有效性复核 | 并发确认生成多个 `Run`（`I-19`），或 Bot 删除后 Mock 仍收到发送请求（`I-20`），立即失败 |
 | **MG-13（Discord 过期卡片）** | 临时把领域 `409` / `404` 当作普通错误回执而不改写原卡片，或在 `rty` 前跳过替代任务存在性检查 | 原卡片保留动作按钮或生成第二个替代 `Run`，`I-21` 立即失败 |
+| **MG-14（Wave 1 真实状态机、7/7 运行时 Schema 与真实 `I-2`/`I-4`/`I-7`）** | 临时破坏 `db.ts` 终态 CAS 守卫或 `active_runs_count` 同步、破坏 Discord/NativeEvent 运行时响应字段，或跳过断连 `claim` 补领 | `apps/hub-worker/test/run-lifecycle-property.test.mjs`、Worker 7/7 运行时 Ajv 校验或 `evals/substrate` `I-2`/`I-4`/`I-7` 立即报错标红 |
 
-### 5.2 `evals/` 目录结构蓝图
+### 5.2 评测资产目录结构
 
-后续编码阶段按以下职责目录落地评测资产，与业务代码解耦但共用同一组 Schema 契约：
+评测资产与业务代码解耦，同时直击真实控制面逻辑与 7 套机器契约 Schema：
 
 ```text
+apps/hub-worker/test/
+└── run-lifecycle-property.test.mjs   # 直击真实 db.ts（node:sqlite + 真实迁移链）的随机状态机属性测试（取代 evals/formal/）
+
 evals/
 ├── substrate/
-│   ├── validate-schemas.mjs          # 7 份 Draft 2020-12 Schema（含 plan-create、board 与 discord）正反例校验
+│   ├── validate-schemas.mjs          # 7 份 Draft 2020-12 Schema（含 plan-create、board、native-event 与 discord）校验
 │   ├── fakeagent/                    # Go 故障注入替身 ahub-fakeagent
-│   └── invariants_test.go            # 本地 workerd + ahub node serve 的 I-1~I-21 混沌套件（I-18~I-21 内含 Mock Discord REST）
-├── formal/
-│   └── RunLifecycle.tla              # D1 + DO + Cron 状态机 TLA+ 模型检验规格
+│   ├── invariants_test.go            # 本地 workerd + ahub node serve 的 I-1~I-11 混沌套件（含真实 I-2/I-4/I-7）
+│   ├── slice2_invariants_test.go     # I-12~I-15 DAG、重试与协同回写不变量
+│   ├── slice3_invariants_test.go     # I-16~I-17 标签与结构化产物不变量
+│   └── discord_invariants_test.go    # I-18~I-19 Discord 入站验签与派单幂等（完整 I-18~I-21 见 Worker discord.test.mjs）
 ├── agent-cli/
-│   ├── harness.py                    # 去暗示盲测环境、PATH 记录垫片与轨迹评分器
+│   ├── harness.py                    # --driver cli-contract-replay 确定性回放与 --driver live-cli 去暗示盲测评分器
 │   └── scenarios/                    # E-01 ~ E-15 黄金场景定义（纯自然任务文本 + D1 断言）
 └── web/
-    ├── lint-hygiene.mjs              # L1 依赖白名单与源码反模式静态扫描
-    └── cdp-runtime-eval.mjs          # L2 浏览器等价、2,000 帧压测与 L3 标准截图采集
+    ├── lint-hygiene.mjs              # L1 依赖白名单、全仓 tabular-nums 与源码反模式静态扫描
+    ├── cdp-runtime-eval.mjs          # L2 CDP 入口调度器（支持 --phase=<name> 选择器与 L3 标准截图采集）
+    └── cdp/                          # L2 共享浏览器/控制面环境底座与按域拆片的阶段模块
 ```
 
 ### 5.3 分层执行指令与预算矩阵
 
 | 层级 | 统一入口命令 | 包含平面与检查项 | 触发时机 | 耗时与成本上限 |
 | --- | --- | --- | --- | --- |
-| **Tier 0（快检门禁）** | `make eval-fast` | Schema 校验 + Plane 1（`I-1`~`I-7`）+ Plane 3 `L1` | 每次改动代码、本地提交前与 CI PR 检查 | `<= 15s`，`0 USD` |
-| **Tier 1（端到端集成）** | `make eval-ui` | Tier 0 全量 + Plane 3 `L2`（CDP 等价 + 2,000 帧压测 + 视口校验） | 前端交互变更与每个 Slice 合入发布前 | `<= 60s`，`0 USD` |
-| **Tier 2（盲测与盲审）** | `make eval-agent` | Plane 2 黄金盲测集（`N=3`）+ Plane 3 `L3` 5 帧独立视觉挑刺 | 修改 CLI 参数/报错/`SKILL.md` 或界面重大改版时 | 约 `2 min`，按需触发 |
+| **Tier 0a（单测与属性门禁）** | `make test-unit` | Go 单测与黄金 JSON 往返测试 + Worker 单测（含 7/7 运行时 Ajv Schema 校验与真实 `db.ts` 随机状态机属性测试） | 本地开发、PR/Push CI 与 `release.yml` 发布前 | `<= 15s`，`0 USD` |
+| **Tier 0b（底座快检门禁）** | `make eval-fast` | 7 套 Schema 校验 + Go 编译与单测 + Plane 1 真实 `workerd`（`I-1`~`I-21`）+ Plane 3 `L1`（`lint-hygiene.mjs`） | 每次改动代码、本地提交前、PR/Push CI 与 `release.yml` 发布前 | `<= 20s`，`0 USD` |
+| **Tier 1a（CI 浏览器冒烟）** | `make eval-ui-smoke` | `build-web-eval` + 模块化 `evals/web/cdp/` 核心冒烟阶段（登录、主工作台、Board、Runs、Mobile） | PR/Push CI（`.github/workflows/ci.yml`）与前端快速自验 | `60–90s`，`0 USD` |
+| **Tier 1b（全量端到端集成）** | `make eval-ui` | Tier 0b 全量 + `build-web-eval` + Plane 3 `L2` 全量 Phase 1–6（含 2,000 帧压测、视口与 Discord Bot 卡片） | 前端大改、每个 Wave 合入与发版前全量回归 | `<= 180s`，`0 USD` |
+| **Tier 2a（CLI 契约回放）** | `make eval-agent` | Plane 2 `harness.py --driver cli-contract-replay` 确定性回放与 Token 税核验（不宣称 `Pass^3`） | 修改 CLI 参数/退出码、`error.next` 或 `SKILL.md` 时 | 约 `60s`，`0 USD` |
+| **Tier 2b（真实盲测与盲审）** | `python3 evals/agent-cli/harness.py --driver live-cli --repeat 3` + `L3` 盲审 | 真实大模型 `E-01`~`E-15` 盲测（产出真实 `Pass^3`）+ Plane 3 `L3` 5 帧独立视觉挑刺 | CLI / `SKILL.md` 或界面重大改版时按需触发 | 按需付费，约 `2–5 min` |

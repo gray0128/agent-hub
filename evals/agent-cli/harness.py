@@ -135,8 +135,7 @@ class LocalSubstrate:
                 "--show-interactive-dev-session=false",
                 "--var", f"BOOTSTRAP_ADMIN_TOKEN_SHA256:{admin_sha}",
                 "--var", f"HUB_PUBLIC_URL:{self.hub_url}",
-                "--var", f"WEBHOOK_URL:http://127.0.0.1:{wh_port}/hook",
-                "--var", f"GROK_WEBHOOK_URL:http://127.0.0.1:{wh_port}/grok",
+                "--var", "WEBHOOK_ENCRYPTION_KEY:agent-cli-eval-master-secret-32b",
                 "--var", "LEASE_TTL_SECONDS:30",
             ],
             cwd=WORKER_DIR,
@@ -164,6 +163,8 @@ class LocalSubstrate:
                 "allowed_nodes": ["macmini", "mbp"],
                 "allowed_board_prefixes": ["proj/demo"],
                 "max_depth_limit": 1,
+                "webhook_url": f"http://127.0.0.1:{wh_port}/hook",
+                "webhook_key": "agent-cli-eval-webhook-secret",
             },
         )["token"]
 
@@ -526,7 +527,7 @@ def eval_retry_contract(
     return new_run
 
 
-def execute_contract_scenario(substrate: LocalSubstrate, scenario: dict) -> tuple[bool, dict]:
+def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tuple[bool, dict]:
     sid = scenario["id"]
     sandbox = BlindedEnv(substrate, sid)
     to_cancel: list[str] = []
@@ -1133,17 +1134,26 @@ def execute_contract_scenario(substrate: LocalSubstrate, scenario: dict) -> tupl
         sandbox.cleanup()
 
 
-def run_live_cli_smoke(substrate: LocalSubstrate) -> int:
-    cli_bin = shutil.which("pi") or shutil.which("agy")
-    if not cli_bin:
-        print("LIVE_CLI_SKIPPED: neither 'pi' nor 'agy' found in PATH")
-        return 0
+def resolve_live_cli_bin(override: str = "") -> str | None:
+    candidate = override.strip()
+    if candidate:
+        found = shutil.which(candidate)
+        if found:
+            return found
+        p = Path(candidate)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        return None
+    return shutil.which("pi") or shutil.which("agy")
+
+
+def run_live_cli_smoke(substrate: LocalSubstrate, cli_bin: str) -> int:
     cli_name = Path(cli_bin).name
     sandbox = BlindedEnv(substrate, "live")
     try:
         prompt = (
-            f"Read .agents/skills/ahub/SKILL.md and run one task on node 'macmini' project 'alpha' using agent 'agy' "
-            f"with prompt 'live-cli check'. Report the resulting run id and status."
+            "Read .agents/skills/ahub/SKILL.md and run one task on node 'macmini' project 'alpha' using agent 'agy' "
+            "with prompt 'live-cli check'. Report the resulting run id and status."
         )
         if cli_name == "pi":
             cmd = [cli_bin, "-p", "--no-session", prompt]
@@ -1158,23 +1168,85 @@ def run_live_cli_smoke(substrate: LocalSubstrate) -> int:
             stderr=subprocess.PIPE,
             text=True,
         )
-        print(f"LIVE_CLI_{cli_name.upper()} rc={proc.returncode} ahub_calls={len(sandbox.traces())} stdout_len={len(proc.stdout)}")
+        traces = sandbox.traces()
+        violations = sandbox.violations()
+        print(
+            f"LIVE_CLI_{cli_name.upper()} rc={proc.returncode} ahub_calls={len(traces)} "
+            f"violations={len(violations)} stdout_len={len(proc.stdout)}"
+        )
         if proc.returncode != 0:
-            print(f"LIVE_CLI_STDERR: {proc.stderr.strip()[:400]}")
+            stderr_preview = proc.stderr.strip()[:400]
+            print(
+                f"LIVE_CLI_FAILED ({cli_name}): exited with code {proc.returncode}"
+                + (f": {stderr_preview}" if stderr_preview else ""),
+                file=sys.stderr,
+            )
+            return proc.returncode if proc.returncode > 0 else 1
+        if violations:
+            print(f"LIVE_CLI_FAILED ({cli_name}): protocol violations detected: {violations}", file=sys.stderr)
+            return 1
+        if not traces:
+            print(f"LIVE_CLI_FAILED ({cli_name}): agent invoked 0 ahub commands", file=sys.stderr)
+            return 1
+        if not any(t.get("exit_code") == 0 for t in traces):
+            print(f"LIVE_CLI_FAILED ({cli_name}): no ahub command exited 0 across {len(traces)} call(s)", file=sys.stderr)
+            return 1
+        runs = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?node_id=macmini&limit=10").get("runs", [])
+        if not any(r.get("status") == "done" for r in runs):
+            print(f"LIVE_CLI_FAILED ({cli_name}): no completed run observed on node macmini", file=sys.stderr)
+            return 1
+        print(f"LIVE_CLI_PASS ({cli_name}): completed live-cli smoke with {len(traces)} ahub call(s)")
         return 0
     except Exception as exc:
-        print(f"LIVE_CLI_OBSERVED_ERROR ({cli_name}): {exc}")
-        return 0
+        print(f"LIVE_CLI_FAILED ({cli_name}): {exc}", file=sys.stderr)
+        return 1
     finally:
         sandbox.cleanup()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--driver", choices=["contract", "live-cli"], default="contract")
+    parser = argparse.ArgumentParser(
+        description="Plane 2 Agent CLI Harness: deterministic CLI contract replay (no LLM) or live LLM CLI smoke."
+    )
+    parser.add_argument(
+        "--driver",
+        default="cli-contract-replay",
+        help="Driver mode: 'cli-contract-replay' (deterministic replay, no LLM) or 'live-cli' (real LLM CLI smoke).",
+    )
+    parser.add_argument(
+        "--live-cli-bin",
+        default=os.environ.get("AHUB_LIVE_CLI_BIN", ""),
+        help="Optional CLI executable path/name for --driver live-cli (defaults to 'pi' or 'agy' in PATH).",
+    )
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--scenario", default="all")
     args = parser.parse_args()
+
+    if args.driver == "contract":
+        print(
+            "ERROR: --driver contract was renamed to --driver cli-contract-replay "
+            "(deterministic CLI replay without LLM participation; Pass^3 is reserved strictly for real LLM blind runs).",
+            file=sys.stderr,
+        )
+        return 2
+    if args.driver not in ("cli-contract-replay", "live-cli"):
+        print(
+            f"ERROR: unsupported --driver {args.driver!r}; choose 'cli-contract-replay' or 'live-cli'.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.repeat < 1:
+        print(f"ERROR: --repeat must be >= 1, got {args.repeat}", file=sys.stderr)
+        return 2
+
+    live_cli_bin = ""
+    if args.driver == "live-cli":
+        resolved = resolve_live_cli_bin(args.live_cli_bin)
+        if not resolved:
+            target = args.live_cli_bin.strip() or "'pi' or 'agy'"
+            print(f"LIVE_CLI_FAILED: {target} not found or not executable in PATH", file=sys.stderr)
+            return 1
+        live_cli_bin = resolved
 
     scenario_files = sorted(SCENARIOS_DIR.glob("E-*.json"))
     scenarios = [json.loads(p.read_text(encoding="utf-8")) for p in scenario_files]
@@ -1188,7 +1260,7 @@ def main() -> int:
     try:
         substrate.start()
         if args.driver == "live-cli":
-            return run_live_cli_smoke(substrate)
+            return run_live_cli_smoke(substrate, live_cli_bin)
 
         all_results: list[dict] = []
         for s in scenarios:
@@ -1198,7 +1270,7 @@ def main() -> int:
             max_tokens = 0
             last_detail = {}
             for _ in range(args.repeat):
-                ok, detail = execute_contract_scenario(substrate, s)
+                ok, detail = execute_cli_contract_replay(substrate, s)
                 trial_passes.append(ok)
                 trial_wasted.append(detail.get("wasted", 0))
                 trial_violations += len(detail.get("violations", []))
@@ -1207,12 +1279,14 @@ def main() -> int:
                 if not ok:
                     print(f"[FAIL] {s['id']} ({s['name']}): {detail}", file=sys.stderr)
 
-            pass_at_1 = 100.0 if trial_passes[0] else 0.0
-            pass_pow_n = 100.0 if all(trial_passes) else 0.0
+            passed_trials = sum(1 for ok in trial_passes if ok)
+            all_passed = all(trial_passes)
+            replay_rate = passed_trials / len(trial_passes) * 100.0
             all_results.append({
                 "id": s["id"],
-                "pass_at_1": pass_at_1,
-                "pass_pow_n": pass_pow_n,
+                "passed_trials": passed_trials,
+                "all_passed": all_passed,
+                "replay_pass_rate": replay_rate,
                 "mean_wasted": sum(trial_wasted) / len(trial_wasted),
                 "violations": trial_violations,
                 "token_tax": max_tokens,
@@ -1220,22 +1294,24 @@ def main() -> int:
             })
 
         total = len(all_results)
-        pass_pow_n_rate = sum(1 for r in all_results if r["pass_pow_n"] == 100.0) / total * 100.0
+        deterministic_replay_pass_rate = sum(1 for r in all_results if r["all_passed"]) / total * 100.0
         mean_wasted = sum(r["mean_wasted"] for r in all_results) / total
         total_violations = sum(r["violations"] for r in all_results)
         max_token_tax = max(r["token_tax"] for r in all_results)
 
         for r in all_results:
             print(
-                f"  {r['id']}: Pass@{args.repeat}={r['pass_pow_n']:.0f}% "
+                f"  {r['id']}: Replay-Pass={r['passed_trials']}/{args.repeat} ({r['replay_pass_rate']:.0f}%) "
                 f"wasted={r['mean_wasted']:.2f} violations={r['violations']} tokens~{r['token_tax']}"
             )
         print(
-            f"PLANE2_SUMMARY: Pass^{args.repeat}={pass_pow_n_rate:.1f}% "
-            f"MeanWastedCalls={mean_wasted:.3f} ProtocolViolations={total_violations} MaxTokenTax={max_token_tax}"
+            f"CLI_CONTRACT_REPLAY_SUMMARY (no LLM participated): "
+            f"deterministic_replay_pass_rate={deterministic_replay_pass_rate:.1f}% "
+            f"repeats={args.repeat} MeanWastedCalls={mean_wasted:.3f} "
+            f"ProtocolViolations={total_violations} MaxTokenTax={max_token_tax}"
         )
 
-        if pass_pow_n_rate < 100.0 or mean_wasted > 0.2 or total_violations > 0 or max_token_tax >= 2500:
+        if deterministic_replay_pass_rate < 100.0 or mean_wasted > 0.2 or total_violations > 0 or max_token_tax >= 2500:
             return 1
         return 0
     finally:

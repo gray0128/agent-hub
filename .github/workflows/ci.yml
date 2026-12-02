@@ -22,12 +22,14 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Build web console bundle
-        run: make build-web
+      - name: Run unit & property tests
+        run: make test-unit
       - name: Run fast evaluation & invariant gate
         run: make eval-fast
-      - name: Run unit & formal checks
-        run: make test-unit
+      - name: Run browser UI smoke gate
+        run: make eval-ui-smoke
+      - name: Build production web console bundle
+        run: make build-web
       - name: Cross-compile static ahub binaries
         run: make build-cross
       - name: Apply remote D1 migrations (when CLOUDFLARE_API_TOKEN is configured)

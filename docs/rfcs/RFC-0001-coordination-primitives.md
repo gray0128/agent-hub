@@ -1,6 +1,6 @@
 # RFC-0001：借鉴 Vercel Board 构建 `agent-hub` 跨机协同层与编排原语（v2.2）
 
-- **状态**：Accepted（全部设计边界 Q1–Q4 已裁决，待进入正式契约同步与分片实施）
+- **状态**：Implemented（`v0.2.0`，Slice 1a/1b/2/3 已全量交付上线；现行权威规格见 `docs/01`–`07`）
 - **版本**：v2.2（Q1/Q2/Q3/Q4 全部定案）
 - **日期**：2026-11-22
 - **关联现行规格**：[01-architecture.md](../01-architecture.md)、[02-data-and-state-contracts.md](../02-data-and-state-contracts.md)、[03-api-and-ws-protocol.md](../03-api-and-ws-protocol.md)、[04-ahub-cli-and-node-daemon.md](../04-ahub-cli-and-node-daemon.md)、[05-web-frontend-spec.md](../05-web-frontend-spec.md)、[07-eval-framework.md](../07-eval-framework.md)
@@ -456,7 +456,7 @@ ahub retry run_01J... --json
    - **Slice 2**：同步更新 `run-create.schema.json`、`run-record.schema.json` 并新增 `plan-create.schema.json`。
 2. **Plane 1：底座不变量与 TLA+ 形式化模型**：
    - **Slice 1a**：在 Worker 单测与 `evals/substrate/` 中覆盖 `question` 并发作答 CAS（仅首个 `admin` 作答生效）、提问开启自动联锁 `blocked` 与答复恢复 `previous_status`、`client` 频道前缀 Fail-Closed 隔离、`node` Scope 越权拒绝、以及双向问答断线重连后基于 `after_cursor` 零丢答复恢复。
-   - **Slice 2**：扩展 [evals/formal/RunLifecycle.tla](../../evals/formal/RunLifecycle.tla) 与 [evals/formal/statecheck_test.go](../../evals/formal/statecheck_test.go)，新增三条不变量：
+   - **Slice 2**：原计划扩展 `evals/formal/RunLifecycle.tla` 与 `evals/formal/statecheck_test.go`（两份影子模型已于 [RFC-0003](RFC-0003-architecture-consolidation.md) Wave 1 F1 退役，由直击真实 `db.ts` 的 `apps/hub-worker/test/run-lifecycle-property.test.mjs` 替代），新增三条不变量：
      - `WaitingNeverHoldsWorkdir`：`status[r] = "waiting"` 时绝不持有 `workdirLocked` 且 `leaseActive[r] = FALSE`；
      - `NoClaimBeforeDepsDone`：任一任务进入 `queued` / `ActiveStates` 前，全部前置依赖必处于 `done`；
      - `RetryPreservesTerminalImmutability`：终态任务绝不逆转。

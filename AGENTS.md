@@ -11,7 +11,7 @@
 ## 2. Go 单二进制 `ahub` 准则
 
 - 强制使用 `CGO_ENABLED=0` 静态编译，保证产出二进制在 `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64` 与 `windows/amd64` 上零外部运行时依赖。
-- 调用端 CLI（`ahub nodes`、`ahub run`、`ahub wait`、`ahub result`、`ahub cancel`、`ahub runs`、`ahub threads`）在传入 `--json` 时，`stdout` 仅允许输出单个合法 JSON 对象；进度提示、重连状态与诊断日志统一输出至 `stderr`。
+- 支持 `--json` 的 CLI 子命令（`ahub nodes`、`ahub run`、`ahub plan`、`ahub retry`、`ahub wait`、`ahub result`、`ahub resolve`、`ahub cancel`、`ahub runs`、`ahub threads`、`ahub board`、`ahub activity`、`ahub native-emit`、`ahub auth`、`ahub node`、`ahub update`）在传入 `--json` 时，`stdout` 仅允许输出单个合法 JSON 对象（含参数解析失败场景）；进度提示、重连状态与诊断日志统一输出至 `stderr`。
 - 所有读取或提交长文本 Prompt 的命令必须支持 `-`（从 `stdin` 读取），避免调用方 Agent 拼接 Shell 参数引发截断或注入风险。
 - 节点守护端 `ahub node serve` 必须以独立进程组（Unix 下 `Setpgid: true`）拉起本地 Coding Agent 子进程；收到 `hub.abort` 或达到超时上限时，必须终止整个进程组而非仅杀父进程。
 

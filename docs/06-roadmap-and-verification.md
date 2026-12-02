@@ -1,22 +1,23 @@
 # 06 实施路线图、部署配置与验收矩阵
 
-本文档定义 `agent-hub` 在 Cloudflare（绑定域名 `ahub.bobocai.win`）上的部署配置蓝图、成本配额边界、四个可独立验证的实施切片，以及端到端验收测试矩阵。
+本文档定义 `agent-hub` 在 Cloudflare（示例域名 `ahub.bobocai.win`，可通过 `AHUB_URL` 覆盖）上的现行部署配置、运行时机密清单、成本配额边界、演进里程碑（含 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0–4 收口路线图）以及 CI 与发布验收矩阵。
 
-## 1. `wrangler.jsonc` 部署蓝图
+## 1. `wrangler.jsonc` 部署配置与运行时机密
 
-控制面 `apps/hub-worker/wrangler.jsonc` 采用单一 Worker 托管模式，同时承载 REST API、Durable Object `NodeHub`、Queue Consumer、Cron Trigger 以及 Web 前端静态资源：
+控制面 [apps/hub-worker/wrangler.jsonc](../apps/hub-worker/wrangler.jsonc) 采用单一 Worker 托管模式，同时承载 REST API、Discord Interactions 入站、Durable Object `NodeHub`、Queue Consumer、Cron Trigger 以及 Web 前端静态资源（D1 迁移链 `0001`–`0013`，共 16 张核心表）：
 
 ```jsonc
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "agent-hub",
   "main": "src/index.ts",
-  "compatibility_date": "2026-11-01",
+  "compatibility_date": "2025-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "routes": [
     {
-      "pattern": "ahub.bobocai.win/*",
-      "zone_name": "bobocai.win"
+      "pattern": "ahub.bobocai.win",
+      "zone_name": "bobocai.win",
+      "custom_domain": true
     }
   ],
   "assets": {
@@ -67,69 +68,91 @@
   "triggers": {
     "crons": ["* * * * *"]
   },
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.md", "**/*.sh"],
+      "fallthrough": false
+    }
+  ],
   "vars": {
     "HUB_PUBLIC_URL": "https://ahub.bobocai.win",
     "DEFAULT_MAX_DEPTH": "1",
-    "LEASE_TTL_SECONDS": "90"
+    "LEASE_TTL_SECONDS": "90",
+    "NATIVE_NOTIFY_QUIET_SEC": "60",
+    "NATIVE_NOTIFY_COOLDOWN_SEC": "300",
+    "RELEASE_BASE_URL": "https://github.com/gray0128/agent-hub/releases/latest/download"
   }
 }
 ```
 
+### 可选非机密环境变量（按需通过 `vars` 或本地 `--var` 注入）
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NATIVE_EVENTS_RETENTION_DAYS` | `30` | Cron 滚动清理 `native_events` 留存天数 |
+| `BOARD_EVENTS_RETENTION_DAYS` | `90` | Cron 滚动清理 `board_events` 留存天数（保留 `board_topics` 与 `board_messages` 实体） |
+| `DISCORD_API_BASE` | `https://discord.com/api/v10` | Discord REST 基地址；本地评测通过 `wrangler --var` 指向 Mock Discord 服务 |
+| `ALLOW_LOOPBACK_PUSH_FOR_TEST` | 未设置 | 仅本地自动化评测置为 `"true"` 放行回环 Push 网关，生产环境严禁配置 |
+
 ### 敏感机密注入（严禁写入 `wrangler.jsonc`）
 
-通过 `wrangler secret put` 注入运行时机密：
+通过 `wrangler secret put` 注入运行时机密（字段名以 [apps/hub-worker/src/types.ts](../apps/hub-worker/src/types.ts) `Env` 为准）：
 
-- `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`：用于校验 Cloudflare Access `Cf-Access-Jwt-Assertion` JWT。
-- `BOOTSTRAP_ADMIN_TOKEN_SHA256`：首个 `admin` 凭证摘要（仅首次初始化使用，随后在数据库签发受管 `api_keys`）。
-- `GROK_WEBHOOK_URL` 与 `GROK_WEBHOOK_KEY`（可选）：当任务传 `--notify grok` 时由 Queue Consumer 回调。
+| Secret 名称 | 必填性 | 用途与缺失时降级行为 |
+| --- | --- | --- |
+| `CF_ACCESS_TEAM_DOMAIN`、`CF_ACCESS_AUD` | 生产必填 | 校验 Cloudflare Access `Cf-Access-Jwt-Assertion` / `CF_Authorization` Cookie（RS256 JWKS、`exp` 与受众）；未配置时仅允许 Bearer Token 鉴权 |
+| `BOOTSTRAP_ADMIN_TOKEN_SHA256` | 初始化必填 | 首个 `admin` 凭证的 64 位小写十六进制 SHA-256 摘要，用于冷启动签发首批受管 `api_keys` |
+| `WEBHOOK_ENCRYPTION_KEY` | **生产必填** | AES-256-GCM 主加密密钥（双版本密钥环），统一加密 `api_keys.notify_webhook_ciphertext`、`notification_channels.config_ciphertext`（Bark / Discord）、`web_push_subscriptions.subscription_ciphertext` 与 `discord_apps.bot_token_ciphertext`；所有新写入以本密钥生成 `v2:` 密文，读取兼容 `v1:` 与 `v2:`；缺失时无法写入或解密外部通道，Discord 管理接口返回 `503 DISCORD_NOT_CONFIGURED` |
+| `WEBHOOK_ENCRYPTION_KEY_PREV` | 可选（密钥轮换期） | AES-256-GCM 旧密钥，用于无停机密钥轮换窗口：将原主密钥迁入 `WEBHOOK_ENCRYPTION_KEY_PREV` 并把新密钥写入 `WEBHOOK_ENCRYPTION_KEY` 后，新写入自动用新主密钥生成 `v2:` 密文，旧密文（`v1:` / `v2:`）在主密钥解密失败时自动回退本密钥解密；所有存量密文完成重新写入或覆盖后可删除本 Secret |
+| `VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_JWK`、`VAPID_SUBJECT` | 启用 Web Push 必填 | RFC 8291 / RFC 8292 Web Push 密钥三元组（`VAPID_PUBLIC_KEY` 为 65 字节非压缩 P-256 公钥 Base64URL；`VAPID_PRIVATE_JWK` 为含 `kty`/`crv`/`x`/`y`/`d` 的 EC P-256 私钥 JWK JSON 串，对应 `apps/hub-worker/src/web-push.ts`；`VAPID_SUBJECT` 为 `mailto:` 或 `https:` 联系标识）；任一缺失时 `GET /api/v1/push/config` 返回 `enabled: false, reason: "VAPID_NOT_CONFIGURED"`，前端降级为页内提醒 |
+| `GROK_WEBHOOK_URL`、`GROK_WEBHOOK_KEY`、`WEBHOOK_URL`、`WEBHOOK_KEY` | **已退役（Wave 2）** | 早期全局回退 Webhook（`global_legacy`）已随 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 2 与 `0013` 彻底退役，控制面不再读取；历史 `notification_deliveries` 行保持只读审计，部署 Wave 2 后可安全删除这些遗留 Secret |
 
 ## 2. Cloudflare 配额与成本边界
 
 | 组件 | Workers Free 方案额度 | Workers Paid（5 USD/月）额度 | 本系统实际消耗特征 |
 | --- | --- | --- | --- |
 | **Workers 请求** | 10 万次/天 | 1,000 万次/月 | 正常个人多机调度日均约数百至数千次请求，Free 额度可覆盖日常启动期 |
-| **D1 SQLite** | 500 万次行读/天、10 万次行写/天、总容量 5 GB | 250 亿次行读/月、5,000 万次行写/月 | 单机或小机群日均写入在数千行级；需注意 `run_events` 定期裁剪历史旧日志避免行写逼近上限 |
-| **Durable Objects (WS Hibernation)** | 含 Free 额度（WS Hibernation 休眠期间不计活跃时长，支持 SQLite 存储） | 100 万次请求/月起 + 活跃时长计费 | 节点空闲保持 `wss://` 长连接几乎零成本；高频流式 `run.event` 需由守护端按 250ms 节流合并帧发送 |
-| **Cloudflare Queues** | 1 万次操作/天、最长保留 24 小时 | 100 万次操作/月、最长保留 14 天 | 仅用于终态通知（约 3 ops/通知），日均消耗极低 |
+| **D1 SQLite** | 500 万次行读/天、10 万次行写/天、总容量 5 GB | 250 亿次行读/月、5,000 万次行写/月 | 单机或小机群日均写入在数千行级；依赖 Cron 滚动清理历史 `native_events`、`board_events` 与过期草稿 |
+| **Durable Objects (WS Hibernation)** | 含 Free 额度（WS Hibernation 休眠期间不计活跃时长，支持 SQLite 存储） | 100 万次请求/月起 + 活跃时长计费 | 节点空闲保持 `wss://` 长连接几乎零成本；高频流式 `run.event` 由守护端按 `250ms` 合并帧发送 |
+| **Cloudflare Queues** | 1 万次操作/天、最长保留 24 小时 | 100 万次操作/月、最长保留 14 天 | 仅用于外发多渠道异步通知（约 3 ops/投递），日均消耗极低 |
 
-> **工程优化提示**：节点守护端转发 Agent 标准输出或 NDJSON 事件流时，应按每 `250ms` 合并为一个 `run.event` 批次发送（状态切换与审批事件除外），避免逐 Token 发帧触发不必要的多余 DO 请求计数。
+> **工程优化提示**：节点守护端转发 Agent 标准输出或 NDJSON 事件流时，按每 `250ms` 或积满 `100` 条合并为一个 `run.events` 批量帧发送（`approval_needed` 立即刷新），避免逐 Token 发帧触发多余 DO 请求计数。
 
-## 3. 四阶段可验证实施切片（Slices）
+## 3. 演进里程碑与 RFC-0003 收口路线图
 
-所有后续编码按以下 4 个可独立编译、部署与验收的切片推进，严禁一次性混合提交：
+### 3.1 已交付基线（`v0.1.0` – `v0.3.1`）
 
-### Slice 1：云端内核与 `ahub` 单机命令行闭环
+| 里程碑 | 版本 / 迁移 | 核心交付 |
+| --- | --- | --- |
+| **基础控制面、Web 与多机自举** | `v0.1.0` – `v0.1.6`（`0001`–`0005`） | D1 核心表、三级 API Key、多 Bot 加密 Webhook、Cloudflare Access 单域名鉴权、`NodeHub` DO Hibernation、`radix-nova` 控制台、macOS `AhubDaemon.app` TCC 壳与 `SIGHUP` 热重载、`ahub native-emit` 6 家官方 Hook |
+| **原生活动账本与零依赖 Web Push** | `v0.1.7` – `v0.1.8`（`0006`–`0007`） | 独立原生活动视图与 `ahub activity`、`notification_deliveries` 多通道账本、Workers 原生 RFC 8291/8292 Web Push、非紧急静默防抖与同会话冷却 |
+| **RFC-0001 跨机协同层与编排原语** | `v0.2.0`（`0008`–`0010`） | Slice 1a/1b 跨机协同板、双向阻塞问答与四栏看板；Slice 2 `waiting` 8 态 DAG 计划与不可变重试；Slice 3 `labels` 筛选、`AHUB_RESULT_FILE` 与结构化结果校验（见 [RFC-0001](rfcs/RFC-0001-coordination-primitives.md)） |
+| **外部通知渠道路由与 Discord 移动指令台** | `v0.3.0` – `v0.3.1`（`0011`–`0012`） | Bark Server v2 / Discord 外部渠道与按设备+项目路由规则、RFC-0002 Discord Interactions 多 Bot 指令台（Slice A–C）、Discord 工作区按活跃置顶补全与长正文可读化渲染（见 [RFC-0002](rfcs/RFC-0002-discord-interactions.md)） |
 
-- **交付内容**：
-  - `apps/hub-worker`：实现 D1 迁移 `0001_init.sql`、三级 API Key 鉴权、REST 核心端点（`nodes`、`threads`、`runs`、`claim`、`heartbeat`、`complete`、`cancel`）、`NodeHub` DO WebSocket Hibernation 及 Cron 租约巡检。
-  - `cmd/ahub` + `internal/*`：实现单二进制 `ahub` 的调用端（`nodes`、`run`、`wait`、`result`、`cancel`）与守护端（`node serve` + 至少接入 `agy`/`pi`/`omp` 适配器及 `Setpgid` 进程组强杀）。
-  - `evals/substrate`：同步交付受控故障注入替身 `ahub-fakeagent` 与底座不变量套件（`I-1`~`I-7`），接入 `make eval-fast`。
-- **完成条件**：在单台开发机通过本地或线上 Worker 完成 `ahub node serve` 上线 -> `ahub run - --wait 45s` -> `ahub run --thread` 续接 -> `ahub cancel --cascade` 全链路命令行实测，且 `make eval-fast` 全量通过。
+### 3.2 当前收口路线图（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0 → Wave 4）
 
-### Slice 2：Web 任务中心控制台（`radix-nova`）
+| 波次 | 核心交付 | D1 迁移 | 验收门禁 |
+| --- | --- | --- | --- |
+| **Wave 0** | P0/P1 安全与负路径止血（`/ws/stream` 内部头防注入、`ahub node serve` 凭据隔离、Runner 沙箱标志、孤儿 `waiting` 唤醒、能力目录清洗、`release.yml` 前置门禁、移除 `tsconfig.tsbuildinfo` 与 150 行死队列消费者） | 无 | 必败回归测试先红后绿；`make test-unit` + `make eval-fast` + `make eval-ui` 全绿 |
+| **Wave 1** | 共享 `@ahub/contracts`（`packages/contracts`）+ 7/7 运行时 JSON Schema Ajv 门禁；退役 `.tla` 改用真实 `db.ts` 状态机属性测试；模块化 `evals/web/cdp/` + `make eval-ui-smoke` 进 PR/Push CI；`cli-contract-replay` 诚实命名与真实 `I-2`/`I-4`/`I-7`；`docs/` 记录边界分层 | 无 | 0 重复 Worker↔Web 契约类型；7/7 运行时 Schema 通过；属性测试通过变异门禁；PR CI 跑通 `eval-ui-smoke` |
+| **Wave 2** | Worker 垂直切域断环、Cron 三项兜底（孤儿纯依赖 `waiting` 唤醒 / 过时 `online` 节点离线收割 / 卡滞 `queued` 投递重入队）与 DO 推送降级、`v1`/`v2` 双密钥环轮换（`WEBHOOK_ENCRYPTION_KEY_PREV`）、单一通知决策引擎（`planNotificationDeliveries`）、`0013` 退役 `nodes.default_notify_*` 与 `global_legacy`、RFC-0002 Slice D 跨入口 Discord 卡片异步反向刷新 | `0013_retire_node_default_notify.sql` | 零循环依赖；本地 `wrangler d1 migrations apply --local` 演练预填旧数据 → 幂等迁入 `notification_routes` → `PRAGMA foreign_key_check` 0 行；`v1`/`v2` 轮换与坏密文覆盖单测通过；三项 Cron 兜底与 DO 失败降级通过；M1 经 Mock Discord（`200`/`403`/`404`/`429`/`5xx`、`external_message_id` 零泄漏）与变异门禁通过 |
+| **Wave 3** | Go `runner.Driver` 接缝、拆分 `CLIDriver` 与 Prompt 迁 `stdin`、`0014` SQLite `GLOB` 松绑 `agent` 静态枚举与节点能力白名单、首个受控执行面 `ACPDriver` 试点与进程组防孤儿 | `0014_relax_agent_enum.sql` | 既有 5 家 CLI 零回退；新 Agent 无需改表即可调度；首个 `ACPDriver` 通过不变量与真机验证 |
+| **Wave 4** | 拆解 `App.tsx` 为 `useHubSession`/`useUrlSync`、组件细粒度直订 Zustand、`React.lazy` 按需拆包、Markdown `React.memo` 与清理零引用前端依赖 | 无 | 首屏主包显著低于 `1.08 MB`；高频帧零全树重渲染；全量 `make eval-ui` 全绿 |
 
-- **交付内容**：
-  - `apps/web`：严格按 [05-web-frontend-spec.md](05-web-frontend-spec.md) 搭建 Vite + React 19 + `shadcn/ui` (`radix-nova`) + `lucide-react` + `motion/react` + `react-resizable-panels` + `@dnd-kit` + `zustand` 三栏工作台与移动端响应式抽屉。
-  - 由 `apps/hub-worker` Static Assets 托管，接入 Cloudflare Access 校验。
-- **完成条件**：构建产物零报错上线 `https://ahub.bobocai.win`；不依赖任何外部 Bot 独立完成桌面与手机浏览器的创建会话、查看实时事件流、拖拽队列重排、跨节点分叉与签发/吊销 Key。
+## 4. 验证目标、CI 门禁与红线验收矩阵
 
-### Slice 3：多机机群接入、系统托管与自举分发
+完整的三平面自动化评测框架与变异门禁详见 [07-eval-framework.md](07-eval-framework.md)。日常开发、PR/Push CI 与发版统一通过以下入口执行验证：
 
-- **交付内容**：
-  - 完成 `GET /dl/install.sh`、`GET /dl/version.json`、GitHub Actions 多平台 `CGO_ENABLED=0` 构建发布及 `ahub update` 原子自替换。
-  - 完成 `ahub node service install`（macOS `~/Library/LaunchAgents/` 与 Linux `~/.config/systemd/user/`）。
-- **完成条件**：至少 2 台不同机器并行接入机群，验证同机跨 `workdir` 并发、同 `workdir` 串行排队，以及机器休眠/断网恢复后的自动重连补领。
+| 命令 / 流水线 | 覆盖范围 | 触发时机 |
+| --- | --- | --- |
+| `make test-unit` | Go 单元与契约往返测试 + Worker 单测（含 7/7 运行时 JSON Schema Ajv 校验与真实 `db.ts` 随机状态机属性测试 `run-lifecycle-property.test.mjs`） | 本地开发、PR/Push CI（`.github/workflows/ci.yml`）与发版流水线（`.github/workflows/release.yml`） |
+| `make eval-fast` | 7 套 JSON Schema 校验 + Go 编译与单测 + Plane 1 真实 `workerd` 底座不变量（`I-1`~`I-21`）+ Plane 3 `L1` 依赖与反模式扫描（`lint-hygiene.mjs`） | 每次代码提交、PR/Push CI 与发版流水线 |
+| `make eval-ui-smoke` | 构建 `build-web-eval` 后运行模块化 `evals/web/cdp/` 核心冒烟阶段（登录、主工作台、Board、Runs、Mobile，目标 `60–90s`） | 前端改动本地快验与 PR/Push CI（`.github/workflows/ci.yml`） |
+| `make eval-ui` | `eval-fast` + `build-web-eval` + 全量 Phase 1–6 Chromium CDP 运行时等价、`2,000` 帧高压测试、移动端视口与 Discord Bot 卡片验证 | 前端大改、每个 Wave 合入与发版前全量回归 |
+| `make eval-agent` | Plane 2 确定性 CLI 契约回放（`--driver cli-contract-replay`，核验 CLI 参数、退出码、信封与 Token 税；不宣称 `Pass^3`）；真实大模型盲测 `Pass^3` 须显式执行 `--driver live-cli` | 修改 CLI 参数/退出码、`error.next` 或 `skills/ahub/SKILL.md` 时按需执行 |
 
-### Slice 4：Cloudflare Queues 通知总线与外部助手接入
-
-- **交付内容**：
-  - 打通 `ahub-outbound-notify` Queue Consumer 回调外部 Routine Webhook 与 DLQ 失败落标。
-  - 内嵌并通过 `ahub skill print` / `GET /skill/SKILL.md` 分发配套 Skill，配置外部助手（如 Grok Bot）使用 `ahub` CLI 派单。
-- **完成条件**：验证超过 `45s` 的长任务无缝从 `ahub run --wait 45s --notify grok` 转入 Queue 异步回调唤醒，再由调用方通过 `ahub result <run_id> --json` 拉取结果闭环。
-
-## 4. 端到端验收测试矩阵
-
-每次发布前须逐项验证以下红线场景并保留实测证据；完整的三平面自动化评测框架（含 `ahub-fakeagent` 混沌注入、`E-01`~`E-08` 盲测轨迹评分、CDP 前端等价断言与变异门禁）详见 [07-eval-framework.md](07-eval-framework.md)：
+### 发布前红线验收场景（`V-01` ~ `V-07`）
 
 | 测试编号 | 验证场景 | 输入与触发条件 | 预期通过标准 |
 | --- | --- | --- | --- |
@@ -138,29 +161,5 @@
 | **V-03** | **进程组强杀与目录锁释放** | 在运行耗时命令期间通过 Web UI 或 `ahub cancel` 取消任务 | DO 下发 `hub.abort`，节点向 `-pgid` 发送终止信号，子进程及衍生进程全部退出，对应 `workdir` 锁立即释放 |
 | **V-04** | **离线排队与重连补领** | 停止某节点 `ahub node serve`，在 Web 端向其派发 2 个任务后再启动节点 | 离线期间任务保持 `queued` 不丢；节点握手 `node.hello` 后自动触发 `claim` 按优先级依次执行 |
 | **V-05** | **租约过期僵尸回收** | `SIGKILL` 强杀正在执行任务的节点进程模拟机器断电 | 90 秒后 Cron 扫描将其置为 `failed`（`error_code = NODE_LEASE_EXPIRED`）并释放节点计数，绝不静默重放 |
-| **V-06** | **人工审批放行闭环** | 触发 `agy` 敏感工具拦截进入 `needs_approval` | Web 控制台与 CLI（退出码 `20`）准确输出 `remote_control_url`；放行后状态恢复 `running` 直至 `done` |
-| **V-07** | **前端依赖白名单门禁** | 运行静态扫描脚本检查 `apps/web/package.json` 与源码导入 | 无任何黑名单 UI/图标/动画/拖拽/状态重复库，且源码中不存在 `transition: all` 或 `framer-motion` |
-
-### 前端零重复依赖检查脚本示例（CI 门禁）
-
-```bash
-node -e '
-const fs = require("fs");
-const pkg = JSON.parse(fs.readFileSync("apps/web/package.json", "utf8"));
-const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-const banned = [
-  "@mui/material", "antd", "@chakra-ui/react", "@mantine/core",
-  "@radix-ui/react-icons", "@heroicons/react", "react-icons", "@tabler/icons-react",
-  "framer-motion", "gsap", "react-spring", "@formkit/auto-animate",
-  "allotment", "react-split",
-  "react-beautiful-dnd", "@hello-pangea/dnd", "react-dnd", "sortablejs",
-  "redux", "@reduxjs/toolkit", "jotai", "recoil", "mobx", "valtio"
-];
-const found = banned.filter((name) => Object.prototype.hasOwnProperty.call(deps, name));
-if (found.length > 0) {
-  console.error("Banned duplicate frontend dependencies found:", found);
-  process.exit(1);
-}
-console.log("FRONTEND_DEPS_CLEAN");
-'
-```
+| **V-06** | **人工审批放行闭环** | 触发 `agy` 敏感工具拦截进入 `needs_approval` | Web 控制台与 CLI（退出码 `20`）准确输出 `remote_control_url`（若远控不可达则写降级原因事件且不改写本机守护配置）；放行后状态收敛为 `done` |
+| **V-07** | **前端依赖白名单与卫生门禁** | 运行 `node evals/web/lint-hygiene.mjs`（包含于 `make eval-fast`）与 `make build-web` | 无任何黑名单 UI/图标/动画/拖拽/状态重复库，零 `transition-all` / 装饰性 emoji / 裸 `fetch`，全仓数值组件启用 `tabular-nums`，且生产构建包零 `__AHUB_EVAL__` 泄漏 |

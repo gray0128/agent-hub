@@ -1,5 +1,6 @@
 packages:
   - "apps/*"
+  - "packages/*"
   - "evals/web"
 
 allowBuilds:

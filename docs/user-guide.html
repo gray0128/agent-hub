@@ -159,6 +159,52 @@
       outline-offset: 2px;
     }
 
+    /* Snapshot Banner */
+    .snapshot-banner {
+      background-color: var(--status-approval-bg);
+      border-block-end: 1px solid var(--border);
+      border-inline-start: 3px solid var(--status-approval);
+      padding: 12px 24px;
+    }
+
+    .snapshot-banner-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--fg-muted);
+    }
+
+    .snapshot-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--status-approval);
+      color: var(--status-approval);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .snapshot-banner strong {
+      color: var(--fg);
+      font-weight: 600;
+    }
+
+    .snapshot-links {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
     /* Sticky Top Bar */
     .topbar {
       position: sticky;
@@ -1619,6 +1665,24 @@
       </div>
     </div>
   </header>
+
+  <aside class="snapshot-banner" role="note" aria-label="版本快照声明">
+    <div class="snapshot-banner-inner">
+      <span class="snapshot-badge tabular-nums">历史版本快照 · v0.2.0</span>
+      <span>
+        本手册为 <strong><code>agent-hub</code> <span class="tabular-nums">v0.2.0</span></strong> 使用说明快照，未覆盖 <code>v0.3.0+</code> 新增的 Bark/Discord 外部通知渠道与设备+项目路由、Discord Bot 移动指令台及 RFC-0003 架构收口更新。现行权威规范请查阅 <code>docs/01</code>–<code>07</code>：
+      </span>
+      <span class="snapshot-links">
+        <a href="./01-architecture.md">01-architecture</a>
+        <a href="./02-data-and-state-contracts.md">02-data-and-state</a>
+        <a href="./03-api-and-ws-protocol.md">03-api-and-ws</a>
+        <a href="./04-ahub-cli-and-node-daemon.md">04-cli-and-daemon</a>
+        <a href="./05-web-frontend-spec.md">05-web-frontend</a>
+        <a href="./06-roadmap-and-verification.md">06-roadmap-and-verify</a>
+        <a href="./07-eval-framework.md">07-eval-framework</a>
+      </span>
+    </div>
+  </aside>
 
   <section class="hero" aria-label="文档概览">
     <div class="hero-inner">

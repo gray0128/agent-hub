@@ -51,16 +51,15 @@ const bannedExact = new Set([
 
 const bannedPrefixes = ["@mui/", "@chakra-ui/", "@mantine/", "@heroicons/"];
 
+const allowedWorkspaceDeps = new Set(["@ahub/contracts"]);
+
 const allowedDeps = new Set([
   "@dnd-kit/core",
-  "@dnd-kit/modifiers",
   "@dnd-kit/sortable",
   "@dnd-kit/utilities",
   "@radix-ui/react-dialog",
   "@radix-ui/react-dropdown-menu",
-  "@radix-ui/react-scroll-area",
   "@radix-ui/react-select",
-  "@radix-ui/react-separator",
   "@radix-ui/react-slot",
   "@radix-ui/react-switch",
   "@radix-ui/react-tabs",
@@ -69,7 +68,6 @@ const allowedDeps = new Set([
   "class-variance-authority",
   "clsx",
   "lucide-react",
-  "motion",
   "react",
   "react-dom",
   "react-markdown",
@@ -88,12 +86,12 @@ const allowedDeps = new Set([
 for (const dep of Object.keys(allDeps)) {
   if (bannedExact.has(dep) || bannedPrefixes.some((p) => dep.startsWith(p))) {
     fail("dependency-allowlist", `禁止引入依赖: ${dep}`);
-  } else if (!allowedDeps.has(dep)) {
-    fail("dependency-allowlist", `未批准的第三方依赖（Slice 1a 零新增依赖约束）: ${dep}`);
+  } else if (!allowedDeps.has(dep) && !allowedWorkspaceDeps.has(dep)) {
+    fail("dependency-allowlist", `未批准的第三方依赖（Web 依赖门禁）: ${dep}`);
   }
 }
 
-for (const required of ["lucide-react", "motion", "react-resizable-panels", "@dnd-kit/core", "zustand"]) {
+for (const required of ["lucide-react", "react-resizable-panels", "@dnd-kit/core", "zustand"]) {
   if (!allDeps[required]) {
     fail("dependency-required", `缺少必需核心依赖: ${required}`);
   }
@@ -329,7 +327,53 @@ function hasNestedCardTag(stripped) {
   return false;
 }
 
+const dynamicFormatterRegex =
+  /\b(?:format(?:DurationMs|Bytes|ShortTime|ShortDateTime|Relative\w*|Timestamp\w*|Countdown\w*)|toLocale(?:Date|Time)?String)\s*\(/;
+const dynamicNumericIdentRegex =
+  /(?:\.length\b|\b[a-zA-Z_$][\w$]*(?:Count|Total|Bytes|Duration|Ms|Seq|Cursor|Depth|Attempts|Retries)\b|\b(?:[a-z0-9_]+_)?(?:count|total|bytes|duration_ms|elapsed_ms|seq|cursor|depth|max_concurrency|active_runs_count|version|retries|attempt|attempts)\b)/;
+
+function findDynamicNumericSignals(stripped) {
+  const signals = [];
+  const fmtMatch = dynamicFormatterRegex.exec(stripped);
+  if (fmtMatch) {
+    signals.push(fmtMatch[0].replace(/\s*\($/, "()"));
+  }
+
+  const jsxExprRe = /(?:>|[(#?/]\s*|\n[ \t]*)\{([^{}\n;:=<>?!&|]+)\}(?=\s*(?:<|[)/,:：\s\n]|$))/g;
+  let m;
+  while ((m = jsxExprRe.exec(stripped)) !== null) {
+    const expr = m[1].trim();
+    if (expr && dynamicNumericIdentRegex.test(expr)) {
+      signals.push(`{${expr}}`);
+      if (signals.length >= 3) return signals;
+    }
+  }
+
+  const jsxRatioRe = /\{([^{}\n;:=<>?!&|]+)\}\s*\/\s*\{([^{}\n;:=<>?!&|]+)\}/g;
+  while ((m = jsxRatioRe.exec(stripped)) !== null) {
+    const lhs = m[1].trim();
+    const rhs = m[2].trim();
+    if (lhs && rhs) {
+      signals.push(`{${lhs}}/{${rhs}}`);
+      if (signals.length >= 3) return signals;
+    }
+  }
+
+  const jsxTemplateRe = /(?:>|\n[ \t]*)\{`[^`\n]*\$\{([^{}\n;:=]+)\}[^`\n]*`\}(?=\s*(?:<|\n|$))/g;
+  while ((m = jsxTemplateRe.exec(stripped)) !== null) {
+    const expr = m[1].trim();
+    if (expr && dynamicNumericIdentRegex.test(expr)) {
+      signals.push(`\`\${${expr}}\``);
+      if (signals.length >= 3) return signals;
+    }
+  }
+
+  return signals;
+}
+
 const sourceFiles = collectSourceFiles(srcDir);
+let dynamicNumericTsxCount = 0;
+
 for (const file of sourceFiles) {
   const rel = path.relative(repoRoot, file);
   const content = fs.readFileSync(file, "utf8");
@@ -358,13 +402,30 @@ for (const file of sourceFiles) {
     }
   });
 
-  if (rel !== "apps/web/src/lib/ws-client.ts" && hasApiPollingInSetInterval(stripped)) {
+  if (hasApiPollingInSetInterval(stripped)) {
     fail("no-api-polling", `${rel} 存在面向 /api/ 或 apiClient 的 setInterval 轮询`);
   }
 
   if (hasNestedCardTag(stripped)) {
     fail("no-card-in-card", `${rel} 疑似存在卡片嵌套卡片 (<Card> 嵌套)`);
   }
+
+  if (file.endsWith(".tsx")) {
+    const numericSignals = findDynamicNumericSignals(stripped);
+    if (numericSignals.length > 0) {
+      dynamicNumericTsxCount += 1;
+      if (!stripped.includes("tabular-nums")) {
+        fail(
+          "tabular-nums",
+          `${rel} 渲染动态数字/计数/时间戳 (${numericSignals.join(", ")}) 但未启用 tabular-nums`
+        );
+      }
+    }
+  }
+}
+
+if (dynamicNumericTsxCount === 0) {
+  fail("tabular-nums-scanner", "动态扫描未命中任何渲染数值的 TSX 组件，请检查扫描规则");
 }
 
 // Verify Slice 1a board-store.ts (zustand) and --safe-bottom CSS token
@@ -381,59 +442,6 @@ if (!fs.existsSync(boardStorePath)) {
 const indexCssPath = path.join(srcDir, "index.css");
 if (!fs.existsSync(indexCssPath) || !fs.readFileSync(indexCssPath, "utf8").includes("--safe-bottom")) {
   fail("safe-area-css", "apps/web/src/index.css 必须定义 --safe-bottom 安全区变量");
-}
-
-function findFilesByBasename(dir, targetNames) {
-  const found = new Map();
-  if (!fs.existsSync(dir)) return found;
-  const stack = [dir];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
-      const full = path.join(cur, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(full);
-      } else if (targetNames.has(entry.name)) {
-        found.set(entry.name, full);
-      }
-    }
-  }
-  return found;
-}
-
-// Verify tabular-nums discipline across the main workbench panes, topbar, board, and inbox
-for (const pane of [
-  "apps/web/src/App.tsx",
-  "apps/web/src/components/workbench/FleetThreadsPane.tsx",
-  "apps/web/src/components/workbench/ConversationPane.tsx",
-  "apps/web/src/components/workbench/InspectorPane.tsx",
-  "apps/web/src/components/workbench/NativeActivityPane.tsx",
-  "apps/web/src/components/workbench/BrowserNotifyDialog.tsx"
-]) {
-  const paneContent = fs.readFileSync(path.join(repoRoot, pane), "utf8");
-  if (!paneContent.includes("tabular-nums")) {
-    fail("tabular-nums", `${pane} 未对动态数字/时间戳启用 tabular-nums`);
-  }
-}
-
-const slice1aTabularTargets = new Set([
-  "BoardWorkspace.tsx",
-  "BoardTopicTimeline.tsx",
-  "BoardTopicInspector.tsx",
-  "BoardKanbanView.tsx",
-  "PendingInbox.tsx"
-]);
-const foundSlice1aFiles = findFilesByBasename(path.join(srcDir, "components"), slice1aTabularTargets);
-for (const fileName of slice1aTabularTargets) {
-  const resolved = foundSlice1aFiles.get(fileName);
-  if (!resolved) {
-    fail("tabular-nums-missing-file", `缺少 Slice 1a 组件文件: apps/web/src/components/**/${fileName}`);
-  } else {
-    const rel = path.relative(repoRoot, resolved);
-    if (!fs.readFileSync(resolved, "utf8").includes("tabular-nums")) {
-      fail("tabular-nums", `${rel} 未对动态数字/计数/游标启用 tabular-nums`);
-    }
-  }
 }
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -556,4 +564,6 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-console.log(`L1 Frontend Hygiene Check PASSED (${sourceFiles.length} source files checked)`);
+console.log(
+  `L1 Frontend Hygiene Check PASSED (${sourceFiles.length} source files checked, ${dynamicNumericTsxCount} dynamic-numeric TSX files verified for tabular-nums)`
+);

@@ -9,10 +9,10 @@ cmd/ahub/main.go                 # 根命令分发与全局标志解析（--url 
 internal/
 ├── config/                      # 读取 ~/.config/ahub/{credentials,node.json}（支持 AHUB_CONFIG_DIR 覆盖）
 ├── api/                         # REST 客户端 + /ws/node 与 /ws/stream WebSocket 客户端
-├── cli/                         # 调用端命令（nodes / run / plan / retry / wait / result / resolve / cancel / threads / runs / activity / board / native-emit / skill / update）
+├── cli/                         # 调用端命令（auth / nodes / run / plan / retry / wait / result / resolve / cancel / threads / runs / activity / board / native-emit / skill / update）
 ├── daemon/                      # node serve 主循环、断线抖动退避重连、heartbeat 续租、needs_approval 租约驻留、本地 workdir 互斥锁、node.reload 哨兵监听
 ├── redact/                      # 对称凭据文本脱敏（与控制面 redact.ts 对齐，提交前预脱敏）
-├── runner/                      # 进程组管控（Setpgid）、最小环境变量白名单、agy/pi/omp/codex/claude 适配器
+├── runner/                      # runner.Driver 接缝（Probe / Execute）、拆分后的 CLIDriver 适配器、S1 ACPDriver（JSON-RPC 2.0 over stdio）、跨平台进程组与防孤儿管控（Unix Setpgid / Linux Pdeathsig / Windows Job Object）、最小环境变量白名单
 ├── service/                     # macOS LaunchAgent plist、Linux systemd --user unit 与 Windows ahub-shim.exe + schtasks 生成与启停
 └── selfupdate/                  # /dl/version.json 校验、SHA-256 核对与跨平台原子自替换
 skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
@@ -42,7 +42,7 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
 
 ### 3.1 全局约束
 
-- **流分离原则**：传入 `--json` 时，`stdout` 仅允许输出一个合法的 JSON 对象（包括 `ahub activity --json` 与 `ahub board ... --json`）；所有调试信息、等待心跳提示与错误堆栈统一写往 `stderr`。
+- **流分离原则**：传入 `--json` 时，`stdout` 仅允许输出一个合法的 JSON 对象（包括 `ahub activity --json`、`ahub board ... --json` 及命令行参数解析失败时的错误信封）；所有调试信息、等待心跳提示与错误堆栈统一写往 `stderr`。
 - **防 Shell 截断**：`ahub run`、`ahub plan`（`--file -`）、`ahub board post` 与 `ahub board ask` 必须支持传入 `-` 从 `stdin` 读取多行原始正文或计划 JSON，严禁要求调用方将长代码块转义后塞入命令行参数。
 - **角色署名（`--as <profile>` / `AHUB_PROFILE`）**：`ahub run`、`ahub plan`、`ahub retry`、`ahub board post` 与 `ahub board ask` 统一支持通过 `--as <profile>` 或环境变量 `AHUB_PROFILE` 署名调用角色（正则 `^[a-z0-9][a-z0-9._@-]{0,39}$`，不合规本地直接返回退出码 `64`），并持久化于 `runs.actor_profile` / `board_messages.actor_profile`；权限边界仍完全归属原 `api_key`。
 - **协同板客户端预脱敏**：`ahub board post` 与 `ahub board ask` 在发起 HTTP 请求前，先对 `text_md`、`data` 字符串值与 `question_options` 调用 `internal/redact.Text` 预脱敏。
@@ -127,6 +127,7 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
   "agents": {
     "agy": {
       "enabled": true,
+      "protocol": "cli",
       "command": "agy",
       "default_model": "gemini-4-hydrogen-high"
     },
@@ -150,21 +151,55 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
         "sonnet",
         "haiku"
       ]
+    },
+    "acp_pilot": {
+      "enabled": false,
+      "protocol": "acp",
+      "command": "agent-acp-bin",
+      "args": ["--acp"]
     }
   }
 }
 ```
 
-### 4.2 多 Agent 适配器契约
+`agents` 映射支持任意符合 `^[a-z0-9][a-z0-9_-]{0,31}$` 的动态 Agent 标识符，每个条目支持可选字段 `protocol`（枚举 `"cli" | "acp"`，省略时默认 `"cli"`）；守护端在 `node.hello` 中如实上报 `capabilities.agents.<name>.protocol`，供云端 Fail-Closed 白名单准入与 Web 控制台展示。
 
-节点守护进程统一在 `internal/runner` 中封装各本地 CLI 的无头调用、模型别名展开、思考强度映射与结构化输出解析：
+### 4.2 `runner.Driver` 协议接缝、模块化 `CLIDriver` 与 S1 `ACPDriver` 试点
 
-| Agent | 无头调用命令模板 | 会话续接参数 | 输出解析规则 |
-| --- | --- | --- | --- |
-| `agy` | `agy --output-format json [--sandbox] [--project <project_id>] [--model <m>] [--effort <e>] [--print-timeout <t>] -p=<prompt>` | `--conversation <native_session_id>` | 解析单对象 JSON 提取 `status`、`conversation_id`、`response`、`error`；**严禁采信返回的累计耗时，必须由 Go 守护端 `time.Since(startedAt)` 单调计时**；当 `status == "NEEDS_HUMAN_APPROVAL"` 时只读探测远控守护状态（严禁调用 `start` 覆写系统守护配置）并回填 `remote_control_url`，不可达时保持空串并在结果摘要与诊断事件中注明原因 |
-| `pi` | `pi --mode json -p --approve [--model <m>] [--thinking <e>] <prompt>` | `--session <native_session_id>` | 按白名单逐行解析 v3 NDJSON 事件流：从 `session.id` 提取 `native_session_id`；将 `tool_execution_start` 映射为精简 `tool_use`（仅保留 `tool`、`tool_call_id` 与截断至 `512` 字符的 `command`/`path`/`file`/`summary`）；仅在 `tool_execution_end` 且 `isError == true` 时上报 `stderr_warn`；`turn_end` 提取 `provider/model` 与思考/用量摘要并剥离 `toolResults` 与完整消息体；静默丢弃 `message_update`、`tool_execution_update`、`agent_start`、`turn_start`、`message_start`、`message_end` 等高频流式增量（仅在内存缓冲 `text_delta` 供取消时恢复已生成正文）；从 `agent_end`/`message_end` 提取最终助手文本（仅限 `role == "assistant"` 且 `type == "text"` 分片），中途取消时严禁将原始 NDJSON `stdout` 落库为 `output_md` |
-| `omp` | `omp --mode=json -p --auto-approve --max-time=<t> [--model=<m>] [--thinking=<e>] <prompt>` | `--resume=<native_session_id>` | 同 `pi`，按白名单逐行解析 v3 NDJSON 事件流、静默过滤流式 delta 并实时映射精简工具/轮次事件 |
-| `codex` / `claude` | `codex exec --json [-m <m>] [-c model_reasoning_effort="<e>"]` / `claude -p --output-format json [--model <m>] [--effort <e>]` | `codex exec resume --json [-m <m>] [-c model_reasoning_effort="<e>"] <native_session_id> -` / `--session-id <id>`（`claude` 若传 `effort` 且非 `auto`/`off`，同样透传 `--effort <e>`） | `codex` 解析 `thread.started`（会话 ID）、`item.started`（`command_execution`/`mcp_tool_call`/`file_change`/`web_search` 映射为精简 `tool_use`）、丢弃 `item.updated`（仅在内存更新 `agent_message` 缓冲）、从 `item.completed`（`agent_message`）提取 `output_md`、`turn.completed` 映射精简 `turn_end`、`turn.failed`/`error` 标记失败；`claude` 解析 `result`（提取正文与 `session_id` 并处理 `is_error`），实现多引擎统一抽象 |
+节点守护进程在 `internal/runner` 中定义统一的 `Driver` 协议接缝，承接「能力探测」与「受控任务执行」两类职责，按 `node.json` 中每个 Agent 的 `protocol`（默认 `"cli"`，试点项可显式声明 `"acp"`）路由至 `CLIDriver` 或 `ACPDriver`：
+
+```go
+type Driver interface {
+    Probe(ctx context.Context, cfg config.AgentConfig) (api.AgentCapability, error)
+    Execute(ctx context.Context, spec RunSpec, sink EventSink) Result
+}
+```
+
+- **`Probe`**：在单飞异步探测窗口内（单命令限时 `4s`、基于 `BuildBaseSanitizedEnv` 剥离 `AHUB_TOKEN` 并绑定进程组超时强杀）返回归一化 `api.AgentCapability`（含 `enabled`、`available`、`protocol`、`default_model`、`default_effort`、`catalog_status` 与 `models[]`）。
+- **`Execute`**：接收强类型 `RunSpec`（包含 `RunRecord`、节点配置、Agent 配置、净化环境变量与本次任务独立的 `AHUB_RESULT_FILE` 沙箱路径）与 `EventSink`（事件/状态回调），单调计时并返回结构化 `Result`。
+
+#### 4.2.1 模块化 `CLIDriver` 拆分与 `stdin` Prompt 迁移
+
+`CLIDriver` 将原单体 `adapters.go` 拆分为公共执行底座与按 Agent 独立的适配器模块（`cli_agy.go`、`cli_codex.go`、`cli_claude.go`、`cli_pi.go`、`cli_omp.go`），每个适配器独立封装命令构造、模型/强度映射与本家输出协议解析，彻底消除跨引擎的无类型共享启发式 NDJSON 分发：
+
+- **`stdin` Prompt 迁移契约**：凡原生支持从标准输入读取 Prompt 的 CLI 适配器（如 `codex` 通过 `-`、`claude` 通过 `-p --output-format json` 管道读入，以及后续支持 `stdin` 的 CLI 适配器），统一经子进程 `stdin` 管道传入 Prompt 并在写完后立即关闭 `stdin`（EOF），不再把业务正文拼入命令行 `argv`，彻底规避操作系统 `ARG_MAX` 截断与 `ps` 进程表正文暴露风险；仅对尚不支持 `stdin` 的 CLI（如 `agy -p=<prompt>`）保留标志传参。
+
+| Agent | 适配器文件 | 无头调用命令模板与 Prompt 通道 | 会话续接参数 | 输出解析规则 |
+| --- | --- | --- | --- | --- |
+| `agy` | `cli_agy.go` | `agy --output-format json [--sandbox \| --dangerously-skip-permissions] [--project <project_id>] [--model <m>] [--effort <e>] [--print-timeout <t>] -p=<prompt>`（标志传参） | `--conversation <native_session_id>` | 解析单对象 JSON 提取 `status`、`conversation_id`、`response`、`error`；**严禁采信返回的累计耗时，必须由 Go 守护端 `time.Since(startedAt)` 单调计时**；当 `status == "NEEDS_HUMAN_APPROVAL"` 时只读探测远控守护状态（严禁调用 `start` 覆写系统守护配置）并回填 `remote_control_url`，不可达时保持空串并在结果摘要与诊断事件中注明原因 |
+| `pi` | `cli_pi.go` | `pi --mode json -p [--approve] [--model <m>] [--thinking <e>]`（仅 `--no-sandbox` 即 `!sandbox` 时追加 `--approve`；支持 `stdin` 管道传 Prompt，不支持时回退位置参数） | `--session <native_session_id>` | 独立按白名单逐行解析 v3 NDJSON 事件流：从 `session.id` 提取 `native_session_id`；将 `tool_execution_start` 映射为精简 `tool_use`（仅保留 `tool`、`tool_call_id` 与截断至 `512` 字符的 `command`/`path`/`file`/`summary`）；仅在 `tool_execution_end` 且 `isError == true` 时上报 `stderr_warn`；`turn_end` 提取 `provider/model` 与思考/用量摘要并剥离 `toolResults` 与完整消息体；静默丢弃 `message_update`、`tool_execution_update`、`agent_start`、`turn_start`、`message_start`、`message_end` 等高频流式增量（仅在内存缓冲 `text_delta` 供取消时恢复已生成正文）；从 `agent_end`/`message_end` 提取最终助手文本（仅限 `role == "assistant"` 且 `type == "text"` 分片），中途取消时严禁将原始 NDJSON `stdout` 落库为 `output_md` |
+| `omp` | `cli_omp.go` | `omp --mode=json -p [--auto-approve] --max-time=<t> [--model=<m>] [--thinking=<e>]`（仅 `--no-sandbox` 即 `!sandbox` 时追加 `--auto-approve`；支持 `stdin` 管道传 Prompt，不支持时回退位置参数） | `--resume=<native_session_id>` | 独立按白名单逐行解析 v3 NDJSON 事件流、静默过滤流式 delta 并实时映射精简工具/轮次事件 |
+| `codex` | `cli_codex.go` | `codex exec --json [-m <m>] [-c model_reasoning_effort="<e>"] [-s workspace-write \| --dangerously-bypass-approvals-and-sandbox] -`（Prompt 经 `stdin` 传入） | `codex exec resume --json [-m <m>] [-c model_reasoning_effort="<e>"] [-s workspace-write \| --dangerously-bypass-approvals-and-sandbox] <native_session_id> -`（续聊与首轮保持完全一致的沙箱标志） | 独立解析 `thread.started`（会话 ID）、`item.started`（`command_execution`/`mcp_tool_call`/`file_change`/`web_search` 映射为精简 `tool_use`）、丢弃 `item.updated`（仅在内存更新 `agent_message` 缓冲）、从 `item.completed`（`agent_message`）提取 `output_md`、`turn.completed` 映射精简 `turn_end`、`turn.failed`/`error` 标记失败 |
+| `claude` | `cli_claude.go` | `claude -p --output-format json [--dangerously-skip-permissions] [--model <m>] [--effort <e>]`（Prompt 经 `stdin` 管道传入并关闭 EOF） | `--session-id <id>`（若传 `effort` 且非 `auto`/`off`，同样透传 `--effort <e>`） | 独立解析 `result`（提取正文与 `session_id` 并处理 `is_error`），不与 `codex`/`pi`/`omp` 共享启发式解析分支 |
+
+#### 4.2.2 S1 `ACPDriver` 受控执行面试点（JSON-RPC 2.0 over stdio）
+
+为在不破坏既有 5 家 CLI 适配器的前提下验证标准 Agent Client Protocol（ACP）接入路径，节点守护端在 `runner.Driver` 接缝下提供 `ACPDriver` 受控执行面试点（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.4.3）：
+
+1. **启用与能力申报**：在 `node.json` 中为对应 Agent 配置 `"protocol": "acp"`、`command` 与可选 `args`；`ACPDriver.Probe` 通过临时拉起目标二进制执行 JSON-RPC `initialize` 握手探测可用性与元信息（受 `4s` 超时与进程组强杀约束），并在 `node.hello` 中上报 `capabilities.agents.<agent>.protocol = "acp"`。
+2. **JSON-RPC 2.0 over stdio 执行流**：`ACPDriver.Execute` 拉起配置的子进程，通过换行分隔的 JSON-RPC 2.0 帧在 `stdin` / `stdout` 上完成 `initialize` -> `session/new`（或携带既有 `native_session_id` 时调用 `session/load`）-> `session/prompt`；将流式 `session/update` 通知映射为标准 `status` / `tool_use` / `turn_end` 事件与助手正文输出；收到 `hub.abort` 或达到 `timeout_sec` 时先发送 `session/cancel` 通知，随后沿统一进程组/Job Object 终止链路清理子进程树。
+3. **共享安全与状态机不变量**：`ACPDriver` 与 `CLIDriver` 复用同一套 `BuildSanitizedEnv`（剥离 `AHUB_TOKEN`，注入 `AHUB_RUN_ID`、`AHUB_THREAD_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH`）、`AHUB_RESULT_FILE` `0700` 临时产物沙箱与 `defer os.RemoveAll` 清理、跨平台防孤儿强杀、本地 `workdir` 互斥锁以及云端 8 态 `RunRecord` 生命周期。
+4. **明确不改动边界**：S1 试点仅覆盖 `ahub node serve` 受控执行面，**绝不改动 `ahub native-emit` 本地旁路 Hook 机制**，亦不强制将既有 5 家 CLI Agent 迁移至 ACP。
 
 #### `agy` 项目归属解析规则
 
@@ -190,8 +225,11 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
    - 拉起子进程时构建干净环境变量列表，仅保留最小运行时集合（`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LC_ALL`、`TMPDIR`、`TERM`、`SSH_AUTH_SOCK`、`XDG_*`）。
    - **严禁**将节点自身的 `AHUB_TOKEN` 透传给子进程；若本机允许子 Agent 发起跨机委派，须在配置文件显式配置低权限 `client` Scope 的 `delegation_token` 写入子进程 `AHUB_TOKEN`。
    - 强制注入：`AHUB_RUN_ID`、`AHUB_THREAD_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH`（子进程调 `ahub run` 时自动携带，供云端拦截递归）。
-   - **结构化产物临时通道（`AHUB_RESULT_FILE`）**：拉起每个受控子进程前，守护端创建独立 `0700` 权限临时目录（`os.MkdirTemp("", "ahub-result-*")`）并生成路径 `filepath.Join(dir, "result.json")`（不预先创建空文件），将 `AHUB_RESULT_FILE=<path>` 注入子进程环境变量（仍剥离 `AHUB_TOKEN`），并注册 `defer os.RemoveAll(dir)` 确保无论正常退出、非零退出、超时还是收到 `hub.abort`（`SIGTERM`/`SIGKILL`）均彻底清理临时目录与文件。当且仅当子进程拟结算为 `status == "done"` 时检查该路径：若文件存在且大小 `> 65536` 字节（`64 KB`）或内容非合法 JSON，则向 `POST /api/v1/runs/:id/complete` 上报 `result_error`；若文件存在且合法，解析后随 `result` 字段上报；若文件不存在，则同时省略 `result` 与 `result_error`，交由控制面依据 `result_schema_json` 是否存在决定放行或标记 `RESULT_SCHEMA_MISMATCH`。
-4. **独立进程组强杀**：Unix 平台设置 `SysProcAttr{Setpgid: true}`。收到 `hub.abort` 或超时时，向 `-pgid` 发送 `SIGTERM`，等待 `5 秒` 后未退出则向 `-pgid` 发送 `SIGKILL`，防止孤儿进程残留持锁。
+   - **结构化产物临时通道（`AHUB_RESULT_FILE`）与启动期孤儿清理**：拉起每个受控子进程前，守护端创建独立 `0700` 权限临时目录（`os.MkdirTemp("", "ahub-result-*")`）并生成路径 `filepath.Join(dir, "result.json")`（不预先创建空文件），将 `AHUB_RESULT_FILE=<path>` 注入子进程环境变量（仍剥离 `AHUB_TOKEN`），并注册 `defer os.RemoveAll(dir)` 确保无论正常退出、非零退出、超时还是收到 `hub.abort`（`SIGTERM`/`SIGKILL`）均彻底清理临时目录与文件。同时，`ahub node serve` 启动阶段主动扫描 `os.TempDir()`，清理此前守护进程异常崩溃或宿主机断电遗留的孤儿 `ahub-result-*` 临时目录，防止历史产物残盘。当且仅当子进程拟结算为 `status == "done"` 时检查该路径：若文件存在且大小 `> 65536` 字节（`64 KB`）或内容非合法 JSON，则向 `POST /api/v1/runs/:id/complete` 上报 `result_error`；若文件存在且合法，解析后随 `result` 字段上报；若文件不存在，则同时省略 `result` 与 `result_error`，交由控制面依据 `result_schema_json` 是否存在决定放行或标记 `RESULT_SCHEMA_MISMATCH`。
+4. **独立进程组强杀与跨平台防孤儿加固**（全部仅使用 Go 标准库 `syscall`，不新增 `go.mod` 外部依赖）：
+   - **Unix（macOS / Linux）**：设置 `SysProcAttr{Setpgid: true}`。收到 `hub.abort` 或超时时，向 `-pgid` 发送 `SIGTERM`，等待 `5 秒` 后未退出则向 `-pgid` 发送 `SIGKILL`，防止孙进程残留持锁。
+   - **Linux 条件编译防孤儿（`Pdeathsig`）**：在 `//go:build linux` 路径额外设置 `SysProcAttr{Pdeathsig: syscall.SIGKILL}`，确保 `ahub node serve` 异常崩溃或被 `SIGKILL` 终止时内核自动清理直系子进程。
+   - **Windows Job Object 防孤儿**：在 `//go:build windows` 路径通过标准库 `syscall` 调用 Win32 Job Object API（`CreateJobObjectW`、`SetInformationJobObject` 配置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、`AssignProcessToJobObject`）将每个 Agent 子进程及其衍生进程树绑定至独立 Job Object，在收到 `hub.abort`、任务超时或守护进程退出关闭句柄时一次性终止整棵进程树。
 5. **系统托管、TCC 持久化与升级后自动平滑重载（`ahub node service install` / `ahub update`）**：
    - **macOS 固定签名壳 `AhubDaemon.app`**：首次执行 `ahub node service install` 时在 `~/Applications/AhubDaemon.app` 生成轻量静态可执行壳并执行一次 ad-hoc `codesign --identifier win.bobocai.ahub.daemon --force --deep --sign -`（默认幂等冻结，不再于日常 `ahub update` 时覆写 `.app` 主二进制与 `CDHash`，除非显式传入 `--recreate-app`）。`LaunchAgent` `~/Library/LaunchAgents/win.bobocai.ahub.node.plist` 通过 `<bin_in_app> node shim --bin <~/.local/bin/ahub> --config <node.json>` 启动守护进程，使系统只需对 `AhubDaemon.app` 授予一次「完全磁盘访问权限」，后续 `ahub update` 替换 `~/.local/bin/ahub` 时外置盘 TCC 授权持续有效。
    - **升级后优雅排空重载（`SIGHUP` / `node.reload` 哨兵 + Exit Code `42`）**：`ahub node serve` 写明自身 PID 到 `~/.config/ahub/node.pid`（支持 Unix `SIGHUP` 与跨平台 `<config_dir>/node.reload` 哨兵文件）；收到排空信号后立即停止接收新任务，等待当前活跃子进程与已托管审批完成并回传云端终态后，优雅关闭 WebSocket 并以退出码 `42`（`ExitReload`）退出；外层 `ahub node shim` 捕获退出码 `42` 后在 `200ms` 后立即重新拉起磁盘上的新版本 `<bin> node serve`（macOS 原生 `spawn` 继承 `AhubDaemon.app` 进程树与 TCC 权限；若为直连 `LaunchAgent`/`systemd` 则回退由服务管理器按退出重启或 `launchctl kickstart -k` / `systemctl --user restart`）。
@@ -201,7 +239,7 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
 
 ### 4.4 本地 Agent 原生 Hook 适配矩阵与隐私边界（`ahub native-emit`）
 
-`ahub native-emit` 严格采用官方 Hook / 扩展事件推送机制及显式长耗时阶段里程碑（`event_kind` 支持 `interaction_needed`、`turn_summary` 与 `progress`，其中 `progress` 通过 `--from-hook cli` 或省略 `--from-hook` 并传入 `--kind progress --session-id <sid> --dir "$PWD" --title <text> --summary -` 触发），**默认关闭（`native_notify.enabled: false`）**，**严禁接入 `PreToolUse` / `PostToolUse` 等高频工具级钩子**，且**严禁扫描全盘会话或无关聊天/凭据文件**：
+`ahub native-emit` 严格采用官方 Hook / 扩展事件推送机制及显式长耗时阶段里程碑（`event_kind` 支持 `interaction_needed`、`turn_summary` 与 `progress`，其中 `progress` 通过 `--from-hook cli` 或省略 `--from-hook` 并传入 `--kind progress --session-id <sid> --dir "$PWD" --title <text> --summary -` 触发；`--agent` 接受任意符合 `^[a-z0-9][a-z0-9_-]{0,31}$` 的动态 Agent 标识符），**默认关闭（`native_notify.enabled: false`）**，**严禁接入 `PreToolUse` / `PostToolUse` 等高频工具级钩子**，且**严禁扫描全盘会话或无关聊天/凭据文件**；S1 `ACPDriver` 试点**不改动**本节旁路 Hook 协议：
 
 | Agent | 官方接入方式 | 已覆盖事件 | 未覆盖 / 已知限制 |
 | --- | --- | --- | --- |
@@ -218,66 +256,13 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
 2. **目录白名单回退与先校验后读盘**：`native_notify.allowed_roots` 为空时默认回退复用 `node.json` 的 `project_roots`（两者均为空时 Fail-Closed 跳过）；**必须在工作区白名单校验通过之后**才允许打开读取 `agy` 的 `transcriptPath`，禁止对未授权路径触发磁盘读取。支持可选 `native_notify.events` 在节点出网前过滤 `event_kind`（留空则不过滤）。
 3. **大体积 Transcript 流式读取与子代理拦截**：扫描 `agy` 的 `transcriptPath` 时采用流式 `bufio.Reader` 逐行读取并跳过超过 `4 MB` 的超长非目标行，精准拦截无人工输入且由父代理消息拉起的子代理会话（避免 `/teamwork` 等编排器派生数十子代理逐一刷屏）。
 4. **无单调轮次 ID Hook 的幂等键**：对于缺乏原生单调轮次 ID 的 Hook（如 `claude` `Notification` 重复审批通知，或未传有效/唯一 `executionId` 的 `agy` `Stop`），在未显式指定 `--event-id` 时将 `executionId`、Transcript 末尾 `step_index`/行号或短时间粒度桶纳入 `event_id` 哈希维度，避免同会话重复审批、跨回合同 `executionNum` 碰撞或第 2 轮起总结通知被 `(node_id, event_id)` 去重静默丢弃。
-5. **出站前脱敏、长度有界与多渠道扇出**：上报前在节点本地对 `title`（上限 `200` 字符）与 `summary`（上限 `4000` 字符）执行 `redact.Text` 脱敏；云端 `POST /api/v1/nodes/:id/native-events` 执行二次脱敏落库后，在 `notification_deliveries` 按节点默认 Bot Webhook 与匹配的 `web_push_subscriptions` 多渠道扇出并独立入队，外层 `notify_status` 聚合为 `none | queued | sent | partial | failed | skipped`。
+5. **出站前脱敏、长度有界与多渠道扇出**：上报前在节点本地对 `title`（上限 `200` 字符）与 `summary`（上限 `4000` 字符）执行 `redact.Text` 脱敏；云端 `POST /api/v1/nodes/:id/native-events` 执行二次脱敏落库后，在 `notification_deliveries` 按匹配的 `notification_routes` 规则（Bark / Discord / Bot Webhook）与 `web_push_subscriptions` 多渠道扇出并独立入队，外层 `notify_status` 聚合为 `none | queued | sent | partial | failed | skipped`。
 
-## 5. 配套 `skills/ahub/SKILL.md` 标准全文
+## 5. 配套 `SKILL.md` 单一事实源契约
 
-`ahub skill print` 将直接输出如下精简规范供任意 Agent 或外部助手加载（受 Plane 2 门禁约束，`skills/ahub/SKILL.md` 文件总字节须严格控制在 **`<= 4,500 B`**）：
+本仓库以 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 作为配套 Agent Skill 的**唯一权威事实源（Single Source of Truth）**；本节不再复制其全文，避免规格文档与内嵌 Skill 发生双写漂移（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.5.3）。
 
-```markdown
----
-name: ahub
-description: Dispatch, schedule, DAG-plan, retry, monitor, and cancel coding tasks across machines (macmini, mbp, linux-dev), and coordinate handoffs or blocking Q&A via ahub CLI.
----
-
-# ahub Cross-Machine Dispatch
-
-Use `ahub` CLI only; never hand-craft HTTP requests.
-
-## Workflow
-
-1. **Discover nodes/workspaces** (if node/agent/project unclear):
-   `ahub nodes --online --json`
-
-2. **Safety pre-check**:
-   - `AHUB_DEPTH >= 1`: finish locally; do not dispatch (`ahub run`/`plan`) unless authorized.
-   - Never put raw tokens/secrets in prompts or board posts.
-
-3. **Dispatch, schedule, plan, or retry** (pass `-` via stdin to avoid quoting):
-   - New thread:
-     `ahub run -n <node> -d <project_or_path> -a <agent> [-m <model@effort>] [--wait 45s] --json - <<'EOF'`
-   - Continue thread (keeps native session):
-     `ahub run --thread <thr_id> [--wait 45s] --json - <<'EOF'`
-   - Chain/schedule/labels/schema/handoff (`--after` repeatable/CSV; `--in 1m..7d`; `--topic` auto-posts `handoff`; `--as` profile; `--label k=v` <=16, no `ahub.*`; `--result-schema <json|@file|->` <=16KB, never `-` for both schema & prompt; `waiting` exits `0` unless `--wait`):
-     `ahub run -n <node> -d <proj> -a <agent> [--after <run_id>] [--in 5m] [--topic <top_id>] [--as <profile>] [--label k=v] [--result-schema @schema.json] --json -`
-   - DAG (`<=20` nodes, `<=60` edges) & retry (terminal run immutable; rebinds `waiting` deps):
-     `ahub plan --file - [--topic <top_id>] [--as <profile>] [--idempotency-key <k>] --json < plan.json`
-     `ahub retry <failed_or_cancelled_run_id> [--model <m@e>] [--effort <e>] [--timeout <dur>] [--as <profile>] [--json]`
-   - Inspect: `ahub runs [--status waiting] [--plan <pln_id>] [--topic <top_id>] [--label k=v] [--json]`; `ahub result <run_id> [--data] [--full] [--json]`; `ahub cancel <run_id> [--cascade] [--json]`.
-   - If `AHUB_RESULT_FILE` is set in env, write valid JSON (`<=64KB`) to it before exit.
-   - Use `--notify grok` if callback available. Show masked prompt + `run_id`/`thread_id` on dispatch; never call `ahub result` post-run for raw `prompt`.
-
-4. **Outcomes by exit code**:
-   - `0` (`done` or `waiting` w/o `--wait`): Read `summary`/`output_preview` (`ahub result <id> --data --json` for `result`; `--full --json` only if needed).
-   - `0` (`running` + `webhook_armed: true`): Share `run_id`/`thread_id` & masked prompt; stop until callback (no polling).
-   - `24` (timeout): Run `ahub wait <run_id> --timeout 15m --json` over WS (no `sleep`/polling).
-   - `20` (`needs_approval`): Surface `remote_control_url` immediately; never retry with `--no-sandbox`.
-   - `64` (`WORKDIR_AMBIGUOUS`/`DEPENDENCY_CYCLE_DETECTED`/`INVALID_STATE_TRANSITION`): Use `error.details.candidates`, fix cycle, or check state.
-   - `10` (`failed`/`cancelled`): Check `error_code`/`error_message` (on `RESULT_SCHEMA_MISMATCH`, read preserved `output_md` via `--full --json`); `ahub retry` to resume DAG.
-   - `75`: Transient network/5xx/draining; safe to retry.
-   - `78`: Check `error.code`/`error.message`; never retry `DEPTH_LIMIT_EXCEEDED`, `DELEGATION_CYCLE_DETECTED`, or `FORBIDDEN_SCOPE`.
-
-5. **Report & redact**:
-   - Report `thread_id`/`run_id` & `summary` (or `remote_control_url`). Mask tokens, passwords, keys, and webhook secrets.
-
-6. **Native activity & progress** (no `workdir` lock):
-   - `admin` inspect (`client` exits `78`): `ahub activity [--node <n>] [--agent <a>] [--kind interaction_needed|turn_summary|progress] [--unacked] [--limit 20] [--json]`
-   - Milestone (never mount `PostToolUse`; non-urgent coalesces 60s quiet + 300s cooldown): `ahub native-emit --agent <a> --kind progress --session-id <sid> --dir "$PWD" --title "<t>" --summary -`
-
-7. **Board (`ahub board`)**:
-   - Caller creds (`--token`/`AHUB_TOKEN`/`credentials`) only, never `node.json` (`ahub_nod_*`). Non-`admin` posts are untrusted; no secrets.
-   - `ahub board post <ch> [--ref <r>] --kind handoff|note|artifact [--status <s>] [--as <p>] [--node <n>] [--data <json>] --json -` (no push)
-   - `ahub board read [<ch>] [--ref <r>|--topic <id>] [--after <c>] [--limit 20] [--json]`
-   - `ahub board ask <ch> [--ref <r>] [--as <p>] [--node <n>] [--option <o>] [--wait 30m] --json -` (pushes `admin`, blocks topic; exit `24` keeps `open`—never cancel/re-ask; resume: `ahub board wait <ch> --topic <id> --after <c> --json`)
-   - Follow `error.next[]`.
-```
+- **编译内嵌与分发入口**：[skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 在 Go 编译期通过 `go:embed` 静态内嵌至 `ahub` 单二进制，并由控制面与 CLI 同步对外分发：
+  - 本地终端与 Agent 安装：`ahub skill print`（输出原文）或 `ahub skill install [--dir <path>]`（默认写入 `~/.agents/skills/ahub/SKILL.md`）；
+  - 云端公开获取：`GET /skill/SKILL.md`（`text/markdown; charset=utf-8`）。
+- **体积与编排税硬门禁**：受 Plane 2 编排 Token 开销契约约束（见 [07-eval-framework.md](07-eval-framework.md) §3.4），[skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 文件总字节数须严格控制在 **`<= 4,500 B`**。任何新增或修改 CLI 子命令、参数或退出码语义的变更，须直接更新 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 并复核体积上限，不得在本节维护第二份副本。
