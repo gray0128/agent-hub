@@ -1,7 +1,10 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -308,6 +311,127 @@ func redactNamedString(key, val string) string {
 		return "[REDACTED]"
 	}
 	return redacted
+}
+
+// RawJSON recursively redacts string values and sensitive object keys in raw JSON
+// while preserving JSON structure, key order, exact numeric tokens, booleans, and nulls.
+func RawJSON(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var buf bytes.Buffer
+	if err := redactJSONValue(dec, &buf, ""); err != nil {
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil
+	}
+	return json.RawMessage(buf.Bytes())
+}
+
+func writeJSONString(buf *bytes.Buffer, s string) error {
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return err
+	}
+	b := tmp.Bytes()
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	buf.Write(b)
+	return nil
+}
+
+func redactJSONValue(dec *json.Decoder, buf *bytes.Buffer, keyName string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	return redactJSONToken(dec, buf, tok, keyName)
+}
+
+func redactJSONToken(dec *json.Decoder, buf *bytes.Buffer, tok json.Token, keyName string) error {
+	switch v := tok.(type) {
+	case json.Delim:
+		switch v {
+		case '{':
+			buf.WriteByte('{')
+			first := true
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return errors.New("expected object key string")
+				}
+				if !first {
+					buf.WriteByte(',')
+				}
+				first = false
+				if err := writeJSONString(buf, key); err != nil {
+					return err
+				}
+				buf.WriteByte(':')
+				if err := redactJSONValue(dec, buf, key); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim('}') {
+				return errors.New("expected '}'")
+			}
+			buf.WriteByte('}')
+			return nil
+		case '[':
+			buf.WriteByte('[')
+			first := true
+			for dec.More() {
+				if !first {
+					buf.WriteByte(',')
+				}
+				first = false
+				if err := redactJSONValue(dec, buf, ""); err != nil {
+					return err
+				}
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim(']') {
+				return errors.New("expected ']'")
+			}
+			buf.WriteByte(']')
+			return nil
+		default:
+			return errors.New("unexpected json delimiter")
+		}
+	case string:
+		val := Text(v)
+		if keyName != "" {
+			val = redactNamedString(keyName, v)
+		}
+		return writeJSONString(buf, val)
+	case json.Number:
+		buf.WriteString(v.String())
+		return nil
+	case bool:
+		if v {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case nil:
+		buf.WriteString("null")
+		return nil
+	default:
+		return errors.New("unexpected json token")
+	}
 }
 
 // TruncateUTF8 bounds s to at most maxBytes on a valid UTF-8 rune boundary.

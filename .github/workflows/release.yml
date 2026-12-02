@@ -16,6 +16,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run fast evaluation & invariant gate
+        run: make eval-fast
+      - name: Run unit & property tests
+        run: make test-unit
       - name: Cross-compile static binaries
         run: make build-cross VERSION="${GITHUB_REF_NAME}"
       - name: Generate SHA-256 manifest (version.json)

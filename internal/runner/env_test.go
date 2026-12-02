@@ -79,3 +79,48 @@ func TestBuildSanitizedEnvStripsSecretsAndInjectsLineage(t *testing.T) {
 		t.Fatalf("expected ephemeral delegation token, URL, and AHUB_RESULT_FILE, got %+v", kv2)
 	}
 }
+
+func TestBuildBaseSanitizedEnvCaseInsensitiveAndClaudeConfigDir(t *testing.T) {
+	t.Setenv("Path", `C:\Windows\System32`)
+	t.Setenv("SystemRoot", `C:\Windows`)
+	t.Setenv("ComSpec", `C:\Windows\System32\cmd.exe`)
+	t.Setenv("CLAUDE_CONFIG_DIR", "/tmp/custom-claude-dir")
+	t.Setenv("xdg_cache_home", "/tmp/xdg-cache")
+	t.Setenv("ahub_token", "ahub_nod_lowercase_secret")
+	t.Setenv("Ahub_Result_File", "/tmp/mixed-case-result.json")
+
+	env := BuildBaseSanitizedEnv()
+	exact := make(map[string]string, len(env))
+	lower := make(map[string]string, len(env))
+	for _, entry := range env {
+		idx := strings.IndexByte(entry, '=')
+		if idx <= 0 {
+			continue
+		}
+		k, v := entry[:idx], entry[idx+1:]
+		exact[k] = v
+		lower[strings.ToLower(k)] = v
+	}
+
+	if exact["Path"] != `C:\Windows\System32` {
+		t.Fatalf("expected mixed-case Path preserved with original key casing, got exact=%q (lower=%q)", exact["Path"], lower["path"])
+	}
+	if exact["SystemRoot"] != `C:\Windows` {
+		t.Fatalf("expected mixed-case SystemRoot preserved with original key casing, got %q", exact["SystemRoot"])
+	}
+	if exact["ComSpec"] != `C:\Windows\System32\cmd.exe` {
+		t.Fatalf("expected mixed-case ComSpec preserved with original key casing, got %q", exact["ComSpec"])
+	}
+	if exact["CLAUDE_CONFIG_DIR"] != "/tmp/custom-claude-dir" {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR preserved, got %q", exact["CLAUDE_CONFIG_DIR"])
+	}
+	if exact["xdg_cache_home"] != "/tmp/xdg-cache" {
+		t.Fatalf("expected case-insensitive XDG_* prefix preserved, got %q", exact["xdg_cache_home"])
+	}
+	if _, leaked := lower["ahub_token"]; leaked {
+		t.Fatalf("expected ahub_token stripped case-insensitively")
+	}
+	if _, leaked := lower["ahub_result_file"]; leaked {
+		t.Fatalf("expected Ahub_Result_File stripped case-insensitively")
+	}
+}

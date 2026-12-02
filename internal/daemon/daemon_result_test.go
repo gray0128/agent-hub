@@ -16,6 +16,7 @@ import (
 
 	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
+	"github.com/gray0128/agent-hub/internal/runner"
 )
 
 func TestDaemonCompletePayloadStructuredResult(t *testing.T) {
@@ -190,5 +191,93 @@ exit 1`,
 				t.Fatalf("expected temp dir cleaned up after daemon run")
 			}
 		})
+	}
+}
+
+func TestDaemonRedactsStructuredResultBeforeSubmission(t *testing.T) {
+	const (
+		secOpenAI = "sk-proj-STRUCTSECRET12345678"
+		secAhub   = "ahub_adm_STRUCTTOKEN99999"
+		secRawKey = "raw_secret_value_abc"
+		secURLPw  = "pass999"
+		secQuery  = "qsec_12345"
+	)
+
+	var receivedBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/complete") {
+			http.NotFound(w, r)
+			return
+		}
+		var err error
+		receivedBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":  true,
+			"run": api.RunRecord{ID: "run_redact_res", Status: "done"},
+		})
+	}))
+	defer srv.Close()
+
+	d := New(&config.NodeConfig{
+		NodeID:         "macmini",
+		HubURL:         srv.URL,
+		MaxConcurrency: 1,
+	}, "ahub_nod_test", "0.3.1")
+	defer d.batcher.Close()
+
+	rawStructured := json.RawMessage(`{"summary":"ok with ` + secOpenAI + `","nested":{"api_key":"` + secRawKey + `","placeholder":"$API_KEY","items":["token ` + secAhub + `","https://user:` + secURLPw + `@example.com/hook?token=` + secQuery + `","quoted \"line\"\nnext"],"count":9007199254740993,"active":true,"empty":null}}`)
+	d.finishRun(context.Background(), "run_redact_res", "macmini:n1", runner.Result{
+		Status:           "done",
+		Summary:          "done",
+		StructuredResult: rawStructured,
+	})
+
+	if len(receivedBody) == 0 {
+		t.Fatal("expected /complete request body")
+	}
+	bodyStr := string(receivedBody)
+	for _, secret := range []string{secOpenAI, secAhub, secRawKey, secURLPw, secQuery} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("StructuredResult leaked secret %q in outbound /complete payload: %s", secret, bodyStr)
+		}
+	}
+
+	var parsed struct {
+		Result map[string]interface{} `json:"result"`
+	}
+	dec := json.NewDecoder(strings.NewReader(bodyStr))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("outbound /complete JSON corrupted: %v (%s)", err, bodyStr)
+	}
+	if got, _ := parsed.Result["summary"].(string); got != "ok with [REDACTED]" {
+		t.Fatalf("expected summary redacted, got %q", got)
+	}
+	nested := parsed.Result["nested"].(map[string]interface{})
+	if nested["api_key"] != "[REDACTED]" {
+		t.Fatalf("expected nested api_key redacted, got %v", nested["api_key"])
+	}
+	if nested["placeholder"] != "$API_KEY" {
+		t.Fatalf("expected $API_KEY placeholder preserved, got %v", nested["placeholder"])
+	}
+	if num, ok := nested["count"].(json.Number); !ok || num.String() != "9007199254740993" {
+		t.Fatalf("expected exact 64-bit number preserved, got %T %v", nested["count"], nested["count"])
+	}
+	if nested["active"] != true || nested["empty"] != nil {
+		t.Fatalf("expected bool/null preserved, got active=%v empty=%v", nested["active"], nested["empty"])
+	}
+	items := nested["items"].([]interface{})
+	if items[0] != "token ahub_adm_[REDACTED]" {
+		t.Fatalf("expected array item 0 redacted, got %q", items[0])
+	}
+	if items[1] != "https://[REDACTED]@example.com/hook?token=[REDACTED]" {
+		t.Fatalf("expected array item 1 URL redacted, got %q", items[1])
+	}
+	if items[2] != "quoted \"line\"\nnext" {
+		t.Fatalf("expected escaped quotes/newlines preserved validly, got %q", items[2])
 	}
 }

@@ -195,3 +195,21 @@ func TestMapAndValueRedactsNestedSecretsAndPreservesTypes(t *testing.T) {
 		t.Fatalf("expected __MISSING__ sentinel preserved, got %q", got)
 	}
 }
+
+func TestRawJSONPreservesStructureOrderAndRedactsSecrets(t *testing.T) {
+	in := json.RawMessage(`{"summary":"ok","count":3,"api_key":"raw_secret_val","items":["ahub_nod_secret99999",{"password":"pw1","placeholder":"$PW"}],"empty":null,"flag":false}`)
+	got := RawJSON(in)
+	want := `{"summary":"ok","count":3,"api_key":"[REDACTED]","items":["ahub_nod_[REDACTED]",{"password":"[REDACTED]","placeholder":"$PW"}],"empty":null,"flag":false}`
+	if string(got) != want {
+		t.Fatalf("RawJSON mismatch:\n got=%s\nwant=%s", string(got), want)
+	}
+	if string(RawJSON(json.RawMessage(`null`))) != "null" {
+		t.Fatalf("expected null preserved, got %q", string(RawJSON(json.RawMessage(`null`))))
+	}
+	if RawJSON(json.RawMessage(`{invalid`)) != nil {
+		t.Fatalf("expected nil on invalid JSON")
+	}
+	if RawJSON(json.RawMessage(`{"a":1} {"b":2}`)) != nil {
+		t.Fatalf("expected nil on trailing JSON token")
+	}
+}

@@ -9,33 +9,43 @@ import (
 )
 
 var envAllowlist = map[string]bool{
-	"PATH":          true,
-	"HOME":          true,
-	"USER":          true,
-	"LOGNAME":       true,
-	"SHELL":         true,
-	"LANG":          true,
-	"LC_ALL":        true,
-	"TMPDIR":        true,
-	"TERM":          true,
-	"SSH_AUTH_SOCK": true,
-	"CODEX_HOME":    true,
-	"USERPROFILE":   true,
-	"APPDATA":       true,
-	"LOCALAPPDATA":  true,
-	"SYSTEMROOT":    true,
+	"PATH":              true,
+	"HOME":              true,
+	"USER":              true,
+	"LOGNAME":           true,
+	"SHELL":             true,
+	"LANG":              true,
+	"LC_ALL":            true,
+	"TMPDIR":            true,
+	"TEMP":              true,
+	"TMP":               true,
+	"TERM":              true,
+	"SSH_AUTH_SOCK":     true,
+	"CODEX_HOME":        true,
+	"CLAUDE_CONFIG_DIR": true,
+	"USERPROFILE":       true,
+	"APPDATA":           true,
+	"LOCALAPPDATA":      true,
+	"SYSTEMROOT":        true,
+	"COMSPEC":           true,
+	"PATHEXT":           true,
 }
 
 // BuildBaseSanitizedEnv keeps minimal runtime variables and strips AHUB_TOKEN and secrets.
+// Key matching is case-insensitive while preserving original key casing (required on Windows for Path, SystemRoot, ComSpec).
 func BuildBaseSanitizedEnv() []string {
+	return buildBaseSanitizedEnvFrom(os.Environ())
+}
+
+func buildBaseSanitizedEnvFrom(environ []string) []string {
 	out := make([]string, 0, 24)
-	for _, entry := range os.Environ() {
+	for _, entry := range environ {
 		idx := strings.IndexByte(entry, '=')
 		if idx <= 0 {
 			continue
 		}
-		key := entry[:idx]
-		if envAllowlist[key] || strings.HasPrefix(key, "XDG_") {
+		upperKey := strings.ToUpper(entry[:idx])
+		if envAllowlist[upperKey] || strings.HasPrefix(upperKey, "XDG_") {
 			out = append(out, entry)
 		}
 	}

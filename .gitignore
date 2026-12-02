@@ -9,3 +9,4 @@ decisions.tsv
 evals/artifacts/
 coverage/
 .DS_Store
+*.tsbuildinfo

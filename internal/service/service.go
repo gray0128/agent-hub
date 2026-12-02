@@ -75,12 +75,48 @@ func ServiceFilePathForOS(goos, homeDir, targetDir string) (string, error) {
 	}
 }
 
+const windowsShimGracefulTimeout = 5 * time.Second
+
 func nextBackoff(cur time.Duration) time.Duration {
 	cur *= 2
 	if cur > 15*time.Second {
 		return 15 * time.Second
 	}
 	return cur
+}
+
+// stopChildWithGrace requests a graceful stop, waits up to grace for waitCh to complete,
+// and only invokes forceKill if the child is still alive after the grace window.
+func stopChildWithGrace(
+	waitCh <-chan error,
+	grace time.Duration,
+	killWait time.Duration,
+	requestGraceful func(),
+	forceKill func(),
+) (waitErr error, forced bool) {
+	if requestGraceful != nil {
+		requestGraceful()
+	}
+	if grace > 0 {
+		timer := time.NewTimer(grace)
+		select {
+		case waitErr = <-waitCh:
+			timer.Stop()
+			return waitErr, false
+		case <-timer.C:
+		}
+	}
+	if forceKill != nil {
+		forceKill()
+	}
+	if killWait <= 0 {
+		killWait = 2 * time.Second
+	}
+	select {
+	case waitErr = <-waitCh:
+	case <-time.After(killWait):
+	}
+	return waitErr, true
 }
 
 // RenderWindowsRunnerScript returns the Windows batch wrapper that launches ahub-shim.exe.

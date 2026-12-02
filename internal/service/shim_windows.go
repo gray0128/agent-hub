@@ -9,11 +9,28 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gray0128/agent-hub/internal/config"
 	"github.com/gray0128/agent-hub/internal/daemon"
 )
+
+var (
+	kernel32DLL             = syscall.NewLazyDLL("kernel32.dll")
+	procGenerateConsoleCtrl = kernel32DLL.NewProc("GenerateConsoleCtrlEvent")
+)
+
+func sendWindowsCtrlBreak(pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	r1, _, err := procGenerateConsoleCtrl.Call(syscall.CTRL_BREAK_EVENT, uintptr(pid))
+	if r1 == 0 {
+		return err
+	}
+	return nil
+}
 
 // RunShim supervises `<binPath> node serve` on Windows and restarts immediately on ExitReload (42).
 func RunShim(binPath, cfgPath string) int {
@@ -41,6 +58,9 @@ func RunShim(binPath, cfgPath string) int {
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+		}
 
 		startedAt := time.Now()
 		if err := cmd.Start(); err != nil {
@@ -67,14 +87,22 @@ func RunShim(binPath, cfgPath string) int {
 				goto childExited
 			case <-sigCh:
 				stopping = true
-				_ = daemon.WriteReloadSentinel(cfgPath)
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-				select {
-				case waitErr = <-waitCh:
-				case <-time.After(5 * time.Second):
-				}
+				waitErr, _ = stopChildWithGrace(
+					waitCh,
+					windowsShimGracefulTimeout,
+					2*time.Second,
+					func() {
+						_ = daemon.WriteReloadSentinel(cfgPath)
+						if cmd.Process != nil && cmd.Process.Pid > 0 {
+							_ = sendWindowsCtrlBreak(cmd.Process.Pid)
+						}
+					},
+					func() {
+						if cmd.Process != nil {
+							_ = cmd.Process.Kill()
+						}
+					},
+				)
 				goto childExited
 			}
 		}
