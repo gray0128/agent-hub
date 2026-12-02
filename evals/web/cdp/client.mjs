@@ -51,12 +51,28 @@ export class CDPClient {
     await this.send("Page.enable");
     await this.send("Runtime.enable");
     await this.send("DOM.enable");
+    await this.send("Performance.enable");
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15000) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP timeout (${timeoutMs}ms) on ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
       this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
@@ -75,19 +91,49 @@ export class CDPClient {
     return res.result?.value;
   }
 
-  async getCenter(selector) {
-    const box = await this.evalJS(`
-      (() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return null;
-        el.scrollIntoView({ block: "center", inline: "nearest" });
-        const r = el.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return null;
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      })()
-    `);
-    if (!box) throw new Error(`Element not clickable or invisible: ${selector}`);
-    return box;
+  async nextFrame() {
+    try {
+      await this.send(
+        "Runtime.evaluate",
+        {
+          expression:
+            "new Promise((r) => { let done = false; const fin = () => { if (!done) { done = true; r(true); } }; setTimeout(fin, 35); requestAnimationFrame(() => requestAnimationFrame(fin)); })",
+          awaitPromise: true,
+          returnByValue: true
+        },
+        400
+      );
+    } catch {
+      await sleep(25);
+    }
+  }
+
+  async getJsHeapUsedBytes() {
+    await this.send("HeapProfiler.enable", {}, 2000).catch(() => {});
+    await this.send("HeapProfiler.collectGarbage", {}, 3000).catch(() => {});
+    await this.nextFrame();
+    const res = await this.send("Performance.getMetrics", {}, 3000);
+    const metric = (res?.metrics ?? []).find((m) => m.name === "JSHeapUsedSize");
+    return typeof metric?.value === "number" ? metric.value : 0;
+  }
+
+  async getCenter(selector, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const box = await this.evalJS(`
+        (() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return null;
+          el.scrollIntoView({ block: "center", inline: "nearest" });
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return null;
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()
+      `);
+      if (box) return box;
+      await sleep(30);
+    }
+    throw new Error(`Element not clickable or invisible: ${selector}`);
   }
 
   async clickSelector(selector) {
@@ -113,6 +159,7 @@ export class CDPClient {
       button: "left",
       clickCount: 1
     });
+    await this.nextFrame();
   }
 
   async dragBetween(fromSelector, toSelector) {
@@ -157,14 +204,14 @@ export class CDPClient {
     await this.clickSelector(selector);
     await this.evalJS(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
     await this.send("Input.insertText", { text });
-    await sleep(100);
+    await this.nextFrame();
   }
 
   async typeAndPressEnter(selector, text) {
     await this.clickSelector(selector);
     await this.evalJS(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
     await this.send("Input.insertText", { text });
-    await sleep(150);
+    await this.nextFrame();
     await this.send("Input.dispatchKeyEvent", {
       type: "keyDown",
       key: "Enter",
@@ -179,6 +226,7 @@ export class CDPClient {
       windowsVirtualKeyCode: 13,
       nativeVirtualKeyCode: 13
     });
+    await this.nextFrame();
   }
 
   async pressKey(key) {
@@ -216,7 +264,7 @@ export class CDPClient {
       windowsVirtualKeyCode: meta.vk,
       nativeVirtualKeyCode: meta.vk
     });
-    await sleep(120);
+    await this.nextFrame();
   }
 
   async setViewport(width, height, mobile = false) {
@@ -226,6 +274,7 @@ export class CDPClient {
       deviceScaleFactor: 2,
       mobile
     });
+    await this.nextFrame();
   }
 
   async screenshot(outPath) {
@@ -242,17 +291,23 @@ export class CDPClient {
   }
 }
 
-export async function clickDomMatch(cdp, finderFnSource, label) {
-  const box = await cdp.evalJS(`
-    (() => {
-      const el = (${finderFnSource})();
-      if (!(el instanceof HTMLElement)) return null;
-      el.scrollIntoView({ block: "center", inline: "nearest" });
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) return null;
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()
-  `);
+export async function clickDomMatch(cdp, finderFnSource, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let box = null;
+  while (Date.now() < deadline) {
+    box = await cdp.evalJS(`
+      (() => {
+        const el = (${finderFnSource})();
+        if (!(el instanceof HTMLElement)) return null;
+        el.scrollIntoView({ block: "center", inline: "nearest" });
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return null;
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()
+    `);
+    if (box) break;
+    await sleep(30);
+  }
   if (!box) {
     throw new Error(`Element not clickable or invisible (${label})`);
   }
@@ -277,6 +332,7 @@ export async function clickDomMatch(cdp, finderFnSource, label) {
     button: "left",
     clickCount: 1
   });
+  await cdp.nextFrame();
 }
 
 export async function assertViewportContainment(cdp, label) {
@@ -322,13 +378,20 @@ export async function assertViewportContainment(cdp, label) {
 }
 
 export async function ensureWorkspaceMode(cdp, mode) {
-  const cur = await cdp.evalJS(`window.__AHUB_EVAL__?.getState()?.workspaceMode ?? null`);
-  if (cur === mode) return;
+  const ready = await cdp.evalJS(
+    `window.__AHUB_EVAL__?.getState()?.workspaceMode === ${JSON.stringify(mode)} && !document.querySelector('main > [aria-busy="true"]')`
+  );
+  if (ready) return;
   await cdp.clickSelector(`[data-testid="workspace-tab-${mode}"]`);
-  for (let i = 0; i < 25; i++) {
-    const next = await cdp.evalJS(`window.__AHUB_EVAL__?.getState()?.workspaceMode ?? null`);
-    if (next === mode) return;
-    await sleep(100);
+  for (let i = 0; i < 80; i++) {
+    const ok = await cdp.evalJS(
+      `window.__AHUB_EVAL__?.getState()?.workspaceMode === ${JSON.stringify(mode)} && !document.querySelector('main > [aria-busy="true"]')`
+    );
+    if (ok) {
+      await cdp.nextFrame();
+      return;
+    }
+    await sleep(35);
   }
   throw new Error(`Failed to switch workspaceMode to ${mode}`);
 }

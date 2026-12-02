@@ -95,6 +95,66 @@ func repoRoot(t *testing.T) string {
 	return filepath.Clean(filepath.Join(wd, "..", ".."))
 }
 
+var (
+	d1TemplateOnce sync.Once
+	d1TemplateDir  string
+	d1TemplateErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if d1TemplateDir != "" {
+		_ = os.RemoveAll(d1TemplateDir)
+	}
+	os.Exit(code)
+}
+
+func ensureD1Template(t *testing.T, root string) string {
+	t.Helper()
+	d1TemplateOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "ahub-substrate-d1-template-*")
+		if err != nil {
+			d1TemplateErr = err
+			return
+		}
+		workerDir := filepath.Join(root, "apps", "hub-worker")
+		migCmd := exec.Command("pnpm", "exec", "wrangler", "d1", "migrations", "apply", "DB", "--local", "--persist-to", dir)
+		migCmd.Dir = workerDir
+		migCmd.Env = append(os.Environ(), "CI=1")
+		if out, err := migCmd.CombinedOutput(); err != nil {
+			_ = os.RemoveAll(dir)
+			d1TemplateErr = fmt.Errorf("d1 template migration failed: %w\n%s", err, string(out))
+			return
+		}
+		d1TemplateDir = dir
+	})
+	if d1TemplateErr != nil {
+		t.Fatal(d1TemplateErr)
+	}
+	return d1TemplateDir
+}
+
+func copyDirTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, 0o600)
+	})
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -211,12 +271,10 @@ func newTestHarness(t *testing.T) *testHarness {
 	d1Dir := filepath.Join(tmpDir, "d1-persist")
 	workerDir := filepath.Join(root, "apps", "hub-worker")
 
-	// Apply D1 migration cleanly
-	migCmd := exec.Command("pnpm", "exec", "wrangler", "d1", "migrations", "apply", "DB", "--local", "--persist-to", d1Dir)
-	migCmd.Dir = workerDir
-	migCmd.Env = append(os.Environ(), "CI=1")
-	if out, err := migCmd.CombinedOutput(); err != nil {
-		t.Fatalf("d1 migration failed: %v\n%s", err, string(out))
+	// Copy pre-migrated D1 SQLite template so every test starts with a clean, isolated D1 in <2ms
+	tmplDir := ensureD1Template(t, root)
+	if err := copyDirTree(tmplDir, d1Dir); err != nil {
+		t.Fatalf("copy d1 template failed: %v", err)
 	}
 
 	port := freePort(t)
@@ -287,7 +345,7 @@ func newTestHarness(t *testing.T) *testHarness {
 
 	// Wait until HTTP server accepts /api/v1/auth/me
 	client := api.NewClient(hubURL, adminToken)
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, err := client.AuthMe(ctx)
@@ -296,9 +354,9 @@ func newTestHarness(t *testing.T) *testHarness {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("wrangler dev did not become ready within 20s: %v\nlog:\n%s", err, wranglerLog.String())
+			t.Fatalf("wrangler dev did not become ready within 30s: %v\nlog:\n%s", err, wranglerLog.String())
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(80 * time.Millisecond)
 	}
 
 	return h
@@ -498,6 +556,17 @@ func (h *testHarness) queryD1Count(sqlStmt string) int {
 	return -1
 }
 
+func (h *testHarness) expireRunLeases(runIDs ...string) {
+	h.t.Helper()
+	for _, id := range runIDs {
+		cur := strings.TrimSpace(h.execD1SQL(fmt.Sprintf("SELECT COALESCE(lease_expires_at, '') FROM runs WHERE id = '%s';", id)))
+		if cur == "" {
+			h.t.Fatalf("expireRunLeases: expected active lease_expires_at on %s, got empty", id)
+		}
+		h.execD1SQL(fmt.Sprintf("UPDATE runs SET lease_expires_at = '2020-01-01T00:00:00.000Z' WHERE id = '%s';", id))
+	}
+}
+
 func (h *testHarness) makeWorkspaceDir(name string) string {
 	h.t.Helper()
 	dir := filepath.Join(h.tmpDir, "workspaces", name)
@@ -647,6 +716,7 @@ func (h *testHarness) mustRunCLIJSON(stdin string, args ...string) api.RunRecord
 }
 
 func TestInvariantSuite(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	wsRootMac := filepath.Join(h.tmpDir, "workspaces", "mac-root")
@@ -998,9 +1068,9 @@ func TestInvariantSuite(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 
-		// SIGKILL daemon to simulate node crash, wait > 3s (LEASE_TTL_SECONDS=3), then trigger reap
+		// SIGKILL daemon to simulate node crash, backdate active lease, then trigger reap
 		h.stopDaemon(ephCmd, syscall.SIGKILL)
-		time.Sleep(3500 * time.Millisecond)
+		h.expireRunLeases(rec.ID)
 
 		req, _ := http.NewRequest(http.MethodPost, h.hubURL+"/api/v1/admin/reap-leases", nil)
 		req.Header.Set("Authorization", "Bearer "+h.adminToken)
@@ -1449,7 +1519,7 @@ func TestInvariantSuite(t *testing.T) {
 		}
 
 		h.stopDaemon(reapCmd, syscall.SIGKILL)
-		time.Sleep(3500 * time.Millisecond)
+		h.expireRunLeases(reapRun.ID)
 
 		reapReq, _ := http.NewRequest(http.MethodPost, h.hubURL+"/api/v1/admin/reap-leases", nil)
 		reapReq.Header.Set("Authorization", "Bearer "+h.adminToken)
@@ -1682,6 +1752,7 @@ func TestInvariantSuite(t *testing.T) {
 }
 
 func TestInvariant_NodeDefaultNotifyAndNativeEventsIsolation(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	wsRootMac := filepath.Join(h.tmpDir, "workspaces", "notify-mac-root")
@@ -2664,6 +2735,7 @@ type evalBoardErrorEnv struct {
 }
 
 func TestInvariant_BoardCoordinationAndQuestions(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	mustCreateTopic := func(tb testing.TB, tok, channel, title, extRef, status string) evalBoardTopic {
@@ -3521,6 +3593,7 @@ func assertActiveRunsCountConserved(t *testing.T, h *testHarness, client *api.Cl
 }
 
 func TestInvariant_I2_TerminalImmutability(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 	wsRoot := filepath.Join(h.tmpDir, "workspaces", "i2-root")
 	wsDir := h.makeWorkspaceDir(filepath.Join("i2-root", "proj-i2"))
@@ -3944,6 +4017,7 @@ func (p *wsChaosProxy) Close() {
 }
 
 func TestInvariant_I4_DisconnectZeroStarvation(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 	proxy := newWSChaosProxy(t, h.hubURL)
 
@@ -4115,6 +4189,7 @@ func TestInvariant_I4_DisconnectZeroStarvation(t *testing.T) {
 }
 
 func TestInvariant_I7_ActiveRunsCountConservation(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 	client := api.NewClient(h.hubURL, h.adminToken)
 
@@ -4286,9 +4361,9 @@ func TestInvariant_I7_ActiveRunsCountConservation(t *testing.T) {
 	waitRunStatus(approvalRun.ID, "needs_approval")
 	assertActiveRunsCountConserved(t, h, client, "i7-node", 2, "before-sigkill-running-and-approval")
 
-	// Hard kill daemon so no complete/heartbeat can fire, wait past LEASE_TTL_SECONDS=3, then trigger Cron.
+	// Hard kill daemon so no complete/heartbeat can fire, backdate active leases, then trigger Cron.
 	h.stopDaemon(mainCmd, syscall.SIGKILL)
-	time.Sleep(3500 * time.Millisecond)
+	h.expireRunLeases(runningRun.ID, approvalRun.ID)
 	h.triggerScheduled()
 
 	r1After := waitRunStatus(runningRun.ID, "failed")

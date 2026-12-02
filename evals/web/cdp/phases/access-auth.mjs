@@ -23,7 +23,7 @@ export async function runAccessAuthPhase(ctx) {
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/` });
 
   let cookieState = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     cookieState = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__?.getState();
@@ -33,7 +33,7 @@ export async function runAccessAuthPhase(ctx) {
       })()
     `);
     if (cookieState) break;
-    await sleep(250);
+    await sleep(83);
   }
   if (
     !cookieState ||

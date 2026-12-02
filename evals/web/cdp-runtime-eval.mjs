@@ -67,8 +67,9 @@ try {
 
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
   if (cli.mode === "all") {
+    const heapDeltaKB = Math.round((ctx.metrics.heapDeltaBytes ?? 0) / 1024);
     console.log(
-      `L2 CDP Runtime Eval PASSED: UI==D1 parity ok, flood ring-buffer=${ctx.metrics.floodCount}, stream CLS=${ctx.metrics.floodCls}, DnD priority_order persisted, Slice 3 labels/result ok, RFC-0002 Discord Bot card ack ok, mobile overflow=0, zero-token CF Access cookie ok, ${ctx.metrics.screenshotsWritten} screenshots written to ${ctx.screenshotDir} (${elapsedSec}s)`
+      `L2 CDP Runtime Eval PASSED: UI==D1 parity ok, flood ring-buffer=${ctx.metrics.floodCount}, stream CLS=${ctx.metrics.floodCls}, heapDelta=${heapDeltaKB}KB, DnD priority_order persisted, Slice 3 labels/result ok, RFC-0002 Discord Bot card ack ok, mobile overflow=0, zero-token CF Access cookie ok, ${ctx.metrics.screenshotsWritten} screenshots written to ${ctx.screenshotDir} (${elapsedSec}s)`
     );
   } else if (cli.mode === "smoke") {
     console.log(

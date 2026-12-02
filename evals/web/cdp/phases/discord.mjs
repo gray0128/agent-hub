@@ -188,11 +188,11 @@ export async function runDiscordPhase(ctx) {
     throw new Error(`Phase 4e KeysDialog DOM leaked Discord secrets: ${JSON.stringify(keysDomLeak)}`);
   }
   await cdpClient.clickSelector('[data-testid="keys-dialog"] button[aria-label="关闭"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   // 2) Create two Bot-transport Discord channels through「外部渠道」
   await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
   await waitUntil("external channels panel", async () => ({
     ok: await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="external-channels-panel"]'))`)
@@ -200,16 +200,16 @@ export async function runDiscordPhase(ctx) {
 
   async function createBotChannelViaUi(channelName, appId, channelId) {
     await cdpClient.clickSelector('[data-testid="channel-kind-discord"]');
-    await sleep(100);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector('[data-testid="channel-discord-transport-bot"]');
     await waitUntil("bot select mounted", async () => ({
       ok: await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="channel-discord-bot-select"]'))`)
     }));
     await cdpClient.fillInput('[data-testid="channel-name-input"]', channelName);
     await cdpClient.clickSelector('[data-testid="channel-discord-bot-select"]');
-    await sleep(150);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector(`[data-testid="channel-discord-bot-option-${appId}"]`);
-    await sleep(120);
+    await cdpClient.nextFrame();
     await cdpClient.fillInput('[data-testid="channel-discord-channel-id-input"]', channelId);
     await cdpClient.clickSelector('[data-testid="channel-submit-btn"]');
     const found = await waitUntil(`bot channel ${channelName}`, async () => {
@@ -262,13 +262,13 @@ export async function runDiscordPhase(ctx) {
     ok: await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="notify-routes-panel"]'))`)
   }));
   await cdpClient.clickSelector('[data-testid="route-node-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-project-chip-repo-alpha"]');
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="route-target-option-discord-${clientBotChannel.id}"]`);
   await waitUntil("client bot permission hint", async () => {
     const text = await cdpClient.evalJS(
@@ -277,7 +277,7 @@ export async function runDiscordPhase(ctx) {
     return { ok: text === "目标 Bot 的 Key 无权执行此类动作，卡片将只包含查看链接", text };
   });
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="route-target-option-discord-${adminBotChannel.id}"]`);
   await waitUntil("admin bot hint hidden", async () => ({
     ok: await cdpClient.evalJS(`!document.querySelector('[data-testid="route-bot-permission-hint"]')`)
@@ -301,7 +301,7 @@ export async function runDiscordPhase(ctx) {
     throw new Error(`Phase 4e bot route parity failed: ${JSON.stringify(botRoute)}`);
   }
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // 4) Matching native interaction_needed -> interactive card with an ack button on the admin Bot channel
   const cardEventRes = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
@@ -417,7 +417,7 @@ export async function runDiscordPhase(ctx) {
 
   await ensureWorkspaceMode(cdpClient, "runs");
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await waitUntil("native session item", async () => ({
     ok: await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="native-session-item-macmini:claude:sess_cdp_discord_bot"]'))`
@@ -548,7 +548,7 @@ export async function runDiscordPhase(ctx) {
     ok: await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="delete-discord-app-${adminAppId}"]'))`)
   }));
   await cdpClient.clickSelector(`[data-testid="delete-discord-app-${adminAppId}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="confirm-delete-discord-app-${adminAppId}"]`);
   await waitUntil("bot deleted notice", async () => {
     const dom = await cdpClient.evalJS(`({
@@ -558,10 +558,10 @@ export async function runDiscordPhase(ctx) {
     return { ok: dom.gone && dom.notice.includes("1 个 Discord 渠道转为失效"), ...dom };
   });
   await cdpClient.clickSelector('[data-testid="keys-dialog"] button[aria-label="关闭"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
   await waitUntil("deleted bot channel invalid", async () => {
     const dom = await cdpClient.evalJS(`({
@@ -571,10 +571,10 @@ export async function runDiscordPhase(ctx) {
     return { ok: dom.valid === "false" && dom.invalidBadge, ...dom };
   });
   await cdpClient.clickSelector(`[data-testid="delete-channel-${adminBotChannel.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="delete-channel-${clientBotChannel.id}"]`);
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await apiJson(hubUrl, adminToken, `/api/v1/discord/apps/${clientAppId}`, { method: "DELETE" });
   await apiJson(hubUrl, adminToken, `/api/v1/keys/${ownerKey.key.id}`, { method: "DELETE" });
   await apiJson(hubUrl, adminToken, `/api/v1/keys/${discordClientKey.key.id}`, { method: "DELETE" });
@@ -590,5 +590,5 @@ export async function runDiscordPhase(ctx) {
     };
   });
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 }

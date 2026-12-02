@@ -46,6 +46,10 @@ export async function createEvalEnv() {
   if (!fs.existsSync(ahubBin) || !fs.existsSync(fakeAgentBin)) {
     throw new Error("Missing bin/ahub or bin/ahub-fakeagent (run make build-go build-fakeagent)");
   }
+  const webEvalIndex = path.resolve(workerDir, "../web/dist-eval/index.html");
+  if (!fs.existsSync(webEvalIndex)) {
+    throw new Error("Missing apps/web/dist-eval/index.html (run make build-web-eval)");
+  }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ahub-cdp-eval-"));
   const children = [];
@@ -153,6 +157,8 @@ export async function createEvalEnv() {
         "wrangler",
         "dev",
         "--local",
+        "--assets",
+        "../web/dist-eval",
         "--port",
         String(hubPort),
         "--inspector-port",

@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -89,11 +91,64 @@ func maybeHandleCatalogQuery(args []string) bool {
 	return false
 }
 
+func stripFakeAgentInternalFlags(rawArgs []string) ([]string, string) {
+	planDir := strings.TrimSpace(os.Getenv("FAKEAGENT_PLAN_DIR"))
+	filtered := make([]string, 0, len(rawArgs))
+	for i := 0; i < len(rawArgs); i++ {
+		a := rawArgs[i]
+		if a == "--plan-dir" && i+1 < len(rawArgs) {
+			planDir = strings.TrimSpace(rawArgs[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--plan-dir=") {
+			planDir = strings.TrimSpace(strings.TrimPrefix(a, "--plan-dir="))
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	return filtered, planDir
+}
+
+func claimNextPlanScript(planDir string) (scriptPayload, bool) {
+	if planDir == "" {
+		return scriptPayload{}, false
+	}
+	entries, err := os.ReadDir(planDir)
+	if err != nil {
+		return scriptPayload{}, false
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		src := filepath.Join(planDir, name)
+		claimed := src + ".claimed"
+		if err := os.Rename(src, claimed); err != nil {
+			continue
+		}
+		raw, err := os.ReadFile(claimed)
+		if err != nil {
+			continue
+		}
+		var script scriptPayload
+		if err := json.Unmarshal(raw, &script); err == nil {
+			return script, true
+		}
+	}
+	return scriptPayload{}, false
+}
+
 func main() {
-	args := os.Args[1:]
+	args, planDir := stripFakeAgentInternalFlags(os.Args[1:])
 	for _, a := range args {
 		if a == "--acp" {
-			runACPServer(args)
+			runACPServer(args, planDir)
 			return
 		}
 	}
@@ -145,8 +200,17 @@ func main() {
 	}
 
 	var script scriptPayload
+	scriptedFromPrompt := false
 	if strings.HasPrefix(strings.TrimSpace(prompt), "{") {
-		_ = json.Unmarshal([]byte(prompt), &script)
+		if err := json.Unmarshal([]byte(prompt), &script); err == nil &&
+			(len(script.Directives) > 0 || script.Summary != "" || script.Response != "" || script.SessionID != "") {
+			scriptedFromPrompt = true
+		}
+	}
+	if !scriptedFromPrompt {
+		if planned, ok := claimNextPlanScript(planDir); ok {
+			script = planned
+		}
 	}
 	if script.SessionID != "" {
 		sessionID = script.SessionID
@@ -160,7 +224,7 @@ func main() {
 		"resolved_effort": "high",
 	})
 
-	if len(script.Directives) == 0 {
+	if len(script.Directives) == 0 && script.Response == "" && script.Summary == "" {
 		msg := "fakeagent completed"
 		if prompt != "" {
 			msg = fmt.Sprintf("fakeagent completed (passed_session=%s prompt_sha256=%x): %s", passedSession, sha256.Sum256([]byte(prompt)), prompt)
@@ -429,7 +493,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func runACPServer(args []string) {
+func runACPServer(args []string, planDir string) {
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--log" && i+1 < len(args) {
 			fakeLogPathOverride = args[i+1]
@@ -679,11 +743,20 @@ func runACPServer(args []string) {
 					go func(ctx context.Context, reqID json.RawMessage, sessionID, passedSess string, isResumed bool, curModel, prompt string) {
 						defer promptWG.Done()
 						var script scriptPayload
+						scriptedFromPrompt := false
 						if strings.HasPrefix(strings.TrimSpace(prompt), "{") {
-							_ = json.Unmarshal([]byte(prompt), &script)
+							if err := json.Unmarshal([]byte(prompt), &script); err == nil &&
+								(len(script.Directives) > 0 || script.Summary != "" || script.Response != "" || script.SessionID != "") {
+								scriptedFromPrompt = true
+							}
+						}
+						if !scriptedFromPrompt {
+							if planned, ok := claimNextPlanScript(planDir); ok {
+								script = planned
+							}
 						}
 
-						if len(script.Directives) == 0 {
+						if len(script.Directives) == 0 && script.Response == "" && script.Summary == "" {
 							msgText := "fakeagent acp completed"
 							if prompt != "" {
 								msgText = fmt.Sprintf(

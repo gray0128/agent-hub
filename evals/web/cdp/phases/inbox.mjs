@@ -31,11 +31,11 @@ export async function runInboxPhase(ctx) {
     })
   });
   const inboxApprovalRunId = inboxApprovalRes.run.id;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${inboxApprovalRunId}`);
     if (r.run.status === "needs_approval") break;
-    if (i === 39) throw new Error("inboxApprovalRun did not reach needs_approval in time");
-    await sleep(200);
+    if (i === 119) throw new Error("inboxApprovalRun did not reach needs_approval in time");
+    await sleep(67);
   }
 
   const inboxNativeRes = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
@@ -54,7 +54,7 @@ export async function runInboxPhase(ctx) {
   const inboxNativeEvtId = inboxNativeRes.event.id;
 
   let badge3Ready = false;
-  for (let i = 0; i < 35; i++) {
+  for (let i = 0; i < 105; i++) {
     const badgeVal = await cdpClient.evalJS(
       `document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`
     );
@@ -62,7 +62,7 @@ export async function runInboxPhase(ctx) {
       badge3Ready = true;
       break;
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (!badge3Ready) {
     throw new Error("Expected [data-testid='inbox-open-badge'] to reach 3 across board+run+native");
@@ -73,7 +73,7 @@ export async function runInboxPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const inboxPresence = await cdpClient.evalJS(`({
     mode: window.__AHUB_EVAL__.getState().workspaceMode,
     hasPane: Boolean(document.querySelector('[data-testid="pending-inbox"]')),
@@ -93,7 +93,7 @@ export async function runInboxPhase(ctx) {
 
   // 0) T6f regression: switching inbox-filter-* on desktop updates both list & inbox-detail-pane cleanly
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${boardQ1.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   const beforeFilterCheck = await cdpClient.evalJS(`({
     hasOptionBtn: Boolean(document.querySelector('[data-testid="inbox-question-option-0"]')),
     detailText: document.querySelector('[data-testid="inbox-detail-pane"]')?.textContent ?? "",
@@ -110,7 +110,7 @@ export async function runInboxPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inbox-filter-runs"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const runsFilterCheck = await cdpClient.evalJS(`({
     listItems: Array.from(document.querySelectorAll('[data-testid^="inbox-item-"]')).map((el) => el.getAttribute('data-testid')),
     hasResolveBtn: Boolean(document.querySelector('[data-testid="inbox-resolve-run-btn"]')),
@@ -129,7 +129,7 @@ export async function runInboxPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inbox-filter-native"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const nativeFilterCheck = await cdpClient.evalJS(`({
     listItems: Array.from(document.querySelectorAll('[data-testid^="inbox-item-"]')).map((el) => el.getAttribute('data-testid')),
     hasAckBtn: Boolean(document.querySelector('[data-testid="inbox-ack-native-btn"]')),
@@ -150,7 +150,7 @@ export async function runInboxPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inbox-filter-board"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const boardFilterCheck = await cdpClient.evalJS(`({
     listItems: Array.from(document.querySelectorAll('[data-testid^="inbox-item-"]')).map((el) => el.getAttribute('data-testid')),
     hasOptionBtn: Boolean(document.querySelector('[data-testid="inbox-question-option-0"]')),
@@ -168,17 +168,17 @@ export async function runInboxPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inbox-filter-all"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // 1) Answer Board question via instant-submit option button inside Inbox -> badge 3 -> 2, Topic 1 restored to todo
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${boardQ1.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inbox-question-option-0"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const b = await cdpClient.evalJS(`document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`);
     if (b === "2") break;
-    if (i === 29) throw new Error(`Expected inbox badge 3->2 after answering board question, got ${JSON.stringify(b)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Expected inbox badge 3->2 after answering board question, got ${JSON.stringify(b)}`);
+    await sleep(50);
   }
   const top1AfterAnswer = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${boardTop1.id}/messages`)).topic;
   if (top1AfterAnswer.status !== "todo" || top1AfterAnswer.open_question_count !== 0) {
@@ -188,9 +188,9 @@ export async function runInboxPhase(ctx) {
 
   // Empty-filter check: select run item, switch to inbox-filter-board (now 0 items), verify stale detail is hidden, then restore inbox-filter-all
   await cdpClient.clickSelector(`[data-testid="inbox-item-run:${inboxApprovalRunId}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inbox-filter-board"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const emptyBoardFilterCheck = await cdpClient.evalJS(`({
     hasEmptyList: Boolean(document.querySelector('[data-testid="inbox-empty-state"]')),
     hasResolveBtn: Boolean(document.querySelector('[data-testid="inbox-resolve-run-btn"]')),
@@ -205,17 +205,17 @@ export async function runInboxPhase(ctx) {
     throw new Error(`Phase 2 empty inbox-filter-board leaked stale run detail: ${JSON.stringify(emptyBoardFilterCheck)}`);
   }
   await cdpClient.clickSelector('[data-testid="inbox-filter-all"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // 2) Resolve needs_approval Run inside Inbox -> badge 2 -> 1, Run -> done
   await cdpClient.clickSelector(`[data-testid="inbox-item-run:${inboxApprovalRunId}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inbox-resolve-run-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const b = await cdpClient.evalJS(`document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`);
     if (b === "1") break;
-    if (i === 29) throw new Error(`Expected inbox badge 2->1 after resolving run, got ${JSON.stringify(b)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Expected inbox badge 2->1 after resolving run, got ${JSON.stringify(b)}`);
+    await sleep(50);
   }
   const resolvedRunD1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${inboxApprovalRunId}`)).run;
   if (resolvedRunD1.status !== "done") {
@@ -224,9 +224,9 @@ export async function runInboxPhase(ctx) {
 
   // 3) Ack native interaction inside Inbox -> badge 1 -> 0, empty state
   await cdpClient.clickSelector(`[data-testid="inbox-item-native:${inboxNativeEvtId}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inbox-ack-native-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const emptyCheck = await cdpClient.evalJS(`({
       badge: document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? "",
       text: document.querySelector('[data-testid="pending-inbox"]')?.textContent ?? ""
@@ -234,8 +234,8 @@ export async function runInboxPhase(ctx) {
     if ((emptyCheck.badge === "" || emptyCheck.badge === "0") && emptyCheck.text.includes("当前没有待确认或待审批的阻塞事项。")) {
       break;
     }
-    if (i === 29) throw new Error(`Expected inbox badge 1->0 & empty state after ack, got ${JSON.stringify(emptyCheck)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Expected inbox badge 1->0 & empty state after ack, got ${JSON.stringify(emptyCheck)}`);
+    await sleep(50);
   }
   const ackedNativeD1 = (await apiJson(hubUrl, adminToken, `/api/v1/native-events/${inboxNativeEvtId}`)).event;
   if (!ackedNativeD1.ack_at) {
@@ -244,9 +244,9 @@ export async function runInboxPhase(ctx) {
 
   // Verify answer + restored todo status in Board timeline
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   const boardAfterAnswerCheck = await cdpClient.evalJS(`({
     tlText: document.querySelector('[data-testid="board-topic-timeline"]')?.textContent ?? "",
     topicStatus: window.__AHUB_EVAL__.getState().boardTopics.find(t => t.id === ${JSON.stringify(boardTop1.id)})?.status

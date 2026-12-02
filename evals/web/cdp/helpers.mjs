@@ -61,12 +61,12 @@ export async function waitForHttp(url, headers = {}, timeoutMs = 20000) {
     } catch {
       // retry
     }
-    await sleep(200);
+    await sleep(60);
   }
   throw new Error(`Timeout waiting for ${url}`);
 }
 
-export async function waitUntil(label, probe, tries = 40, intervalMs = 150) {
+export async function waitUntil(label, probe, tries = 90, intervalMs = 50) {
   let last = null;
   for (let i = 0; i < tries; i++) {
     last = await probe();
@@ -93,13 +93,13 @@ export async function apiJson(hubUrl, token, reqPath, init = {}) {
 }
 
 export async function waitForSeedRunDone(hubUrl, adminToken, runId, label) {
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${runId}`);
     if (r.run.status === "done") return r.run;
     if (r.run.status === "failed" || r.run.status === "cancelled") {
       throw new Error(`${label} terminated unexpectedly: ${JSON.stringify(r.run)}`);
     }
-    await sleep(200);
+    await sleep(50);
   }
   throw new Error(`${label} did not finish in time`);
 }

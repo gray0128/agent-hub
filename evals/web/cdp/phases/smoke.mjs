@@ -52,7 +52,6 @@ export async function runSmokePhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-  await sleep(200);
   const channelFilter = await cdpClient.evalJS(`({
     hasTop1: Boolean(document.querySelector('[data-testid="board-topic-item-${boardTop1.id}"]')),
     hasTop2: Boolean(document.querySelector('[data-testid="board-topic-item-${boardTop2.id}"]'))
@@ -62,15 +61,15 @@ export async function runSmokePhase(ctx) {
   }
 
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 80; i++) {
     const ready = await cdpClient.evalJS(`
       Boolean(document.querySelector('[data-testid="board-topic-timeline"]')) &&
       Boolean(document.querySelector('[data-testid="board-message-row-${boardHandoff1.id}"]')) &&
       Boolean(document.querySelector('[data-testid="board-open-question-banner-${boardQ1.id}"]'))
     `);
     if (ready) break;
-    if (i === 24) throw new Error("Smoke topic timeline / handoff / pinned question did not render");
-    await sleep(150);
+    if (i === 79) throw new Error("Smoke topic timeline / handoff / pinned question did not render");
+    await sleep(50);
   }
   const boardDetail = await cdpClient.evalJS(`({
     snapText: document.querySelector('[data-testid="board-latest-handoff"]')?.textContent ?? "",
@@ -99,17 +98,15 @@ export async function runSmokePhase(ctx) {
 
   // 2) Inbox core: answer board question -> badge 1 -> 0 and D1 status restored to todo
   await ensureWorkspaceMode(cdpClient, "inbox");
-  await sleep(200);
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${boardQ1.id}"]`);
-  await sleep(150);
   await cdpClient.clickSelector('[data-testid="inbox-question-option-0"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const b = await cdpClient.evalJS(
       `document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`
     );
     if (b === "" || b === "0") break;
-    if (i === 29) throw new Error(`Smoke expected inbox badge 1->0 after answer, got ${JSON.stringify(b)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Smoke expected inbox badge 1->0 after answer, got ${JSON.stringify(b)}`);
+    await sleep(50);
   }
   const top1After = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${boardTop1.id}/messages`)).topic;
   if (top1After.status !== "todo" || top1After.open_question_count !== 0) {
@@ -120,22 +117,20 @@ export async function runSmokePhase(ctx) {
   // 3) Runs core: switch to runs, submit via Composer Enter, verify WS completion + UI==D1 parity + CLS==0
   await cdpClient.evalJS(`window.__AHUB_CLS__ = 0; window.__AHUB_CLS_SOURCES__ = [];`);
   await ensureWorkspaceMode(cdpClient, "runs");
-  await sleep(200);
 
   await cdpClient.clickSelector(`[data-testid="thread-item-${doneRunRes.run.thread_id}"] button:nth-of-type(2)`);
-  await sleep(250);
   await cdpClient.typeAndPressEnter(
     'textarea[placeholder*="输入任务指令"]',
     "请核查 macmini repo-alpha 最近构建记录"
   );
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 140; i++) {
     const runsNow = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().runs`);
     const latestForThread = runsNow.find((r) => r.thread_id === doneRunRes.run.thread_id && r.id !== doneRunId);
     if (latestForThread && latestForThread.status === "done") break;
-    if (i === 39) throw new Error("Smoke Composer Enter-submitted run did not complete via WS");
-    await sleep(200);
+    if (i === 139) throw new Error("Smoke Composer Enter-submitted run did not complete via WS");
+    await sleep(60);
   }
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   const runsState = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState()`);
   const d1Nodes = (await apiJson(hubUrl, adminToken, "/api/v1/nodes")).nodes;
@@ -158,7 +153,6 @@ export async function runSmokePhase(ctx) {
 
   // Verify Fleet nodes tab & theme toggle cleanly
   await cdpClient.clickSelector('[data-testid="fleet-tab-nodes"]');
-  await sleep(150);
   const nodesTabOk = await cdpClient.evalJS(`({
     hasMac: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbp: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
@@ -167,15 +161,11 @@ export async function runSmokePhase(ctx) {
     throw new Error(`Smoke Fleet nodes tab check failed: ${JSON.stringify(nodesTabOk)}`);
   }
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(150);
   await cdpClient.clickSelector('[data-testid="theme-toggle-btn"]');
-  await sleep(150);
   await cdpClient.clickSelector('[data-testid="theme-toggle-btn"]');
-  await sleep(150);
 
   // 4) Mobile core (390x844): Runs containment/tap targets/table scroll + left drawer + Board sticky Q&A bar
   await cdpClient.setViewport(390, 844, true);
-  await sleep(250);
   await assertViewportContainment(cdpClient, "smoke-mobile-390x844-runs");
   const mobileRuns = await cdpClient.evalJS(`
     (() => {
@@ -205,7 +195,11 @@ export async function runSmokePhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="mobile-left-trigger"]');
-  await sleep(250);
+  for (let i = 0; i < 60; i++) {
+    const ready = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="thread-search-input"]'))`);
+    if (ready) break;
+    await sleep(30);
+  }
   const drawerMetrics = await cdpClient.evalJS(`
     (() => {
       const pane = document.querySelector('[data-testid="fleet-threads-pane"]');
@@ -228,22 +222,24 @@ export async function runSmokePhase(ctx) {
     throw new Error(`Smoke mobile left drawer metrics failed: ${JSON.stringify(drawerMetrics)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
 
   const qMobile = await ensureMobileQuestion(ctx);
-  await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(250);
+  await ensureWorkspaceMode(cdpClient, "board");
   const hasBoardChannelTrigger = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="board-mobile-channels-trigger"]'))`
   );
   await cdpClient.clickSelector(
     hasBoardChannelTrigger ? '[data-testid="board-mobile-channels-trigger"]' : '[data-testid="mobile-left-trigger"]'
   );
-  await sleep(250);
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-  await sleep(200);
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
-  await sleep(250);
+  for (let i = 0; i < 80; i++) {
+    const ready = await cdpClient.evalJS(
+      `Boolean(document.querySelector('[data-testid="board-mobile-qa-bar"]')) && Boolean(document.querySelector('[data-testid="board-message-row-${qMobile.id}"]'))`
+    );
+    if (ready) break;
+    await sleep(40);
+  }
   await assertViewportContainment(cdpClient, "smoke-mobile-390x844-board");
   const mobileBoardQA = await cdpClient.evalJS(`
     (() => {
@@ -287,7 +283,7 @@ export async function runSmokePhase(ctx) {
   }
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/` });
   let cookieState = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     cookieState = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__?.getState();
@@ -297,7 +293,7 @@ export async function runSmokePhase(ctx) {
       })()
     `);
     if (cookieState) break;
-    await sleep(250);
+    await sleep(60);
   }
   if (
     !cookieState ||

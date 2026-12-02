@@ -11,4 +11,5 @@
 
 | 报告 ID | 日期 | 报告文件 | 状态 | 转化后的正式文档 | 闭环进度说明 |
 | --- | --- | --- | --- | --- | --- |
+| `REV-20261202-EVAL` | 2026-12-02 | [2026-12-02-eval-harness-audit.md](resolved/2026-12-02-eval-harness-audit.md) | `resolved` | [07-eval-framework.md](../docs/07-eval-framework.md)、[06-roadmap-and-verification.md](../docs/06-roadmap-and-verification.md)、[AGENTS.md](../AGENTS.md) | `E1`–`E3` 裁决与 Wave E0–E3 全部转化并验证闭环：`audit-eval-harness.py` `FAIL=0`、`make eval-fast` `2.89s`（冷 `8.52s`）、`make eval-substrate` `40.44s`、`make eval-contract` `14.87s`（`15/15`）、`make eval-ui-smoke` `11.90s`、`make eval-ui` `116.35s`（`CLS=0`、`heapDelta=179KB`）、`dist-eval` 物理隔离与真机 `live-cli` 盲测全部通过 |
 | `REV-20261201-KEEL` | 2026-12-01 | [2026-12-01-keel-architecture-health-audit.md](resolved/2026-12-01-keel-architecture-health-audit.md) | `resolved` | [RFC-0003-architecture-consolidation.md](../docs/rfcs/RFC-0003-architecture-consolidation.md) | Wave 0–4 本地实施与全量回归门禁（`make test-unit` / `eval-fast` / `eval-ui-smoke` / `eval-ui` / `eval-agent` / `build-web` / `build-cross`）全部闭环并迁入 `resolved/`；远端 D1 `0013`/`0014` 迁移与发版部署待用户显式确认后按 RFC-0003 §6 执行 |

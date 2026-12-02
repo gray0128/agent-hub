@@ -74,7 +74,7 @@ export async function runSlice3Phase(ctx) {
     })
   });
   let s3MismatchRun = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${s3MismatchSeedRes.run.id}`);
     if (r.run.status === "failed") {
       s3MismatchRun = r.run;
@@ -83,7 +83,7 @@ export async function runSlice3Phase(ctx) {
     if (r.run.status === "done" || r.run.status === "cancelled") {
       throw new Error(`Expected s3MismatchRun to fail with RESULT_SCHEMA_MISMATCH, got ${JSON.stringify(r.run)}`);
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!s3MismatchRun || s3MismatchRun.error_code !== "RESULT_SCHEMA_MISMATCH") {
     throw new Error(`Expected s3MismatchRun failed with RESULT_SCHEMA_MISMATCH in D1, got ${JSON.stringify(s3MismatchRun)}`);
@@ -99,21 +99,21 @@ export async function runSlice3Phase(ctx) {
   await cdpClient.setViewport(1440, 900, false);
   if ((await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState()?.workspaceMode`)) !== "runs") {
     await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const bothThreadsReady = await cdpClient.evalJS(`
       Boolean(document.querySelector('[data-testid="thread-item-${s3OkRun.thread_id}"] button:nth-of-type(2)')) &&
       Boolean(document.querySelector('[data-testid="thread-item-${s3MismatchRun.thread_id}"] button:nth-of-type(2)'))
     `);
     if (bothThreadsReady) break;
-    if (i === 39) {
+    if (i === 119) {
       throw new Error(`Slice 3 threads did not hydrate in UI (${s3OkRun.thread_id}, ${s3MismatchRun.thread_id})`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Reset CLS at start of Phase 4d steady checks
@@ -121,15 +121,15 @@ export async function runSlice3Phase(ctx) {
 
   // Select s3OkRun thread & run -> verify label chips + structured result viewer + secret redaction + tabular-nums + zero transition-all/emoji
   await cdpClient.clickSelector(`[data-testid="thread-item-${s3OkRun.thread_id}"] button:nth-of-type(2)`);
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="run-row-${s3OkRun.id}"]'))`)) break;
-    if (i === 29) throw new Error(`s3OkRun row ${s3OkRun.id} did not render in ConversationPane`);
-    await sleep(150);
+    if (i === 89) throw new Error(`s3OkRun row ${s3OkRun.id} did not render in ConversationPane`);
+    await sleep(50);
   }
   await cdpClient.clickSelector(`[data-testid="run-row-${s3OkRun.id}"]`);
 
   let s3OkUi = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     s3OkUi = await inspectSlice3RunRow(cdpClient, s3OkRun.id, s3OkLabels, {
       preSnippet: '"count"',
       ok: true,
@@ -137,7 +137,7 @@ export async function runSlice3Phase(ctx) {
     });
     const chipsOk = Object.keys(s3OkLabels).every((k) => s3OkUi?.chipResults?.[k]?.found);
     if (s3OkUi?.foundRow && chipsOk && s3OkUi?.resultInfo?.found) break;
-    await sleep(150);
+    await sleep(50);
   }
   for (const [k, v] of Object.entries(s3OkLabels)) {
     const chip = s3OkUi?.chipResults?.[k];
@@ -174,7 +174,7 @@ export async function runSlice3Phase(ctx) {
   await applySlice3LabelFilter(cdpClient, clickDomMatch, s3OkRun.id, "suite", "slice3-ok");
   let filterParityOk = false;
   let lastFilterDbg = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const visibleThreadIds = await cdpClient.evalJS(`
       Array.from(document.querySelectorAll('[data-testid="fleet-threads-pane"] [data-testid^="thread-item-"]'))
         .map((el) => (el.getAttribute("data-testid") || "").replace(/^thread-item-/, ""))
@@ -190,35 +190,35 @@ export async function runSlice3Phase(ctx) {
       filterParityOk = true;
       break;
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (!filterParityOk) {
     throw new Error(`Slice 3 ?label=suite=slice3-ok UI!=D1 filter parity failed: ${JSON.stringify(lastFilterDbg)}`);
   }
 
   await clearSlice3LabelFilter(cdpClient, clickDomMatch, s3OkRun.id, "suite", "slice3-ok");
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const mismatchReappeared = await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="fleet-threads-pane"] [data-testid="thread-item-${s3MismatchRun.thread_id}"]'))`
     );
     if (mismatchReappeared) break;
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`s3MismatchRun thread ${s3MismatchRun.thread_id} did not reappear after clearing label filter`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Select s3MismatchRun -> verify RESULT_SCHEMA_MISMATCH banner AND MISMATCH_OUTPUT_KEPT_E2E output_md visibly rendered below
   await cdpClient.clickSelector(`[data-testid="thread-item-${s3MismatchRun.thread_id}"] button:nth-of-type(2)`);
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="run-row-${s3MismatchRun.id}"]'))`)) break;
-    if (i === 29) throw new Error(`s3MismatchRun row ${s3MismatchRun.id} did not render`);
-    await sleep(150);
+    if (i === 89) throw new Error(`s3MismatchRun row ${s3MismatchRun.id} did not render`);
+    await sleep(50);
   }
   await cdpClient.clickSelector(`[data-testid="run-row-${s3MismatchRun.id}"]`);
 
   let s3MismatchUi = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     s3MismatchUi = await cdpClient.evalJS(`
       (() => {
         const row = document.querySelector('[data-testid="run-row-${s3MismatchRun.id}"]');
@@ -277,7 +277,7 @@ export async function runSlice3Phase(ctx) {
     ) {
       break;
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (
     !s3MismatchUi?.foundRow ||
@@ -299,13 +299,13 @@ export async function runSlice3Phase(ctx) {
   await assertViewportContainment(cdpClient, "desktop-1440x900-slice3");
 
   await cdpClient.setViewport(390, 844, true);
-  await sleep(250);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "mobile-390x844-slice3-mismatch");
   await cdpClient.clickSelector('[data-testid="mobile-left-trigger"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="thread-item-${s3OkRun.thread_id}"] button:nth-of-type(2)`);
-  await sleep(250);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "mobile-390x844-slice3-ok");
   await cdpClient.setViewport(1440, 900, false);
-  await sleep(200);
+  await cdpClient.nextFrame();
 }

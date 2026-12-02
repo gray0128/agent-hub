@@ -54,7 +54,7 @@ export async function runSlice2Phase(ctx) {
   }
 
   let s2a = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2aSeed.id}`);
     if (r.run.status === "failed") {
       s2a = r.run;
@@ -63,7 +63,7 @@ export async function runSlice2Phase(ctx) {
     if (r.run.status === "done" || r.run.status === "cancelled") {
       throw new Error(`Expected s2a to fail, got ${JSON.stringify(r.run)}`);
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!s2a) {
     throw new Error(`s2a (${s2aSeed.id}) did not reach failed in time`);
@@ -173,24 +173,24 @@ export async function runSlice2Phase(ctx) {
 
   // Open Board -> s2Topic -> verify terminal s2a auto-handoff + BoardTopicInspector linked runs + [run] jump
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const hasTimelineTab = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="board-view-tab-timeline"]'))`);
   if (hasTimelineTab) {
     await cdpClient.clickSelector('[data-testid="board-view-tab-timeline"]');
-    await sleep(150);
+    await cdpClient.nextFrame();
   }
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="board-topic-item-${s2Topic.id}"]'))`)) {
       break;
     }
-    if (i === 29) throw new Error(`s2Topic ${s2Topic.id} did not appear in board topic list`);
-    await sleep(150);
+    if (i === 89) throw new Error(`s2Topic ${s2Topic.id} did not appear in board topic list`);
+    await sleep(50);
   }
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${s2Topic.id}"]`);
 
   let s2BoardHydrated = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     s2BoardHydrated = await cdpClient.evalJS(`
       (() => {
         const msgList = document.querySelector('[data-testid="board-messages-list"]');
@@ -224,10 +224,10 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 39) {
+    if (i === 119) {
       throw new Error(`Slice 2 Board timeline handoff / BoardTopicInspector linked runs check failed: ${JSON.stringify(s2BoardHydrated)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Click [run] link in BoardTopicTimeline -> must switch to runs workspace and select s2a
@@ -251,7 +251,7 @@ export async function runSlice2Phase(ctx) {
   );
 
   let jumpedToS2a = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     jumpedToS2a = await cdpClient.evalJS(`({
       workspaceMode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
       selectedRunId: window.__AHUB_EVAL__?.getState()?.selectedRunId,
@@ -266,10 +266,10 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`Clicking [run] link for ${s2a.id} did not navigate to runs & select s2a: ${JSON.stringify(jumpedToS2a)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Regression guard: Run header metadata badges/buttons (including board_topic_id + actor_profile + notify button) must stay single-line and unclipped inside header row
@@ -314,10 +314,10 @@ export async function runSlice2Phase(ctx) {
 
   // Switch to s2b thread -> verify waiting StatusBadge, exact docs/05 UPSTREAM_FAILED copy & Inspector 5-Tab DOM order + Tab 3 lineage
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2bSeed.thread_id}"] button:nth-of-type(2)`);
   let s2bRowCheck = null;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     s2bRowCheck = await cdpClient.evalJS(`({
       waitingBadge: Boolean(document.querySelector('[data-testid="run-row-${s2bSeed.id}"] [data-run-status="waiting"]')),
       rowText: document.querySelector('[data-testid="run-row-${s2bSeed.id}"]')?.textContent ?? ""
@@ -328,10 +328,10 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(`Expected s2b waiting badge and exact UPSTREAM_FAILED copy, got ${JSON.stringify(s2bRowCheck)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   const inspectorTabOrder = await cdpClient.evalJS(`
@@ -353,7 +353,7 @@ export async function runSlice2Phase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(3)');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const lineageCheck = await cdpClient.evalJS(`({
     activeTab: window.__AHUB_EVAL__?.getState()?.activeTab,
     text: document.querySelector('[data-testid="inspector-pane"]')?.textContent ?? ""
@@ -369,13 +369,13 @@ export async function runSlice2Phase(ctx) {
 
   // Verify s2Sched waiting badge, SCHEDULED copy, and scheduled_at tabular-nums in both row and InspectorPane Tab 3 (lineage)
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2Sched.thread_id}"] button:nth-of-type(2)`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="run-row-${s2Sched.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(3)');
-  await sleep(150);
+  await cdpClient.nextFrame();
   let s2SchedUiCheck = null;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     s2SchedUiCheck = await cdpClient.evalJS(`
       (() => {
         const row = document.querySelector('[data-testid="run-row-${s2Sched.id}"]');
@@ -417,17 +417,17 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(`Expected s2Sched waiting badge, SCHEDULED copy, and tabular-nums scheduled_at in row + lineage, got ${JSON.stringify(s2SchedUiCheck)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Trigger Retry on s2a in UI -> verify POST /api/v1/runs/:id/retry creates s2a2, s2a stays failed, s2b rebinds to s2a2
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2a.thread_id}"] button:nth-of-type(2)`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="run-row-${s2a.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => {
@@ -451,7 +451,7 @@ export async function runSlice2Phase(ctx) {
   );
 
   let s2a2 = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const threadRuns = (await apiJson(hubUrl, adminToken, `/api/v1/runs?thread_id=${s2a.thread_id}`)).runs;
     const foundD1 = threadRuns.find((r) => r.retry_of_run_id === s2a.id);
     const foundUi = await cdpClient.evalJS(`
@@ -461,10 +461,10 @@ export async function runSlice2Phase(ctx) {
       s2a2 = foundD1;
       break;
     }
-    if (i === 39) {
+    if (i === 119) {
       throw new Error(`Retry on ${s2a.id} did not create s2a2 in D1 & UI in time`);
     }
-    await sleep(200);
+    await sleep(67);
   }
 
   const s2aImmutableD1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2a.id}`)).run;
@@ -488,17 +488,17 @@ export async function runSlice2Phase(ctx) {
       `Retry immutability / rebind parity failed: s2aD1=${s2aImmutableD1.status}, s2aDom=${s2aDomStatus}, s2bD1=${JSON.stringify(s2bAfterRetryD1.depends_on_run_ids)}, s2bUi=${JSON.stringify(s2bAfterRetryUi?.depends_on_run_ids)}`
     );
   }
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2a2.id}`);
     if (r.run.status === "failed" || r.run.status === "done" || r.run.status === "cancelled") break;
-    await sleep(200);
+    await sleep(67);
   }
 
   // Verify single waiting cancel (s2c1 -> s2c2 UPSTREAM_CANCELLED copy) AND UI cascade cancel (s2d1 -> s2d2)
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2c1.thread_id}"] button:nth-of-type(2)`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="run-row-${s2c1.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => {
@@ -513,7 +513,7 @@ export async function runSlice2Phase(ctx) {
     }`,
     `Single cancel button for waiting run ${s2c1.id}`
   );
-  await sleep(200);
+  await cdpClient.nextFrame();
   const hasSingleCancelConfirmModal = await cdpClient.evalJS(`
     Boolean(Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')).find((b) => /确认|继续|确定/.test((b.textContent || "").trim())))
   `);
@@ -524,20 +524,20 @@ export async function runSlice2Phase(ctx) {
       "Confirm single cancel dialog button"
     );
   }
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const c1D1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2c1.id}`)).run;
     const c1Ui = await cdpClient.evalJS(
       `window.__AHUB_EVAL__.getState().runs.find((r) => r.id === ${JSON.stringify(s2c1.id)})?.status ?? null`
     );
     if (c1D1.status === "cancelled" && c1Ui === "cancelled") break;
-    if (i === 29) throw new Error(`Waiting run ${s2c1.id} did not cancel in time: d1=${c1D1.status} ui=${c1Ui}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Waiting run ${s2c1.id} did not cancel in time: d1=${c1D1.status} ui=${c1Ui}`);
+    await sleep(50);
   }
 
   // Verify s2c2 remains waiting with UPSTREAM_CANCELLED in D1 and exact docs/05 §6 copy in UI
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2c2.thread_id}"] button:nth-of-type(2)`);
   let s2c2Check = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     s2c2Check = await cdpClient.evalJS(`({
       waitingBadge: Boolean(document.querySelector('[data-testid="run-row-${s2c2.id}"] [data-run-status="waiting"]')),
       rowText: document.querySelector('[data-testid="run-row-${s2c2.id}"]')?.textContent ?? ""
@@ -548,10 +548,10 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`Expected exact UPSTREAM_CANCELLED copy & waiting badge on ${s2c2.id}, got ${JSON.stringify(s2c2Check)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
   const s2c2D1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2c2.id}`)).run;
   if (s2c2D1.status !== "waiting" || s2c2D1.blocked_reason !== "UPSTREAM_CANCELLED") {
@@ -560,9 +560,9 @@ export async function runSlice2Phase(ctx) {
 
   // Now verify UI cascade cancel on s2d1 -> s2d2
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2d1.thread_id}"] button:nth-of-type(2)`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="run-row-${s2d1.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => {
@@ -579,7 +579,7 @@ export async function runSlice2Phase(ctx) {
     }`,
     `Cascade cancel button for waiting run ${s2d1.id}`
   );
-  await sleep(200);
+  await cdpClient.nextFrame();
   const hasCascadeConfirmModal = await cdpClient.evalJS(`
     Boolean(Array.from(document.querySelectorAll('[role="alertdialog"] button, [role="dialog"] button')).find((b) => /确认|继续|确定/.test((b.textContent || "").trim())))
   `);
@@ -590,7 +590,7 @@ export async function runSlice2Phase(ctx) {
       "Confirm cascade cancel dialog button"
     );
   }
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const d1D1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2d1.id}`)).run;
     const d2D1 = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${s2d2.id}`)).run;
     const d1Ui = await cdpClient.evalJS(
@@ -607,12 +607,12 @@ export async function runSlice2Phase(ctx) {
     ) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(
         `Cascade cancel convergence failed for ${s2d1.id}->${s2d2.id}: d1=(${d1D1.status},${d2D1.status}) ui=(${d1Ui},${d2Ui})`
       );
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Backdate s2Sched via execD1 + triggerScheduled(hubUrl) -> verify UI + D1 waiting -> queued -> done & runStatusRank monotonicity
@@ -620,7 +620,7 @@ export async function runSlice2Phase(ctx) {
     throw new Error(`Unexpected s2Sched id format: ${s2Sched.id}`);
   }
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2Sched.thread_id}"] button:nth-of-type(2)`);
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Pre-triggerScheduled runs-workspace Slice 2 CLS gate (<= 0.001) covering [run] jump, waiting badge, lineage tab, Retry, single & cascade cancel
   const runsSlice2Cls = await cdpClient.evalJS(`window.__AHUB_CLS__ ?? 0`);
@@ -647,7 +647,7 @@ export async function runSlice2Phase(ctx) {
   const observedSchedStatuses = [];
   let maxObservedSchedRank = -1;
   let schedDone = false;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 240; i++) {
     const uiStatus = await cdpClient.evalJS(
       `window.__AHUB_EVAL__.getState().runs.find((r) => r.id === ${JSON.stringify(s2Sched.id)})?.status ?? null`
     );
@@ -674,7 +674,7 @@ export async function runSlice2Phase(ctx) {
         }
       }
     }
-    await sleep(125);
+    await sleep(42);
   }
   if (!schedDone) {
     throw new Error(`s2Sched did not converge waiting -> queued -> done after Cron wake; observed=${JSON.stringify(observedSchedStatuses)}`);
@@ -698,13 +698,13 @@ export async function runSlice2Phase(ctx) {
     })
   });
   const s2RankSeed = s2RankSeedRes.run;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const hasThreadItem = await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="thread-item-${s2RankSeed.thread_id}"] button:nth-of-type(2)'))`
     );
     if (hasThreadItem) break;
-    if (i === 39) throw new Error(`s2RankSeed thread ${s2RankSeed.thread_id} did not appear in UI`);
-    await sleep(100);
+    if (i === 119) throw new Error(`s2RankSeed thread ${s2RankSeed.thread_id} did not appear in UI`);
+    await sleep(40);
   }
   await cdpClient.clickSelector(`[data-testid="thread-item-${s2RankSeed.thread_id}"] button:nth-of-type(2)`);
   let liveRunningRun = null;
@@ -766,7 +766,7 @@ export async function runSlice2Phase(ctx) {
       return beforeCount;
     })()
   `);
-  await sleep(250);
+  await cdpClient.nextFrame();
   await cdpClient.evalJS(`
     (() => {
       const target = (window.__AHUB_STREAM_SOCKETS__ || [])[${socketCountBeforeReconnect} - 1];
@@ -807,9 +807,9 @@ export async function runSlice2Phase(ctx) {
   // BoardTopicInspector quick dispatch -> verify linked run created in UI & D1, plus 1440x900 & 390x844 containment + CLS==0
   await cdpClient.evalJS(`window.__AHUB_CLS__ = 0; window.__AHUB_CLS_SOURCES__ = [];`);
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${s2Topic.id}"]`);
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   const beforeQuickDispatchIds = (
     await apiJson(hubUrl, adminToken, `/api/v1/runs?board_topic_id=${s2Topic.id}`)
@@ -831,7 +831,7 @@ export async function runSlice2Phase(ctx) {
     }`,
     "BoardTopicInspector quick dispatch trigger"
   );
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   const quickDispatchCtx = await cdpClient.evalJS(`({
     workspaceMode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
@@ -868,7 +868,7 @@ export async function runSlice2Phase(ctx) {
             : '[role="dialog"] input[type="text"]'
   `);
   await cdpClient.fillInput(inputSel, quickPromptText);
-  await sleep(100);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => {
@@ -887,7 +887,7 @@ export async function runSlice2Phase(ctx) {
   );
 
   let quickRun = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const linked = (await apiJson(hubUrl, adminToken, `/api/v1/runs?board_topic_id=${s2Topic.id}`)).runs;
     const candidate = linked.find((r) => !beforeQuickDispatchIds.includes(r.id));
     const inUi = candidate
@@ -897,10 +897,10 @@ export async function runSlice2Phase(ctx) {
       quickRun = candidate;
       break;
     }
-    if (i === 39) {
+    if (i === 119) {
       throw new Error(`BoardTopicInspector quick dispatch run did not appear/finish in UI & D1: candidate=${JSON.stringify(candidate)} inUi=${inUi}`);
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (quickRun.board_topic_id !== s2Topic.id) {
     throw new Error(`Expected quickRun.board_topic_id=${s2Topic.id}, got ${JSON.stringify(quickRun)}`);
@@ -912,24 +912,24 @@ export async function runSlice2Phase(ctx) {
     `() => document.querySelector('[data-testid="board-quick-dispatch-toggle"]')`,
     "Reopen BoardTopicInspector quick dispatch for T5-05"
   );
-  await sleep(150);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => document.querySelector('[data-testid="board-quick-dispatch-delay"]')`,
     "BoardTopicInspector delay select trigger"
   );
-  await sleep(150);
+  await cdpClient.nextFrame();
   await clickDomMatch(
     cdpClient,
     `() => Array.from(document.querySelectorAll('[role="option"]')).find((el) => (el.textContent || "").includes("1 分钟后唤醒")) || null`,
     "Select 1 minute delay option"
   );
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput(
     '[data-testid="board-quick-dispatch-prompt"]',
     JSON.stringify({ summary: "T5-05 1m skew buffer check", directives: [{ op: "sleep", ms: 5 }] })
   );
-  await sleep(100);
+  await cdpClient.nextFrame();
   const t505SubmitMs = Date.now();
   await clickDomMatch(
     cdpClient,
@@ -940,7 +940,7 @@ export async function runSlice2Phase(ctx) {
     "Submit T5-05 1-minute quick dispatch"
   );
   let t505Run = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const linked = (await apiJson(hubUrl, adminToken, `/api/v1/runs?board_topic_id=${s2Topic.id}`)).runs;
     const candidate = linked.find(
       (r) => r.id !== quickRun.id && !beforeQuickDispatchIds.includes(r.id)
@@ -949,10 +949,10 @@ export async function runSlice2Phase(ctx) {
       t505Run = candidate;
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error("T5-05 1-minute quick dispatch run was not created in D1");
     }
-    await sleep(150);
+    await sleep(50);
   }
   const t505ScheduledMs = Date.parse(t505Run.scheduled_at ?? "");
   if (
@@ -991,23 +991,23 @@ export async function runSlice2Phase(ctx) {
   const webTopic = webTopicRes.topic;
 
   await cdpClient.clickSelector('[data-testid="board-filter-active"]');
-  await sleep(200);
-  for (let i = 0; i < 25; i++) {
+  await cdpClient.nextFrame();
+  for (let i = 0; i < 75; i++) {
     const ready = await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="board-topic-item-${betaTopic.id}"]')) && Boolean(document.querySelector('[data-testid="board-topic-item-${webTopic.id}"]'))`
     );
     if (ready) break;
-    if (i === 24) throw new Error("T5-06 topics did not appear in board list");
-    await sleep(150);
+    if (i === 74) throw new Error("T5-06 topics did not appear in board list");
+    await sleep(50);
   }
 
   // Case 1: proj/repo-beta -> macmini + repo-beta (2nd workspace, not default 1st repo-alpha)
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${betaTopic.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   const betaQuickOpen = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="board-quick-dispatch-form"]'))`);
   if (!betaQuickOpen) {
     await cdpClient.clickSelector('[data-testid="board-quick-dispatch-toggle"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
   const betaQuickCheck = await cdpClient.evalJS(`({
     nodeText: document.querySelector('[data-testid="board-quick-dispatch-node"]')?.textContent?.trim() ?? "",
@@ -1018,7 +1018,7 @@ export async function runSlice2Phase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="board-open-composer-btn"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const betaComposerCheck = await cdpClient.evalJS(`({
     workspaceMode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
     nodeId: window.__AHUB_EVAL__?.getState()?.composer?.nodeId,
@@ -1036,13 +1036,13 @@ export async function runSlice2Phase(ctx) {
 
   // Case 2: proj/repo-web -> cross-node match mbp + repo-web
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${webTopic.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   const webQuickOpen = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="board-quick-dispatch-form"]'))`);
   if (!webQuickOpen) {
     await cdpClient.clickSelector('[data-testid="board-quick-dispatch-toggle"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
   const webQuickCheck = await cdpClient.evalJS(`({
     nodeText: document.querySelector('[data-testid="board-quick-dispatch-node"]')?.textContent?.trim() ?? "",
@@ -1053,7 +1053,7 @@ export async function runSlice2Phase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="board-open-composer-btn"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const webComposerCheck = await cdpClient.evalJS(`({
     workspaceMode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
     nodeId: window.__AHUB_EVAL__?.getState()?.composer?.nodeId,
@@ -1077,16 +1077,16 @@ export async function runSlice2Phase(ctx) {
     });
   }
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${s2Topic.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   const s2ModeAfterDispatch = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().workspaceMode`);
   if (s2ModeAfterDispatch !== "board") {
     await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector(`[data-testid="board-topic-item-${s2Topic.id}"]`);
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
   await assertViewportContainment(cdpClient, "desktop-1440x900-slice2");
   const slice2Cls = await cdpClient.evalJS(`window.__AHUB_CLS__ ?? 0`);
@@ -1097,11 +1097,11 @@ export async function runSlice2Phase(ctx) {
 
   // Mobile 390x844 Slice 2 containment check (board & runs)
   await cdpClient.setViewport(390, 844, true);
-  await sleep(250);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "mobile-390x844-slice2-board");
   await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "mobile-390x844-slice2-runs");
   await cdpClient.setViewport(1440, 900, false);
-  await sleep(200);
+  await cdpClient.nextFrame();
 }

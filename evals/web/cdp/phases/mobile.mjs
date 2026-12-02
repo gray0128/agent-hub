@@ -11,21 +11,21 @@ export async function runMobilePhase(ctx) {
   const { boardTop1 } = fixtures;
 
   // Wait for inbox badge to reflect 0 before creating qMobile if boardQ1 was just answered standalone
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     const b = await cdpClient.evalJS(
       `document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`
     );
     if (b === "" || b === "0") break;
-    await sleep(100);
+    await sleep(40);
   }
 
   const qMobile = await ensureMobileQuestion(ctx);
 
   for (const [vw, vh] of [[360, 780], [390, 844]]) {
     await cdpClient.setViewport(vw, vh, true);
-    await sleep(250);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-    await sleep(250);
+    await cdpClient.nextFrame();
 
     const mobileHeaderTabs = await cdpClient.evalJS(`
       (() => {
@@ -46,11 +46,11 @@ export async function runMobilePhase(ctx) {
     await cdpClient.clickSelector(
       hasBoardChannelTrigger ? '[data-testid="board-mobile-channels-trigger"]' : '[data-testid="mobile-left-trigger"]'
     );
-    await sleep(250);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
-    await sleep(250);
+    await cdpClient.nextFrame();
 
     await assertViewportContainment(cdpClient, `mobile-${vw}x${vh}-board-qa`);
     const mobileBoardQA = await cdpClient.evalJS(`
@@ -97,12 +97,12 @@ export async function runMobilePhase(ctx) {
     }
 
     await cdpClient.clickSelector('[data-testid="board-mobile-back-btn"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
 
     await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-    await sleep(250);
+    await cdpClient.nextFrame();
     await cdpClient.clickSelector(`[data-testid="inbox-item-board:${qMobile.id}"]`);
-    await sleep(250);
+    await cdpClient.nextFrame();
     await assertViewportContainment(cdpClient, `mobile-${vw}x${vh}-inbox-qa`);
     const mobileInboxQA = await cdpClient.evalJS(`
       (() => {
@@ -148,14 +148,14 @@ export async function runMobilePhase(ctx) {
       throw new Error(`Mobile ${vw}x${vh} Inbox sticky Q&A check failed: ${JSON.stringify(mobileInboxQA)}`);
     }
     await cdpClient.clickSelector('[data-testid="inbox-mobile-back-btn"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
 
   // Deep link routing check: /?workspace=inbox&source=board&id=<msgId>
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/?workspace=inbox&source=board&id=${qMobile.id}` });
   let deepLinkOK = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const dl = await cdpClient.evalJS(`({
       mode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
       detailText: document.querySelector('[data-testid="inbox-detail-pane"]')?.textContent ?? ""
@@ -164,7 +164,7 @@ export async function runMobilePhase(ctx) {
       deepLinkOK = true;
       break;
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!deepLinkOK) {
     throw new Error(`Deep link /?workspace=inbox&source=board&id=${qMobile.id} did not route to inbox detail`);
@@ -182,16 +182,16 @@ export async function runMobilePhase(ctx) {
     })
   });
   const qTextDraft = qTextDraftRes.message;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const hasDraftItem = await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="inbox-item-board:${qTextDraft.id}"]'))`
     );
     if (hasDraftItem) break;
-    if (i === 29) throw new Error("qTextDraft did not appear in Inbox in time");
-    await sleep(150);
+    if (i === 89) throw new Error("qTextDraft did not appear in Inbox in time");
+    await sleep(50);
   }
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${qTextDraft.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   const submitDisabledInitially = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="inbox-answer-submit-btn"]')?.disabled)`
   );
@@ -199,9 +199,9 @@ export async function runMobilePhase(ctx) {
     throw new Error("Expected inbox-answer-submit-btn to be disabled when draft is empty");
   }
   await cdpClient.fillInput('[data-testid="inbox-answer-input"]', "通过文本输入框提交的答复");
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inbox-answer-submit-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const badgeVal = await cdpClient.evalJS(
       `document.querySelector('[data-testid="inbox-open-badge"]')?.textContent?.trim() ?? ""`
     );
@@ -209,7 +209,7 @@ export async function runMobilePhase(ctx) {
       `Boolean(document.querySelector('[data-testid="inbox-item-board:${qTextDraft.id}"]'))`
     );
     if (badgeVal === "1" && !stillInInbox) break;
-    if (i === 29) throw new Error(`Text draft submit did not resolve qTextDraft (badge=${badgeVal}, stillInInbox=${stillInInbox})`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Text draft submit did not resolve qTextDraft (badge=${badgeVal}, stillInInbox=${stillInInbox})`);
+    await sleep(50);
   }
 }

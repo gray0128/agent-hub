@@ -313,7 +313,7 @@ export async function openAdminSession(ctx, { minThreads = 2, minBoardTopics = 2
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/?token=${adminToken}` });
 
   let state = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     state = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__?.getState();
@@ -331,7 +331,7 @@ export async function openAdminSession(ctx, { minThreads = 2, minBoardTopics = 2
       })()
     `);
     if (state) break;
-    await sleep(250);
+    await sleep(60);
   }
   if (!state) throw new Error("UI did not hydrate and connect WebSocket in time");
   ctx.initialState = state;

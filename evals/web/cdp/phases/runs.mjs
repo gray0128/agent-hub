@@ -26,17 +26,17 @@ export async function runRunsPhase(ctx) {
 
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     if ((await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().workspaceMode`)) === "runs") break;
-    if (i === 19) throw new Error("Failed to switch workspaceMode to runs");
-    await sleep(100);
+    if (i === 59) throw new Error("Failed to switch workspaceMode to runs");
+    await sleep(40);
   }
 
   // Verify 4-turn regression thread: multi-turn >16KB full hydration without self-cancellation, long-output fold/expand, and >128KB explicit truncation
   const currentSelectedThreadId = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().selectedThreadId`);
   if (currentSelectedThreadId !== hydrationThreadId) {
     await cdpClient.clickSelector(`[data-testid="thread-item-${hydrationThreadId}"] button:nth-of-type(2)`);
-    await sleep(200);
+    await cdpClient.nextFrame();
   }
   const expectedFullHydration = [
     { id: h1Done.id, bytes: h1Done.output_bytes, heading: "第一轮核心结论" },
@@ -45,7 +45,7 @@ export async function runRunsPhase(ctx) {
   ];
   let hydrationReady = false;
   let lastHydrationDbg = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const check = await cdpClient.evalJS(`
       (() => {
         const enc = new TextEncoder();
@@ -83,7 +83,7 @@ export async function runRunsPhase(ctx) {
       hydrationReady = true;
       break;
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!hydrationReady) {
     throw new Error(`Multi-turn hydration regression check failed: ${JSON.stringify(lastHydrationDbg)}`);
@@ -95,7 +95,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Expected collapsed long-output toggle button for ${h1Done.id}, got ${JSON.stringify(toggleBefore)}`);
   }
   await cdpClient.clickSelector(toggleBtnSel);
-  await sleep(150);
+  await cdpClient.nextFrame();
   const toggleAfter = await cdpClient.evalJS(`document.querySelector(${JSON.stringify(toggleBtnSel)})?.textContent?.trim() ?? ""`);
   if (!toggleAfter.includes("收起长输出")) {
     throw new Error(`Expected expanded toggle label '收起长输出' after click, got ${JSON.stringify(toggleAfter)}`);
@@ -103,7 +103,7 @@ export async function runRunsPhase(ctx) {
 
   await cdpClient.clickSelector(`[data-testid="load-full-output-${h4Done.id}"]`);
   let h4FullLoaded = false;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const h4FullCheck = await cdpClient.evalJS(`
       (() => {
         const enc = new TextEncoder();
@@ -117,7 +117,7 @@ export async function runRunsPhase(ctx) {
       h4FullLoaded = true;
       break;
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!h4FullLoaded) {
     throw new Error(`Expected clicking load-full-output on >128KB run ${h4Done.id} to hydrate full ${h4Done.output_bytes}B output`);
@@ -132,17 +132,17 @@ export async function runRunsPhase(ctx) {
     'textarea[placeholder*="输入任务指令"]',
     "请核查 macmini repo-alpha 最近构建记录"
   );
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const runsNow = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().runs`);
     const latestForThread = runsNow.find((r) => r.thread_id === doneRunRes.run.thread_id && r.id !== doneRunId);
     if (latestForThread && latestForThread.status === "done") {
       break;
     }
-    if (i === 39) {
+    if (i === 119) {
       const dbg = await cdpClient.evalJS(`({ s: window.__AHUB_EVAL__.getState().selectedThreadId, v: document.querySelector('textarea')?.value })`);
       throw new Error(`Composer Enter-submitted run did not complete via WS: dbg=${JSON.stringify(dbg)} runs=${JSON.stringify(runsNow.map(r => [r.id, r.thread_id, r.status]))}`);
     }
-    await sleep(200);
+    await sleep(67);
   }
   await sleep(250);
 
@@ -191,7 +191,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="open-onboarding-btn"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const agentPromptText = await cdpClient.evalJS(
     `document.querySelector('[data-testid="onboarding-agent-prompt"]')?.textContent ?? ""`
   );
@@ -199,7 +199,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`OnboardingDialog Agent prompt missing bootstrap URL: ${agentPromptText}`);
   }
   await cdpClient.clickSelector('[data-testid="onboarding-tab-skill"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const clientPromptText = await cdpClient.evalJS(
     `document.querySelector('[data-testid="onboarding-client-prompt"]')?.textContent ?? ""`
   );
@@ -218,7 +218,7 @@ export async function runRunsPhase(ctx) {
     );
   }
   await cdpClient.clickSelector('[data-testid="onboarding-dialog"] button[aria-label="关闭"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const dialogStillOpen = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="onboarding-dialog"]'))`
   );
@@ -228,29 +228,29 @@ export async function runRunsPhase(ctx) {
 
   // Test KeysDialog multi-bot node binding + encrypted webhook host rendering & close
   await cdpClient.clickSelector('[data-testid="open-keys-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="keys-dialog"]'))`)) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error("KeysDialog did not open");
     }
-    await sleep(150);
+    await sleep(50);
   }
   await cdpClient.fillInput('[data-testid="key-name-input"]', "ui-multi-bot");
   await cdpClient.fillInput('[data-testid="key-allowed-nodes-input"]', "macmini");
   await cdpClient.fillInput('[data-testid="key-webhook-url-input"]', "https://hooks.x.ai/bot-ui-secret-path");
   await cdpClient.fillInput('[data-testid="key-webhook-key-input"]', "wh_ui_secret_key_99");
   await cdpClient.clickSelector('[data-testid="create-key-btn"]');
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const found = await cdpClient.evalJS(
       `Array.from(document.querySelectorAll('[data-testid^="key-webhook-badge-"]')).some((el) => el.textContent?.includes("Webhook: hooks.x.ai"))`
     );
     if (found) break;
-    if (i === 39) {
+    if (i === 119) {
       throw new Error("Created client key did not display Webhook: hooks.x.ai badge in KeysDialog");
     }
-    await sleep(150);
+    await sleep(50);
   }
   const keysDialogText = await cdpClient.evalJS(
     `document.querySelector('[data-testid="keys-dialog"]')?.textContent ?? ""`
@@ -290,7 +290,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Keys API parity mismatch for ui-multi-bot: ${JSON.stringify(uiCreatedKey)}`);
   }
   await cdpClient.clickSelector('[data-testid="keys-dialog"] button[aria-label="关闭"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const keysDialogStillOpen = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="keys-dialog"]'))`
   );
@@ -328,7 +328,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const tab4 = await cdpClient.evalJS(`({
       hasRoutesBtn: Boolean(document.querySelector('[data-testid="inspector-open-notify-routes-btn"]')),
       hasRetiredSelect: Boolean(document.querySelector('[data-testid="node-default-notify-select"]')),
@@ -340,48 +340,48 @@ export async function runRunsPhase(ctx) {
     if (tab4.hasRoutesBtn && !tab4.hasRetiredSelect && !tab4.hasRetiredBadge) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(`Expected Inspector Tab 4 routes shortcut with retired controls removed, got ${JSON.stringify(tab4)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Click Inspector Tab 4 shortcut -> opens 通知渠道 dialog directly on 路由规则 tab
   await cdpClient.clickSelector('[data-testid="inspector-open-notify-routes-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const routeTabReady = await cdpClient.evalJS(`
       document.querySelector('[data-testid="notify-tab-routes"]')?.getAttribute("data-state") === "active" &&
       Boolean(document.querySelector('[data-testid="notify-routes-panel"]')) &&
       document.querySelector('[data-testid="route-submit-btn"]')?.disabled === false
     `);
     if (routeTabReady) break;
-    if (i === 29) {
+    if (i === 89) {
       throw new Error("Expected Inspector shortcut to open 通知渠道 dialog directly on 路由规则 tab with targets loaded");
     }
-    await sleep(150);
+    await sleep(50);
   }
   await sleep(150);
 
   // Create a bot_webhook route rule for macmini targeting uiCreatedKey
   await cdpClient.clickSelector('[data-testid="route-node-select"]');
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 45; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="route-node-option-macmini"]'))`)) break;
-    await sleep(100);
+    await sleep(40);
   }
   await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 45; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="route-target-option-bot_webhook-${uiCreatedKey.id}"]'))`)) break;
-    await sleep(100);
+    await sleep(40);
   }
   await cdpClient.clickSelector(`[data-testid="route-target-option-bot_webhook-${uiCreatedKey.id}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput('[data-testid="route-name-input"]', "UI Bot Key Route");
   await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
 
   let uiBotRoute = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
     uiBotRoute = rList.find((r) => r.channel_kind === "bot_webhook" && r.channel_id === uiCreatedKey.id) ?? null;
     if (uiBotRoute) {
@@ -394,18 +394,18 @@ export async function runRunsPhase(ctx) {
         break;
       }
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`Expected valid bot_webhook route row for ${uiCreatedKey.id}, got ${JSON.stringify(uiBotRoute)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Revoke bound key -> reopen via Inspector shortcut and verify route row shows invalid badge
   await apiJson(hubUrl, adminToken, `/api/v1/keys/${uiCreatedKey.id}`, { method: "DELETE" });
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inspector-open-notify-routes-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const invalidState = await cdpClient.evalJS(`({
       valid: document.querySelector('[data-testid="notify-route-row-${uiBotRoute.id}"]')?.getAttribute("data-channel-valid"),
       hasBadge: Boolean(document.querySelector('[data-testid="route-invalid-badge-${uiBotRoute.id}"]'))
@@ -413,28 +413,29 @@ export async function runRunsPhase(ctx) {
     if (invalidState.valid === "false" && invalidState.hasBadge) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`Expected bot_webhook route row to show invalid badge after revoking key, got ${JSON.stringify(invalidState)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Cleanly delete the revoked bot_webhook route via UI and close dialog
   await cdpClient.clickSelector(`[data-testid="delete-route-${uiBotRoute.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const gone = await cdpClient.evalJS(`!document.querySelector('[data-testid="notify-route-row-${uiBotRoute.id}"]')`);
     if (gone) break;
-    if (i === 24) throw new Error("Expected deleted bot_webhook route row to disappear");
-    await sleep(150);
+    if (i === 74) throw new Error("Expected deleted bot_webhook route row to disappear");
+    await sleep(50);
   }
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // Return Inspector to 过程事件 tab before 2000-event streaming flood check
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(1)');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
-  // Flood 2000 events and measure streaming CLS (must equal 0) + ring buffer cap (== 500)
+  // Flood 2000 events and measure streaming CLS (must equal 0) + ring buffer cap (== 500) + JSHeapUsedSize ceiling
+  const heapBeforeBytes = await cdpClient.getJsHeapUsedBytes();
   await cdpClient.evalJS(`window.__AHUB_CLS__ = 0; window.__AHUB_CLS_SOURCES__ = [];`);
   const floodRes = await apiJson(hubUrl, adminToken, "/api/v1/runs?wait_ms=0", {
     method: "POST",
@@ -453,14 +454,17 @@ export async function runRunsPhase(ctx) {
   const floodRunId = floodRes.run.id;
 
   let floodCount = 0;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 160; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${floodRunId}`);
     if (r.run.status === "done") {
-      await sleep(350);
-      floodCount = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().eventsByRunId["${floodRunId}"]?.length ?? 0`);
+      for (let w = 0; w < 40; w++) {
+        floodCount = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().eventsByRunId["${floodRunId}"]?.length ?? 0`);
+        if (floodCount === 500) break;
+        await sleep(30);
+      }
       break;
     }
-    await sleep(250);
+    await sleep(80);
   }
   if (floodCount !== 500) {
     throw new Error(`Expected ring buffer capped strictly at 500 after 2000 events, got ${floodCount}`);
@@ -474,25 +478,33 @@ export async function runRunsPhase(ctx) {
   if (floodCls > 0.001) {
     throw new Error(`Expected zero CLS during 2000-event stream & counter updates, got ${floodCls}; sources=${JSON.stringify(floodSources)}`);
   }
+  const heapAfterBytes = await cdpClient.getJsHeapUsedBytes();
+  const heapDeltaBytes = Math.max(0, heapAfterBytes - heapBeforeBytes);
+  if (heapAfterBytes <= 0 || heapDeltaBytes >= 32 * 1024 * 1024) {
+    throw new Error(
+      `Expected bounded JSHeapUsedSize delta (< 32MB) after 2000-event flood + GC, got before=${heapBeforeBytes} after=${heapAfterBytes} delta=${heapDeltaBytes}`
+    );
+  }
   ctx.metrics.floodCount = floodCount;
   ctx.metrics.floodCls = floodCls;
+  ctx.metrics.heapDeltaBytes = heapDeltaBytes;
 
   // Screenshot 2: desktop-light-active.png (via real user click on theme toggle)
   await cdpClient.clickSelector('[data-testid="theme-toggle-btn"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   await cdpClient.screenshot(path.join(screenshotDir, "desktop-light-active.png"));
   ctx.metrics.screenshotsWritten += 1;
 
   // Switch back to Dark theme for approval + DnD queue screenshots
   await cdpClient.clickSelector('[data-testid="theme-toggle-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // Verify 4-level node -> agent -> model -> effort Composer cascade + codex ultra dispatch
   await cdpClient.clickSelector('[data-testid="switch-to-new-thread-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector("#composer-agent");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const macAgents = await cdpClient.evalJS(
     `Array.from(document.querySelectorAll('[data-testid^="composer-agent-option-"]')).map(el => el.getAttribute("data-testid"))`
   );
@@ -500,7 +512,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Expected macmini agent options [agy, codex], got ${JSON.stringify(macAgents)}`);
   }
   await cdpClient.clickSelector('[data-testid="composer-agent-option-agy"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const agyDefaultState = await cdpClient.evalJS(`({
     model: window.__AHUB_EVAL__.getState().composer.model,
     effort: window.__AHUB_EVAL__.getState().composer.effort,
@@ -519,9 +531,9 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector("#composer-model");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-model-option-gemini-pro-orchestrator"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const orchEffortState = await cdpClient.evalJS(`({
     disabled: Boolean(document.querySelector('#composer-effort')?.disabled),
     effort: window.__AHUB_EVAL__.getState().composer.effort
@@ -533,11 +545,11 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector("#composer-node");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-node-option-mbp"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector("#composer-agent");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const mbpAgents = await cdpClient.evalJS(
     `Array.from(document.querySelectorAll('[data-testid^="composer-agent-option-"]')).map(el => el.getAttribute("data-testid"))`
   );
@@ -552,9 +564,9 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Expected mbp agent options [pi, omp, custom-acp], got ${JSON.stringify(mbpAgents)}`);
   }
   await cdpClient.clickSelector('[data-testid="composer-agent-option-omp"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector("#composer-model");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const hasOmpSonnet = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="composer-model-option-anthropic/claude-sonnet-4-5"]'))`
   );
@@ -562,12 +574,12 @@ export async function runRunsPhase(ctx) {
     throw new Error("Expected omp model option anthropic/claude-sonnet-4-5 on mbp");
   }
   await cdpClient.clickSelector('[data-testid="composer-model-option-anthropic/claude-sonnet-4-5"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector("#composer-node");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-node-option-macmini"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const switchedAgyState = await cdpClient.evalJS(`({
     agent: window.__AHUB_EVAL__.getState().composer.agent,
     model: window.__AHUB_EVAL__.getState().composer.model,
@@ -583,12 +595,12 @@ export async function runRunsPhase(ctx) {
     );
   }
   await cdpClient.clickSelector("#composer-agent");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-agent-option-codex"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector("#composer-model");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const hasHiddenCodexModel = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="composer-model-option-codex-internal-hidden"]'))`
   );
@@ -596,7 +608,7 @@ export async function runRunsPhase(ctx) {
     throw new Error("Hidden codex model (visibility=hide) unexpectedly rendered in model options");
   }
   await cdpClient.clickSelector('[data-testid="composer-model-option-gpt-5.6-sol"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   const codexEffortDisabled = await cdpClient.evalJS(
     `Boolean(document.querySelector('#composer-effort')?.disabled)`
@@ -605,9 +617,9 @@ export async function runRunsPhase(ctx) {
     throw new Error("Expected #composer-effort enabled for codex gpt-5.6-sol");
   }
   await cdpClient.clickSelector("#composer-effort");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-effort-option-ultra"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   const beforeCodexIds = await cdpClient.evalJS(
     `window.__AHUB_EVAL__.getState().runs.map(r => r.id)`
@@ -640,17 +652,17 @@ export async function runRunsPhase(ctx) {
   // Wave 3 (A1 + S1): verify dynamic custom/ACP agent appears in Composer without Web code changes,
   // dispatches end-to-end via ACPDriver, renders ACP protocol badge + structured run metadata panel (zero retired run-cmd-preview)
   await cdpClient.clickSelector('[data-testid="switch-to-new-thread-btn"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector("#composer-node");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-node-option-mbp"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector("#composer-agent");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="composer-agent-option-custom-acp"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector("#composer-model");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const hasAcpFastModel = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="composer-model-option-fake-acp/model-fast"]'))`
   );
@@ -658,7 +670,7 @@ export async function runRunsPhase(ctx) {
     throw new Error("Expected dynamic custom-acp model option fake-acp/model-fast in Composer");
   }
   await cdpClient.clickSelector('[data-testid="composer-model-option-fake-acp/model-fast"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   const beforeAcpIds = await cdpClient.evalJS(
     `window.__AHUB_EVAL__.getState().runs.map(r => r.id)`
@@ -668,16 +680,16 @@ export async function runRunsPhase(ctx) {
     "验证 custom-acp 动态调度与结构化元数据"
   );
   let createdAcpRun = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const runsNow = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().runs`);
     createdAcpRun = runsNow.find(
       (r) => !beforeAcpIds.includes(r.id) && r.agent === "custom-acp" && r.status === "done"
     );
     if (createdAcpRun) break;
-    if (i === 39) {
+    if (i === 119) {
       throw new Error(`Dynamic custom-acp run did not complete: ${JSON.stringify(runsNow.slice(0, 5))}`);
     }
-    await sleep(200);
+    await sleep(67);
   }
   const apiAcpRun = (await apiJson(hubUrl, adminToken, `/api/v1/runs/${createdAcpRun.id}`)).run;
   if (
@@ -688,7 +700,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`D1 parity mismatch for custom-acp run: ${JSON.stringify(apiAcpRun)}`);
   }
   await cdpClient.clickSelector(`[data-testid="toggle-run-meta-${createdAcpRun.id}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   const acpUiMeta = await cdpClient.evalJS(`({
     protocolBadge: document.querySelector('[data-testid="run-protocol-badge-${createdAcpRun.id}"]')?.textContent?.trim() ?? "",
     metaPanelText: document.querySelector('[data-testid="run-meta-panel-${createdAcpRun.id}"]')?.textContent ?? "",
@@ -714,7 +726,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="fleet-tab-nodes"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const nodesTabOpen = await cdpClient.evalJS(`({
     nodesActive: document.querySelector('[data-testid="fleet-tab-nodes"]')?.getAttribute("data-state") === "active",
     hasMacRow: Boolean(document.querySelector('[data-testid="node-row-macmini"]')),
@@ -734,7 +746,7 @@ export async function runRunsPhase(ctx) {
 
   // Collapse macmini workspaces independently while keeping mbp expanded
   await cdpClient.clickSelector('[data-testid="toggle-ws-macmini"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const macCollapsedState = await cdpClient.evalJS(`({
     macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
@@ -746,7 +758,7 @@ export async function runRunsPhase(ctx) {
 
   // Expand macmini again individually
   await cdpClient.clickSelector('[data-testid="toggle-ws-macmini"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const macReexpandedState = await cdpClient.evalJS(`({
     macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]'))
@@ -757,7 +769,7 @@ export async function runRunsPhase(ctx) {
 
   // Collapse all then expand all via global toggle
   await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const allCollapsed = await cdpClient.evalJS(`({
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
@@ -766,7 +778,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Expected toggle-all-node-ws to collapse all workspaces, got ${JSON.stringify(allCollapsed)}`);
   }
   await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const allReexpanded = await cdpClient.evalJS(`({
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
@@ -777,7 +789,7 @@ export async function runRunsPhase(ctx) {
 
   // Clicking a workspace chip selects node+workdir in new mode
   await cdpClient.clickSelector('[data-testid="workspace-chip-mbp-repo-web"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const afterPickWs = await cdpClient.evalJS(`({
     nodeId: window.__AHUB_EVAL__.getState().composer.nodeId,
     mode: window.__AHUB_EVAL__.getState().composer.mode
@@ -788,7 +800,7 @@ export async function runRunsPhase(ctx) {
 
   // Switch back to 会话 tab so subsequent thread row selections operate cleanly
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const backToThreads = await cdpClient.evalJS(
     `document.querySelector('[data-testid="fleet-tab-threads"]')?.getAttribute("data-state") === "active"`
   );
@@ -797,13 +809,13 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.setViewport(1440, 420, false);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "desktop-1440x420-overflowing-panes");
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(1)');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // Seed blocking soft_approval run + 2 queued runs for approval & DnD reorder tests
   const approvalRes = await apiJson(hubUrl, adminToken, "/api/v1/runs?wait_ms=0", {
@@ -849,10 +861,10 @@ export async function runRunsPhase(ctx) {
     })
   });
 
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = await apiJson(hubUrl, adminToken, `/api/v1/runs/${approvalRunId}`);
     if (r.run.status === "needs_approval") break;
-    await sleep(200);
+    await sleep(67);
   }
   await sleep(250);
   await cdpClient.clickSelector(`[data-testid="thread-item-${approvalRes.run.thread_id}"] button:nth-of-type(2)`);
@@ -927,11 +939,11 @@ export async function runRunsPhase(ctx) {
     await cdpTab2.connect();
     await cdpTab2.send("Page.addScriptToEvaluateOnNewDocument", { source: evalInitScript });
     await cdpTab2.send("Page.navigate", { url: `${hubUrl}/?token=${adminToken}` });
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 120; i++) {
       const ok2 = await cdpTab2.evalJS(`window.__AHUB_EVAL__?.getState()?.streamStatus === "connected"`);
       if (ok2) break;
-      if (i === 39) throw new Error("Tab 2 failed to connect /ws/stream in time");
-      await sleep(200);
+      if (i === 119) throw new Error("Tab 2 failed to connect /ws/stream in time");
+      await sleep(67);
     }
     await cdpClient.evalJS(`window.__AHUB_CAPTURED_NOTIFS__ = []`);
     await cdpTab2.evalJS(`window.__AHUB_CAPTURED_NOTIFS__ = []`);
@@ -951,7 +963,7 @@ export async function runRunsPhase(ctx) {
     });
     e1Id = e1Res.event.id;
 
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 90; i++) {
       const c1 = await cdpClient.evalJS(
         `window.__AHUB_EVAL__.getState().nativeEvents.some(e => e.id === ${JSON.stringify(e1Id)})`
       );
@@ -959,8 +971,8 @@ export async function runRunsPhase(ctx) {
         `window.__AHUB_EVAL__.getState().nativeEvents.some(e => e.id === ${JSON.stringify(e1Id)})`
       );
       if (c1 && c2) break;
-      if (i === 29) throw new Error("E1 did not propagate to both tabs over /ws/stream");
-      await sleep(150);
+      if (i === 89) throw new Error("E1 did not propagate to both tabs over /ws/stream");
+      await sleep(50);
     }
     await sleep(350);
     const tab1NotifsA = await cdpClient.evalJS(`window.__AHUB_CAPTURED_NOTIFS__`);
@@ -973,15 +985,15 @@ export async function runRunsPhase(ctx) {
 
     // M4 Step B: Web Push subscription, test notification, active-push in-page suppression, and sw.js delivery
     await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 60; i++) {
       if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="browser-notify-dialog"]'))`)) {
         break;
       }
-      await sleep(100);
+      await sleep(40);
     }
     await cdpClient.clickSelector('[data-testid="enable-browser-push-btn"]');
     let createdSub = null;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 90; i++) {
       createdSub = await cdpClient.evalJS(`
         (() => {
           const s = window.__AHUB_EVAL__.getState();
@@ -993,8 +1005,8 @@ export async function runRunsPhase(ctx) {
         })()
       `);
       if (createdSub) break;
-      if (i === 29) throw new Error("Web Push subscription did not reach active state");
-      await sleep(150);
+      if (i === 89) throw new Error("Web Push subscription did not reach active state");
+      await sleep(50);
     }
     if (!createdSub.endpoint_host.startsWith("127.0.0.1:")) {
       throw new Error(`Expected mock push endpoint_host, got ${createdSub.endpoint_host}`);
@@ -1002,20 +1014,20 @@ export async function runRunsPhase(ctx) {
 
     mockPushGateway.requests.length = 0;
     await cdpClient.clickSelector(`[data-testid="test-push-sub-${createdSub.id}"]`);
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 75; i++) {
       const testText = await cdpClient.evalJS(
         `document.querySelector('[data-testid="test-push-result-${createdSub.id}"]')?.textContent ?? ""`
       );
       if (testText.includes("201") && mockPushGateway.requests.length === 1) break;
-      if (i === 24) throw new Error(`Test push notification failed: text=${testText} reqs=${JSON.stringify(mockPushGateway.requests)}`);
-      await sleep(150);
+      if (i === 74) throw new Error(`Test push notification failed: text=${testText} reqs=${JSON.stringify(mockPushGateway.requests)}`);
+      await sleep(50);
     }
     if (!mockPushGateway.requests[0].vapidVerified || mockPushGateway.requests[0].payload?.kind !== "test") {
       throw new Error(`Test push payload/VAPID invalid: ${JSON.stringify(mockPushGateway.requests[0])}`);
     }
 
     await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-    await sleep(200);
+    await cdpClient.nextFrame();
     mockPushGateway.requests.length = 0;
     await cdpClient.evalJS(`window.__AHUB_CAPTURED_NOTIFS__ = []`);
     await cdpTab2.evalJS(`window.__AHUB_CAPTURED_NOTIFS__ = []`);
@@ -1023,13 +1035,13 @@ export async function runRunsPhase(ctx) {
     // Sync subscription state into Tab 2 before E2 arrives so Tab 2 knows Web Push is active on this browser origin too
     await cdpTab2.evalJS(`localStorage.setItem("__ahub_eval_mock_push_active__", "1")`);
     await cdpTab2.send("Page.reload");
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 120; i++) {
       const ready2 = await cdpTab2.evalJS(
         `window.__AHUB_EVAL__?.getState()?.streamStatus === "connected" && window.__AHUB_EVAL__?.getState()?.pushSubscriptions?.length === 1`
       );
       if (ready2) break;
-      if (i === 39) throw new Error("Tab 2 timed out waiting for streamStatus === connected after Page.reload");
-      await sleep(200);
+      if (i === 119) throw new Error("Tab 2 timed out waiting for streamStatus === connected after Page.reload");
+      await sleep(67);
     }
 
     const e2Res = await apiJson(hubUrl, macKey.token, "/api/v1/nodes/macmini/native-events", {
@@ -1047,10 +1059,10 @@ export async function runRunsPhase(ctx) {
     });
     e2Id = e2Res.event.id;
 
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 180; i++) {
       if (mockPushGateway.requests.length >= 1) break;
-      if (i === 59) throw new Error("Timed out waiting for Web Push delivery of E2 on mock Push gateway");
-      await sleep(200);
+      if (i === 179) throw new Error("Timed out waiting for Web Push delivery of E2 on mock Push gateway");
+      await sleep(67);
     }
     const e2Push = mockPushGateway.requests[0];
     if (!e2Push.vapidVerified || e2Push.payload?.kind !== "native_event" || e2Push.payload?.id !== e2Id) {
@@ -1076,7 +1088,7 @@ export async function runRunsPhase(ctx) {
       data: JSON.stringify(e2Push.payload)
     });
     let swShown = false;
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 60; i++) {
       swShown = await cdpClient.evalJS(`
         (async () => {
           const reg = await navigator.serviceWorker.getRegistration("/");
@@ -1085,7 +1097,7 @@ export async function runRunsPhase(ctx) {
         })()
       `);
       if (swShown) break;
-      await sleep(150);
+      await sleep(50);
     }
     if (!swShown) {
       throw new Error("Real sw.js push handler did not call showNotification for E2 payload");
@@ -1098,7 +1110,7 @@ export async function runRunsPhase(ctx) {
 
   // M4 Step C: NativeActivityPane read-only UI, same-session superseded convergence, ack, & grok takeover
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const nativePaneCheck = await cdpClient.evalJS(`({
     hasPane: Boolean(document.querySelector('[data-testid="native-activity-pane"]')),
     fakeInputs: document.querySelectorAll('[data-testid="native-activity-pane"] textarea, [data-testid="native-activity-pane"] form').length,
@@ -1129,7 +1141,7 @@ export async function runRunsPhase(ctx) {
     })
   });
   const e3Id = e3Res.event.id;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const conv = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__.getState();
@@ -1139,14 +1151,14 @@ export async function runRunsPhase(ctx) {
       })()
     `);
     if (conv.hasE3 && conv.e1State === "superseded" && conv.openCount === 1) break;
-    if (i === 29) throw new Error(`Expected E1 to converge to superseded & openCount=1, got ${JSON.stringify(conv)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Expected E1 to converge to superseded & openCount=1, got ${JSON.stringify(conv)}`);
+    await sleep(50);
   }
 
   await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_2"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="ack-native-event-${e2Id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const acked = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__.getState();
@@ -1156,8 +1168,8 @@ export async function runRunsPhase(ctx) {
       })()
     `);
     if (acked.state === "acked" && acked.rowAttr === "acked" && acked.openCount === 0) break;
-    if (i === 24) throw new Error(`Ack convergence failed for E2: ${JSON.stringify(acked)}`);
-    await sleep(150);
+    if (i === 74) throw new Error(`Ack convergence failed for E2: ${JSON.stringify(acked)}`);
+    await sleep(50);
   }
 
   // Test grok native event takeover fallback notice
@@ -1175,7 +1187,7 @@ export async function runRunsPhase(ctx) {
     })
   });
   const grokSessionKey = `macmini:grok:${wsAlpha}`;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     if (
       await cdpClient.evalJS(
         `Boolean(document.querySelector('[data-testid="native-session-item-${grokSessionKey}"]'))`
@@ -1183,12 +1195,12 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    await sleep(150);
+    await sleep(50);
   }
   await cdpClient.clickSelector(`[data-testid="native-session-item-${grokSessionKey}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="native-to-controlled-btn"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const takeoverState = await cdpClient.evalJS(`({
     centerMode: window.__AHUB_EVAL__.getState().centerMode,
     composer: window.__AHUB_EVAL__.getState().composer,
@@ -1222,14 +1234,14 @@ export async function runRunsPhase(ctx) {
   });
   const e4Id = e4Res.event.id;
   let failedDelivery = null;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 180; i++) {
     const detail = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${e4Id}`);
     failedDelivery = detail.deliveries.find(
       (d) => d.channel_kind === "web_push" && d.status === "failed"
     );
     if (failedDelivery) break;
-    if (i === 59) throw new Error(`Expected E4 web_push delivery to fail with 403, got ${JSON.stringify(detail)}`);
-    await sleep(200);
+    if (i === 179) throw new Error(`Expected E4 web_push delivery to fail with 403, got ${JSON.stringify(detail)}`);
+    await sleep(67);
   }
   if (failedDelivery.http_status !== 403 || failedDelivery.error_code !== "PUSH_REJECTED_403") {
     throw new Error(`Unexpected failed delivery metadata: ${JSON.stringify(failedDelivery)}`);
@@ -1245,19 +1257,19 @@ export async function runRunsPhase(ctx) {
   });
 
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_4"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(5)');
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const dlvDom = await cdpClient.evalJS(`({
       status: document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.getAttribute("data-delivery-status"),
       text: document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.textContent ?? "",
       hasRedeliver: Boolean(document.querySelector('[data-testid="redeliver-btn-${failedDelivery.id}"]'))
     })`);
     if (dlvDom.status === "failed" && dlvDom.text.includes("403") && dlvDom.hasRedeliver) break;
-    if (i === 24) throw new Error(`InspectorPane Tab 5 did not render failed 403 delivery: ${JSON.stringify(dlvDom)}`);
-    await sleep(150);
+    if (i === 74) throw new Error(`InspectorPane Tab 5 did not render failed 403 delivery: ${JSON.stringify(dlvDom)}`);
+    await sleep(50);
   }
   await sleep(1000);
   if (e4DetailRequests.length === 0 || e4DetailRequests.length > 3) {
@@ -1269,7 +1281,7 @@ export async function runRunsPhase(ctx) {
   mockPushGateway.state.statusOverride = 201;
   mockPushGateway.requests.length = 0;
   await cdpClient.clickSelector(`[data-testid="redeliver-btn-${failedDelivery.id}"]`);
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 180; i++) {
     const domStatus = await cdpClient.evalJS(
       `document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.getAttribute("data-delivery-status")`
     );
@@ -1277,8 +1289,8 @@ export async function runRunsPhase(ctx) {
       `document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.textContent ?? ""`
     );
     if (domStatus === "sent" && domText.includes("201")) break;
-    if (i === 59) throw new Error(`Single-channel redeliver did not converge to sent/201 in DOM: status=${domStatus} text=${domText}`);
-    await sleep(200);
+    if (i === 179) throw new Error(`Single-channel redeliver did not converge to sent/201 in DOM: status=${domStatus} text=${domText}`);
+    await sleep(67);
   }
   const apiE4After = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${e4Id}`);
   const apiDlvAfter = apiE4After.deliveries.find((d) => d.id === failedDelivery.id);
@@ -1287,7 +1299,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector(`[data-testid="ack-native-event-${e4Id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // M4 Step E: Inspector shortcut -> 通知渠道 → 路由规则 bot_webhook delivery parity, External Channels (Bark / Discord), Device+Project Routes & Zero Secret Leakage
   const defaultBotKey = await apiJson(hubUrl, adminToken, "/api/v1/keys", {
@@ -1303,7 +1315,7 @@ export async function runRunsPhase(ctx) {
 
   // Verify Inspector Tab 4 exposes only the routes shortcut (no retired node default notify toggles)
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const tab4State = await cdpClient.evalJS(`({
       hasRetiredSelect: Boolean(document.querySelector('[data-testid="node-default-notify-select"]')),
       hasRetiredToggle: Boolean(document.querySelector('[data-testid="node-notify-event-toggle-run_needs_approval"]')),
@@ -1312,42 +1324,42 @@ export async function runRunsPhase(ctx) {
     if (!tab4State.hasRetiredSelect && !tab4State.hasRetiredToggle && tab4State.hasRoutesLink) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(`Inspector Tab 4 B2 shortcut check failed: ${JSON.stringify(tab4State)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Open 通知渠道 → 路由规则 via Inspector shortcut and configure a bot_webhook route rule for macmini
   await cdpClient.clickSelector('[data-testid="inspector-open-notify-routes-btn"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const ready = await cdpClient.evalJS(
       `document.querySelector('[data-testid="notify-tab-routes"]')?.getAttribute("data-state") === "active" && Boolean(document.querySelector('[data-testid="notify-routes-panel"]')) && document.querySelector('[data-testid="route-submit-btn"]')?.disabled === false`
     );
     if (ready) break;
-    if (i === 29) throw new Error("Inspector shortcut did not open 通知渠道 → 路由规则 with targets loaded");
-    await sleep(150);
+    if (i === 89) throw new Error("Inspector shortcut did not open 通知渠道 → 路由规则 with targets loaded");
+    await sleep(50);
   }
   await sleep(150);
   await cdpClient.clickSelector('[data-testid="route-node-select"]');
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 45; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="route-node-option-macmini"]'))`)) break;
-    await sleep(100);
+    await sleep(40);
   }
   await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 45; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="route-target-option-bot_webhook-${defaultBotKey.key.id}"]'))`)) break;
-    await sleep(100);
+    await sleep(40);
   }
   await cdpClient.clickSelector(`[data-testid="route-target-option-bot_webhook-${defaultBotKey.key.id}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput('[data-testid="route-name-input"]', "Macmini Bot Webhook Rule");
   await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
 
   let botWebhookRoute = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
     botWebhookRoute =
       rList.find((r) => r.channel_kind === "bot_webhook" && r.channel_id === defaultBotKey.key.id) ?? null;
@@ -1359,11 +1371,11 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) throw new Error(`Bot webhook route did not render: ${JSON.stringify(rList)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Bot webhook route did not render: ${JSON.stringify(rList)}`);
+    await sleep(50);
   }
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // Default 4-key route filter excludes native_turn_summary (stays quiet) and includes native_interaction_needed (delivers via route_mode="rule")
   mockExtNotifyServer.botWebhookRequests.length = 0;
@@ -1410,18 +1422,18 @@ export async function runRunsPhase(ctx) {
     })
   });
   let botRuleDlv = null;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 180; i++) {
     const detail = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eBotRuleHitRes.event.id}`);
     botRuleDlv = detail.deliveries.find(
       (d) => d.channel_kind === "bot_webhook" && d.channel_id === defaultBotKey.key.id && d.status === "sent"
     );
     if (botRuleDlv && mockExtNotifyServer.botWebhookRequests.length === 1) break;
-    if (i === 59) {
+    if (i === 179) {
       throw new Error(
         `Expected bot_webhook route rule delivery to succeed, deliveries=${JSON.stringify(detail.deliveries)} botReqs=${mockExtNotifyServer.botWebhookRequests.length}`
       );
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (botRuleDlv.route_mode !== "rule" || botRuleDlv.http_status !== 200) {
     throw new Error(`Unexpected bot_webhook route delivery metadata: ${JSON.stringify(botRuleDlv)}`);
@@ -1435,22 +1447,22 @@ export async function runRunsPhase(ctx) {
 
   // Open 通知渠道 dialog, verify default tab is 浏览器推送, then switch to 外部渠道
   await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     const dlgReady = await cdpClient.evalJS(
       `document.querySelector('[data-testid="notify-tab-webpush"]')?.getAttribute("data-state") === "active"`
     );
     if (dlgReady) break;
-    if (i === 19) throw new Error("Expected 通知渠道 dialog to open with 浏览器推送 active by default");
-    await sleep(100);
+    if (i === 59) throw new Error("Expected 通知渠道 dialog to open with 浏览器推送 active by default");
+    await sleep(40);
   }
 
   await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="external-channels-panel"]'))`)) {
       break;
     }
-    if (i === 19) throw new Error("External channels tab panel did not mount");
-    await sleep(100);
+    if (i === 59) throw new Error("External channels tab panel did not mount");
+    await sleep(40);
   }
 
   // Create Bark channel using full URL auto-split (empty device_key)
@@ -1465,7 +1477,7 @@ export async function runRunsPhase(ctx) {
   await cdpClient.clickSelector('[data-testid="channel-submit-btn"]');
 
   let barkCh = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const chList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
     barkCh = chList.find((c) => c.kind === "bark" && c.name === "CDP Bark Alpha") ?? null;
     if (
@@ -1476,13 +1488,13 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) throw new Error(`Created Bark channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Created Bark channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
+    await sleep(50);
   }
 
   // Create Discord channel
   await cdpClient.clickSelector('[data-testid="channel-kind-discord"]');
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput('[data-testid="channel-name-input"]', "CDP Discord Alpha");
   await cdpClient.fillInput(
     '[data-testid="channel-discord-webhook-input"]',
@@ -1492,7 +1504,7 @@ export async function runRunsPhase(ctx) {
   await cdpClient.clickSelector('[data-testid="channel-submit-btn"]');
 
   let discordCh = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const chList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
     discordCh = chList.find((c) => c.kind === "discord" && c.name === "CDP Discord Alpha") ?? null;
     if (
@@ -1503,8 +1515,8 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) throw new Error(`Created Discord channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Created Discord channel did not appear in UI/D1: ${JSON.stringify(chList)}`);
+    await sleep(50);
   }
 
   // Assert zero secret leakage in REST JSON and browser DOM (including input values)
@@ -1528,19 +1540,19 @@ export async function runRunsPhase(ctx) {
   mockExtNotifyServer.barkRequests.length = 0;
   mockExtNotifyServer.discordRequests.length = 0;
   await cdpClient.clickSelector(`[data-testid="test-channel-${barkCh.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const resText = await cdpClient.evalJS(
       `document.querySelector('[data-testid="test-channel-result-${barkCh.id}"]')?.textContent ?? ""`
     );
     if (resText.includes("送达成功") && resText.includes("200") && mockExtNotifyServer.barkRequests.length === 1) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(
         `Bark channel test failed: text=${resText} reqs=${JSON.stringify(mockExtNotifyServer.barkRequests)}`
       );
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (
     mockExtNotifyServer.barkRequests[0].body?.device_key !== barkSecretKey ||
@@ -1550,19 +1562,19 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector(`[data-testid="test-channel-${discordCh.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const resText = await cdpClient.evalJS(
       `document.querySelector('[data-testid="test-channel-result-${discordCh.id}"]')?.textContent ?? ""`
     );
     if (resText.includes("送达成功") && resText.includes("204") && mockExtNotifyServer.discordRequests.length === 1) {
       break;
     }
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(
         `Discord channel test failed: text=${resText} reqs=${JSON.stringify(mockExtNotifyServer.discordRequests)}`
       );
     }
-    await sleep(150);
+    await sleep(50);
   }
   if (
     mockExtNotifyServer.discordRequests[0].body?.username !== "ahub-eval" ||
@@ -1575,31 +1587,31 @@ export async function runRunsPhase(ctx) {
 
   // Switch to 路由规则 and create (macmini, repo-alpha) -> Bark & Discord rules
   await cdpClient.clickSelector('[data-testid="notify-tab-routes"]');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="notify-routes-panel"]'))`)) {
       break;
     }
-    if (i === 19) throw new Error("Notify routes tab panel did not mount");
-    await sleep(100);
+    if (i === 59) throw new Error("Notify routes tab panel did not mount");
+    await sleep(40);
   }
 
   await cdpClient.clickSelector('[data-testid="route-node-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-project-chip-repo-alpha"]');
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="route-target-option-bark-${barkCh.id}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-event-toggle-native_turn_summary"]');
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput('[data-testid="route-name-input"]', "Alpha Bark Rule");
   await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
 
   let barkRoute = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
     barkRoute = rList.find((r) => r.channel_id === barkCh.id && r.project_match === "repo-alpha") ?? null;
     if (
@@ -1610,25 +1622,25 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) throw new Error(`Created Bark route did not render: ${JSON.stringify(rList)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Created Bark route did not render: ${JSON.stringify(rList)}`);
+    await sleep(50);
   }
 
   await cdpClient.clickSelector('[data-testid="route-node-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-node-option-macmini"]');
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-project-chip-repo-alpha"]');
-  await sleep(100);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="route-target-select"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="route-target-option-discord-${discordCh.id}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.fillInput('[data-testid="route-name-input"]', "Alpha Discord Rule");
   await cdpClient.clickSelector('[data-testid="route-submit-btn"]');
 
   let discordRoute = null;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const rList = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
     discordRoute =
       rList.find((r) => r.channel_id === discordCh.id && r.project_match === "repo-alpha") ?? null;
@@ -1640,8 +1652,8 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) throw new Error(`Created Discord route did not render: ${JSON.stringify(rList)}`);
-    await sleep(150);
+    if (i === 89) throw new Error(`Created Discord route did not render: ${JSON.stringify(rList)}`);
+    await sleep(50);
   }
 
   const routeRowCheck = await cdpClient.evalJS(`({
@@ -1662,7 +1674,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   // Fire non-matching (wsBeta) vs matching (wsAlpha) interaction_needed events for immediate 0s delivery
   mockExtNotifyServer.barkRequests.length = 0;
@@ -1709,7 +1721,7 @@ export async function runRunsPhase(ctx) {
 
   let alphaBarkDlv = null;
   let alphaDiscordDlv = null;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 180; i++) {
     const detail = await apiJson(hubUrl, adminToken, `/api/v1/native-events/${eAlphaId}`);
     alphaBarkDlv = detail.deliveries.find((d) => d.channel_kind === "bark" && d.status === "sent");
     alphaDiscordDlv = detail.deliveries.find(
@@ -1723,12 +1735,12 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 59) {
+    if (i === 179) {
       throw new Error(
         `Matching wsAlpha event did not deliver to Bark & Discord: deliveries=${JSON.stringify(detail.deliveries)} bark=${mockExtNotifyServer.barkRequests.length} discord=${mockExtNotifyServer.discordRequests.length}`
       );
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (
     alphaBarkDlv.http_status !== 200 ||
@@ -1743,8 +1755,8 @@ export async function runRunsPhase(ctx) {
 
   // Verify Inspector Tab 5 renders bark (sent / HTTP 200 / 规则路由) & discord (sent / HTTP 204 / 规则路由)
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
-  await sleep(200);
-  for (let i = 0; i < 25; i++) {
+  await cdpClient.nextFrame();
+  for (let i = 0; i < 75; i++) {
     if (
       await cdpClient.evalJS(
         `Boolean(document.querySelector('[data-testid="native-session-item-macmini:claude:sess_cdp_route_alpha"]'))`
@@ -1752,13 +1764,13 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 24) throw new Error("sess_cdp_route_alpha did not appear in NativeActivityPane");
-    await sleep(150);
+    if (i === 74) throw new Error("sess_cdp_route_alpha did not appear in NativeActivityPane");
+    await sleep(50);
   }
   await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_route_alpha"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(5)');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const extDlvDom = await cdpClient.evalJS(`({
       barkStatus: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-delivery-status"),
       barkKind: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-channel-kind"),
@@ -1785,10 +1797,10 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 29) {
+    if (i === 89) {
       throw new Error(`Inspector Tab 5 Bark/Discord ledger parity failed: ${JSON.stringify(extDlvDom)}`);
     }
-    await sleep(150);
+    await sleep(50);
   }
 
   // Clean up test native events, routes, and external channels via UI so downstream phases start clean
@@ -1802,11 +1814,11 @@ export async function runRunsPhase(ctx) {
   });
 
   await cdpClient.clickSelector('[data-testid="open-browser-notify-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="notify-tab-routes"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="delete-route-${barkRoute.id}"]`);
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     if (
       await cdpClient.evalJS(
         `!document.querySelector('[data-testid="notify-route-row-${barkRoute.id}"]')`
@@ -1814,33 +1826,33 @@ export async function runRunsPhase(ctx) {
     ) {
       break;
     }
-    if (i === 19) throw new Error("Failed to delete Bark route via UI");
-    await sleep(150);
+    if (i === 59) throw new Error("Failed to delete Bark route via UI");
+    await sleep(50);
   }
   await cdpClient.clickSelector('[data-testid="notify-tab-channels"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="delete-channel-${barkCh.id}"]`);
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="delete-channel-${discordCh.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const chAfter = (await apiJson(hubUrl, adminToken, "/api/v1/notify-channels")).channels;
     const rtAfter = (await apiJson(hubUrl, adminToken, "/api/v1/notify-routes")).routes;
     if (chAfter.length === 0 && rtAfter.length === 0) break;
-    if (i === 24) {
+    if (i === 74) {
       throw new Error(
         `Expected clean channel/route cleanup (including cascade delete), got channels=${chAfter.length} routes=${rtAfter.length}`
       );
     }
-    await sleep(150);
+    await sleep(50);
   }
   await cdpClient.clickSelector('[data-testid="browser-notify-dialog"] button[aria-label="关闭"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="thread-item-${doneRunRes.run.thread_id}"] button:nth-of-type(2)`);
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(1)');
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   const extraScreenshotDir = process.env.AHUB_EVAL_EXTRA_SCREENSHOT_DIR;
 
@@ -1858,7 +1870,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="mobile-more-menu-btn"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const mobileMenuMetrics = await cdpClient.evalJS(`
     (() => {
       const items = Array.from(document.querySelectorAll('[data-testid="mobile-menu-onboarding"], [data-testid="mobile-menu-keys"], [data-testid="mobile-menu-theme"]'));
@@ -1923,7 +1935,7 @@ export async function runRunsPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="toggle-mobile-composer"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const composerCollapsed = await cdpClient.evalJS(`
     (() => {
       const ta = document.querySelector("#prompt-input");
@@ -1938,7 +1950,7 @@ export async function runRunsPhase(ctx) {
     throw new Error(`Expected toggle-mobile-composer to collapse composer, got ${JSON.stringify(composerCollapsed)}`);
   }
   await cdpClient.clickSelector('[data-testid="toggle-mobile-composer"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const composerExpanded = await cdpClient.evalJS(`
     (() => {
       const ta = document.querySelector("#prompt-input");
@@ -1980,7 +1992,7 @@ export async function runRunsPhase(ctx) {
   }
   await assertViewportContainment(cdpClient, "mobile-390x844-right-drawer");
   await cdpClient.clickSelector('[data-testid="inspector-tab-deliveries"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const rightTab5Active = await cdpClient.evalJS(`
     (() => ({
       activeTab: window.__AHUB_EVAL__.getState().activeTab,
@@ -2000,7 +2012,7 @@ export async function runRunsPhase(ctx) {
     await cdpClient.screenshot(path.join(extraScreenshotDir, "mobile-right-drawer.png"));
   }
   await cdpClient.clickSelector('button[aria-label="关闭抽屉"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector('[data-testid="mobile-left-trigger"]');
   await sleep(300);
@@ -2032,18 +2044,18 @@ export async function runRunsPhase(ctx) {
 
   // Also verify NativeActivityPane mobile 390x844 has 0px horizontal overflow
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="native-session-item-macmini:claude:sess_cdp_4"]`);
-  await sleep(250);
+  await cdpClient.nextFrame();
   await assertViewportContainment(cdpClient, "mobile-390x844-native-pane");
 
   await cdpClient.clickSelector('[data-testid="mobile-left-trigger"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector(`[data-testid="thread-item-${thread2Res.run.thread_id}"] button[aria-label="分叉会话"]`);
   let forkClosedDrawer = false;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const forkState = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__.getState();
@@ -2064,7 +2076,7 @@ export async function runRunsPhase(ctx) {
       forkClosedDrawer = true;
       break;
     }
-    await sleep(200);
+    await sleep(67);
   }
   if (!forkClosedDrawer) {
     throw new Error("Expected forking thread in mobile left drawer to switch to forked thread and close drawer");

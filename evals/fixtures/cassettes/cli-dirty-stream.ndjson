@@ -1,0 +1,18 @@
+]0;pi coding-agent[33mWARN[0m warming local provider cache...
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","broken_json_fragment
+{"type":"session","version":3,"id":"019af0c8-cassette-pi-session","cwd":"/workspace/demo"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"analyzing edge cases"}}
+{"type":"tool_execution_start","toolCallId":"call_cassette_01","toolName":"bash","args":{"command":"go test ./internal/..."}}
+{"type":"tool_execution_update","toolCallId":"call_cassette_01","toolName":"bash","partialResult":{"content":[{"type":"text","text":"ok internal/runner"}]}}
+{"type":"tool_execution_end","toolCallId":"call_cassette_01","toolName":"bash","isError":false,"result":"ok internal/runner 0.42s"}
+{"type":"turn_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","stopReason":"toolUse"},"toolResults":["ok internal/runner 0.42s"]}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","content":[]}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"All cassette checks "}}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"**passed**."}}
+{"type":"message_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","stopReason":"stop","content":[{"type":"thinking","thinking":"done"},{"type":"text","text":"All cassette checks **passed**."}]}}
+{"type":"turn_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","stopReason":"stop"},"toolResults":[]}
+{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":"run checks"}]},{"role":"assistant","provider":"openai-codex","model":"gpt-5.4","stopReason":"stop","content":[{"type":"text","text":"All cassette checks **passed**."}]}]}

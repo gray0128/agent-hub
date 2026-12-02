@@ -173,6 +173,7 @@ func waitNodeStatus(t *testing.T, h *testHarness, nodeID, wantStatus string, tim
 // 3. Fail-Closed dynamic agent allowlist (online & offline persisted capabilities fallback)
 // 4. ACPDriver parity with Substrate I-5 (grandchild kill <= 6s), I-6 (env sanitization), and I-17 (AHUB_RESULT_FILE sandbox & cleanup)
 func TestInvariant_Wave3_CustomAgentAndACPPilot(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	wsRoot := filepath.Join(h.tmpDir, "workspaces", "acp-root")

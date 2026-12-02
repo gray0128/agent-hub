@@ -282,6 +282,7 @@ func s2DialFakeNodeWS(t *testing.T, ctx context.Context, h *testHarness, nodeTok
 // I-12 (F2 + P-01): waiting zero resource isolation, claim skip, node.hello has_pending_runs,
 // diamond DAG CAS wake, /resolve wake, blocked_reason precedence, and PATCH policy on waiting.
 func TestInvariant_Slice2_WaitingAndDAGLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s2-mac-root")
@@ -617,6 +618,7 @@ func TestInvariant_Slice2_WaitingAndDAGLifecycle(t *testing.T) {
 // I-13 (F1 + F3 + P-08): POST /api/v1/plans, quotas (20/60/10), Kahn cycles, idempotency,
 // max_depth=1 multi-step compatibility vs depth=2, client scope/board prefix, cancel cascade, and Slice 1a error.next.
 func TestInvariant_Slice2_PlansValidationScopeAndCancel(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s2p-mac-root")
@@ -1255,6 +1257,7 @@ func TestInvariant_Slice2_PlansValidationScopeAndCancel(t *testing.T) {
 // atomic rebinding of waiting downstream edges only, non-terminal/draining/scope rejections,
 // concurrent retry safety, scheduled_at [+60s,+7d] + Cron wake, and P-04 schedule vs lease reap.
 func TestInvariant_Slice2_RetryImmutabilityAndScheduleWake(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s2r-mac-root")
@@ -1296,7 +1299,7 @@ func TestInvariant_Slice2_RetryImmutabilityAndScheduleWake(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	h.stopDaemon(ephCmd, syscall.SIGKILL)
-	time.Sleep(3500 * time.Millisecond)
+	h.expireRunLeases(runA.ID)
 
 	stReap, rawReap := h.doJSON(http.MethodPost, "/api/v1/admin/reap-leases", h.adminToken, nil)
 	if stReap != http.StatusOK {
@@ -1586,7 +1589,7 @@ func TestInvariant_Slice2_RetryImmutabilityAndScheduleWake(t *testing.T) {
 	}, http.StatusAccepted)
 
 	h.stopDaemon(ephCmd2, syscall.SIGKILL)
-	time.Sleep(3500 * time.Millisecond)
+	h.expireRunLeases(p4A.ID)
 	h.execD1SQL(fmt.Sprintf("UPDATE runs SET scheduled_at = '2020-01-01T00:00:00.000Z' WHERE id = '%s';", p4B.ID))
 
 	schedResp2, err := http.Get(h.hubURL + "/cdn-cgi/handler/scheduled")
@@ -1610,6 +1613,7 @@ func TestInvariant_Slice2_RetryImmutabilityAndScheduleWake(t *testing.T) {
 // secret redaction, actor_profile & source_node preservation, /ws/stream board.message_created,
 // 0 notification_deliveries / 0 push hits, and survival on deleted board_topic_id.
 func TestInvariant_Slice2_TerminalBoardAutoHandoff(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s2h-mac-root")
@@ -1767,7 +1771,7 @@ func TestInvariant_Slice2_TerminalBoardAutoHandoff(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	h.stopDaemon(ephCmd, syscall.SIGKILL)
-	time.Sleep(3500 * time.Millisecond)
+	h.expireRunLeases(reapRun.ID)
 	_, _ = h.doJSON(http.MethodPost, "/api/v1/admin/reap-leases", h.adminToken, nil)
 	_ = s2WaitRunStatus(t, h, h.adminToken, reapRun.ID, "failed", 6*time.Second)
 

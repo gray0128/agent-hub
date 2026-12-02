@@ -131,6 +131,7 @@ func discordCustomIDs(message map[string]interface{}) []string {
 }
 
 func TestInvariant_DiscordInteractions(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	const (
@@ -436,6 +437,120 @@ func TestInvariant_DiscordInteractions(t *testing.T) {
 		}
 		if linkCount != 1 {
 			t.Fatalf("M1: expected exactly 1 deep-link Link button (style: 5) on settled card, got %d in %+v", linkCount, patchHit.Body)
+		}
+	})
+
+	t.Run("I21_StaleCardZeroDuplicateSideEffects", func(t *testing.T) {
+		// 1) Board question answered via REST first -> clicking Discord ans button settles stale card with zero duplicate answer rows.
+		stTop, rawTop := h.doJSON(http.MethodPost, "/api/v1/board/topics", h.adminToken, map[string]interface{}{
+			"channel": "proj/discord-i21",
+			"title":   "I-21 Stale Question Check",
+		})
+		if stTop != http.StatusCreated && stTop != http.StatusOK {
+			t.Fatalf("I-21 create board topic failed (%d): %s", stTop, string(rawTop))
+		}
+		var topEnv struct {
+			Topic struct {
+				ID string `json:"id"`
+			} `json:"topic"`
+		}
+		_ = json.Unmarshal(rawTop, &topEnv)
+
+		stQ, rawQ := h.doJSON(http.MethodPost, "/api/v1/board/topics/"+topEnv.Topic.ID+"/messages", h.adminToken, map[string]interface{}{
+			"kind":             "question",
+			"text_md":          "Proceed with migration?",
+			"question_options": []string{"Approve", "Abort"},
+		})
+		if stQ != http.StatusCreated && stQ != http.StatusOK {
+			t.Fatalf("I-21 post question failed (%d): %s", stQ, string(rawQ))
+		}
+		var qEnv struct {
+			Message struct {
+				ID string `json:"id"`
+			} `json:"message"`
+		}
+		_ = json.Unmarshal(rawQ, &qEnv)
+
+		stAns, rawAns := h.doJSON(http.MethodPost, "/api/v1/board/messages/"+qEnv.Message.ID+"/answer", h.adminToken, map[string]interface{}{
+			"selected_option": "Approve",
+		})
+		if stAns != http.StatusOK {
+			t.Fatalf("I-21 REST answer failed (%d): %s", stAns, string(rawAns))
+		}
+
+		staleAnsClick := interaction(3, userOK, map[string]interface{}{
+			"custom_id":      "ahub:v1:ans:" + qEnv.Message.ID + ":0",
+			"component_type": 2,
+		})
+		stClick, outClick := post(staleAnsClick, true, priv)
+		if stClick != http.StatusOK || outClick["type"] != float64(6) {
+			t.Fatalf("I-21 stale ans click must defer update (type 6), got (%d): %v", stClick, outClick)
+		}
+		ansEdit := h.discord.waitEdit(t, staleAnsClick["token"].(string), 10*time.Second)
+		if content, _ := ansEdit["content"].(string); !strings.Contains(content, "已由其他入口处理") {
+			t.Fatalf("I-21 stale ans edit must report handled elsewhere, got %+v", ansEdit)
+		}
+		if ids := discordCustomIDs(ansEdit); len(ids) != 0 {
+			t.Fatalf("I-21 stale ans edit must remove action buttons, got %v", ids)
+		}
+		if n := h.queryD1Count("SELECT COUNT(*) FROM board_messages WHERE topic_id = '" + topEnv.Topic.ID + "' AND kind = 'answer'"); n != 1 {
+			t.Fatalf("I-21 expected exactly 1 board answer row after stale Discord click, got %d", n)
+		}
+
+		// 2) Failed run retried via REST first -> clicking Discord rty button settles stale card without creating a second retry run.
+		failRec := h.mustRunCLIJSON(`{"directives":[{"op":"exit","code":1}]}`,
+			"run", "--node", "macmini", "--dir", "proj-discord", "--agent", "agy", "--wait", "0s", "-")
+		deadlineFail := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadlineFail) {
+			if h.queryD1Count("SELECT COUNT(*) FROM runs WHERE id = '"+failRec.ID+"' AND status = 'failed'") == 1 {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		stRty, rawRty := h.doJSON(http.MethodPost, "/api/v1/runs/"+failRec.ID+"/retry", h.adminToken, map[string]interface{}{})
+		if stRty != http.StatusCreated && stRty != http.StatusAccepted && stRty != http.StatusOK {
+			t.Fatalf("I-21 REST retry failed (%d): %s", stRty, string(rawRty))
+		}
+
+		staleRtyClick := interaction(3, userOK, map[string]interface{}{
+			"custom_id":      "ahub:v1:rty:" + failRec.ID,
+			"component_type": 2,
+		})
+		stRtyClick, outRtyClick := post(staleRtyClick, true, priv)
+		if stRtyClick != http.StatusOK || outRtyClick["type"] != float64(6) {
+			t.Fatalf("I-21 stale rty click must defer update (type 6), got (%d): %v", stRtyClick, outRtyClick)
+		}
+		rtyEdit := h.discord.waitEdit(t, staleRtyClick["token"].(string), 10*time.Second)
+		if content, _ := rtyEdit["content"].(string); !strings.Contains(content, "已由其他入口处理") {
+			t.Fatalf("I-21 stale rty edit must report handled elsewhere, got %+v", rtyEdit)
+		}
+		if ids := discordCustomIDs(rtyEdit); len(ids) != 0 {
+			t.Fatalf("I-21 stale rty edit must remove action buttons, got %v", ids)
+		}
+		if n := h.queryD1Count("SELECT COUNT(*) FROM runs WHERE retry_of_run_id = '" + failRec.ID + "'"); n != 1 {
+			t.Fatalf("I-21 expected exactly 1 replacement run after stale Discord retry, got %d", n)
+		}
+
+		// 3) Malformed custom_id (v2 prefix, out-of-bounds option index) returns ephemeral stale-card reply and zero writes.
+		runsBefore := h.queryD1Count("SELECT COUNT(*) FROM runs")
+		msgsBefore := h.queryD1Count("SELECT COUNT(*) FROM board_messages")
+		for _, badCustomID := range []string{
+			"ahub:v2:ans:" + qEnv.Message.ID + ":0",
+			"ahub:v1:ans:" + qEnv.Message.ID + ":9",
+		} {
+			badClick := interaction(3, userOK, map[string]interface{}{
+				"custom_id":      badCustomID,
+				"component_type": 2,
+			})
+			stBad, outBad := post(badClick, true, priv)
+			dataBad, _ := outBad["data"].(map[string]interface{})
+			contentBad, _ := dataBad["content"].(string)
+			if stBad != http.StatusOK || outBad["type"] != float64(4) || dataBad["flags"] != float64(64) || !strings.Contains(contentBad, "卡片已失效") {
+				t.Fatalf("I-21 malformed custom_id %q must return ephemeral stale-card reply, got (%d): %v", badCustomID, stBad, outBad)
+			}
+		}
+		if h.queryD1Count("SELECT COUNT(*) FROM runs") != runsBefore || h.queryD1Count("SELECT COUNT(*) FROM board_messages") != msgsBefore {
+			t.Fatalf("I-21 malformed custom_id mutated D1 rows")
 		}
 	})
 }

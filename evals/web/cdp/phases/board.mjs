@@ -48,7 +48,7 @@ export async function runBoardPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const channelFilterCheck = await cdpClient.evalJS(`({
     hasTop1: Boolean(document.querySelector('[data-testid="board-topic-item-${boardTop1.id}"]')),
     hasTop2: Boolean(document.querySelector('[data-testid="board-topic-item-${boardTop2.id}"]'))
@@ -58,15 +58,15 @@ export async function runBoardPhase(ctx) {
   }
 
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const tlReady = await cdpClient.evalJS(`
       Boolean(document.querySelector('[data-testid="board-topic-timeline"]')) &&
       Boolean(document.querySelector('[data-testid="board-message-row-${boardHandoff1.id}"]')) &&
       Boolean(document.querySelector('[data-testid="board-open-question-banner-${boardQ1.id}"]'))
     `);
     if (tlReady) break;
-    if (i === 24) throw new Error("Phase 1 topic timeline / handoff / pinned question did not render");
-    await sleep(150);
+    if (i === 74) throw new Error("Phase 1 topic timeline / handoff / pinned question did not render");
+    await sleep(50);
   }
   const boardDetailCheck = await cdpClient.evalJS(`
     (() => {

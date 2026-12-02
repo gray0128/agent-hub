@@ -381,6 +381,7 @@ func s3BuildSizedSchema(targetBytes int) map[string]interface{} {
 // secret redaction, Idempotency-Key conflict, retry copy, /claim & WS propagation, ?label=k=v filtering via json_each,
 // repeatable AND up to 8 vs 9, and client scope isolation).
 func TestInvariant_Slice3_LabelsValidationAndFiltering(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s3l-mac-root")
@@ -852,6 +853,7 @@ func TestInvariant_Slice3_LabelsValidationAndFiltering(t *testing.T) {
 // mismatch/malformed/>64KB/missing, non-done preservation, P-05 retry recovery, P-06 grandchild abort,
 // P-09 actor_profile redacted handoff, and ahub result --data --json exit 0/10/64.
 func TestInvariant_Slice3_StructuredResultLifecycle(t *testing.T) {
+	t.Parallel()
 	h := newTestHarness(t)
 
 	macRoot := filepath.Join(h.tmpDir, "workspaces", "s3r-mac-root")

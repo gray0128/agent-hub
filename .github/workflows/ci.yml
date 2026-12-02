@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Enforce immutable verifier guard ([eval-only] / Eval-Break-Glass)
+        run: node scripts/check-eval-immutability.mjs
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -22,13 +26,15 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Run unit & property tests
-        run: make test-unit
-      - name: Run fast evaluation & invariant gate
+      - name: Run Tier 0 fast evaluation & unit gate (< 10s)
         run: make eval-fast
-      - name: Run browser UI smoke gate
+      - name: Run Tier 1 substrate invariant gate (I-01..I-21)
+        run: make eval-substrate
+      - name: Run Tier 1 CLI contract gate (E-01..E-15)
+        run: make eval-contract
+      - name: Run Tier 1 browser UI smoke gate (dist-eval)
         run: make eval-ui-smoke
-      - name: Build production web console bundle
+      - name: Build production web console bundle (verify zero __AHUB_EVAL__)
         run: make build-web
       - name: Cross-compile static ahub binaries
         run: make build-cross

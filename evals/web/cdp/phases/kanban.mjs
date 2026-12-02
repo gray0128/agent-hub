@@ -107,7 +107,7 @@ export async function runKanbanPhase(ctx) {
 
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 90; i++) {
     const hydrated1b = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__?.getState();
@@ -123,8 +123,8 @@ export async function runKanbanPhase(ctx) {
       })()
     `);
     if (hydrated1b) break;
-    if (i === 29) throw new Error("Slice 1b seeded board topics did not hydrate via WebSocket in time");
-    await sleep(150);
+    if (i === 89) throw new Error("Slice 1b seeded board topics did not hydrate via WebSocket in time");
+    await sleep(50);
   }
 
   // 1) Central 3-view switcher: 话题流 | 列表 | 看板
@@ -156,7 +156,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error("Slice 1b failed to focus board-new-topic-btn");
   }
   await cdpClient.pressKey("Enter");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const newDialogOpenedByEnter = await cdpClient.evalJS(
     `Boolean(document.querySelector('[data-testid="board-new-topic-dialog"]'))`
   );
@@ -164,7 +164,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error("Slice 1b regression: Enter on focused board-new-topic-btn did not open dialog (hijacked)");
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   const focusedKanbanTab = await cdpClient.evalJS(`(() => {
     const btn = document.querySelector('[data-testid="board-view-tab-kanban"]');
@@ -176,7 +176,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error("Slice 1b failed to focus board-view-tab-kanban");
   }
   await cdpClient.pressKey("Enter");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const kanbanTabActivatedByEnter = await cdpClient.evalJS(
     `window.__AHUB_EVAL__.getState().boardViewMode`
   );
@@ -184,10 +184,10 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Enter on focused board-view-tab-kanban did not switch to kanban (got ${kanbanTabActivatedByEnter})`);
   }
   await cdpClient.clickSelector('[data-testid="board-view-tab-timeline"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector('[data-testid="board-view-tab-list"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const listViewCheck = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     hasListView: Boolean(document.querySelector('[data-testid="board-list-view"]')),
@@ -199,9 +199,9 @@ export async function runKanbanPhase(ctx) {
 
   // 2) Unselected-channel Kanban guard + 1-click channel switch
   await cdpClient.clickSelector('[data-testid="board-filter-active"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="board-view-tab-kanban"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const kanbanGuardCheck = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedChannel: window.__AHUB_EVAL__.getState().selectedBoardChannel,
@@ -224,7 +224,7 @@ export async function runKanbanPhase(ctx) {
   }
 
   await cdpClient.clickSelector('[data-testid="board-kanban-switch-channel-proj/demo"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   const kanbanChannelSwitched = await cdpClient.evalJS(`({
     selectedChannel: window.__AHUB_EVAL__.getState().selectedBoardChannel,
     hasChannelGuard: Boolean(document.querySelector('[data-testid="board-kanban-channel-guard"]')),
@@ -290,13 +290,13 @@ export async function runKanbanPhase(ctx) {
     `[data-testid="board-kanban-card-${secondTodoId}"]`,
     `[data-testid="board-kanban-card-${firstTodoId}"]`
   );
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const todoAfter = await cdpClient.evalJS(
       `Array.from(document.querySelectorAll('[data-testid="board-kanban-column-todo"] [data-testid^="board-kanban-card-"]')).map(el => el.getAttribute("data-topic-id"))`
     );
     if (todoAfter[0] === kbPinnedTopic.id && todoAfter[1] === secondTodoId && todoAfter[2] === firstTodoId) break;
-    if (i === 24) throw new Error(`Slice 1b Kanban intra-column DnD reorder failed: expected [${kbPinnedTopic.id}, ${secondTodoId}, ${firstTodoId}], got ${JSON.stringify(todoAfter)}`);
-    await sleep(150);
+    if (i === 74) throw new Error(`Slice 1b Kanban intra-column DnD reorder failed: expected [${kbPinnedTopic.id}, ${secondTodoId}, ${firstTodoId}], got ${JSON.stringify(todoAfter)}`);
+    await sleep(50);
   }
   const d1TodoOrder = (await apiJson(hubUrl, adminToken, "/api/v1/board/topics?channel=proj/demo&status=todo&sort=order")).topics;
   if (d1TodoOrder[0]?.id !== kbPinnedTopic.id || d1TodoOrder[1]?.id !== secondTodoId || d1TodoOrder[2]?.id !== firstTodoId) {
@@ -308,13 +308,13 @@ export async function runKanbanPhase(ctx) {
     `[data-testid="board-kanban-card-${kbTopicA.id}"]`,
     `[data-testid="board-kanban-column-in_progress"]`
   );
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const inProgIds = await cdpClient.evalJS(
       `Array.from(document.querySelectorAll('[data-testid="board-kanban-column-in_progress"] [data-testid^="board-kanban-card-"]')).map(el => el.getAttribute("data-topic-id"))`
     );
     if (inProgIds.includes(kbTopicA.id)) break;
-    if (i === 24) throw new Error(`Slice 1b Kanban cross-column DnD failed: ${kbTopicA.id} did not move to in_progress`);
-    await sleep(150);
+    if (i === 74) throw new Error(`Slice 1b Kanban cross-column DnD failed: ${kbTopicA.id} did not move to in_progress`);
+    await sleep(50);
   }
   const d1TopicAAfterDrag = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${kbTopicA.id}/messages`)).topic;
   if (d1TopicAAfterDrag.status !== "in_progress") {
@@ -324,7 +324,7 @@ export async function runKanbanPhase(ctx) {
   // 4) < 768px (360x780 & 390x844) Kanban mobile degradation (segmented pills + single list + 0 overflow)
   for (const [vw, vh] of [[360, 780], [390, 844]]) {
     await cdpClient.setViewport(vw, vh, true);
-    await sleep(250);
+    await cdpClient.nextFrame();
     await assertViewportContainment(cdpClient, `mobile-${vw}x${vh}-board-kanban`);
     const mobileKanbanCheck = await cdpClient.evalJS(`
       (() => {
@@ -355,7 +355,7 @@ export async function runKanbanPhase(ctx) {
     }
 
     await cdpClient.clickSelector('[data-testid="board-kanban-mobile-pill-in_progress"]');
-    await sleep(150);
+    await cdpClient.nextFrame();
     const mobileInProgHasA = await cdpClient.evalJS(
       `Boolean(document.querySelector('[data-testid="board-kanban-mobile-list"] [data-testid="board-kanban-card-${kbTopicA.id}"]'))`
     );
@@ -370,9 +370,9 @@ export async function runKanbanPhase(ctx) {
       await cdpClient.clickSelector(
         hasBoardChannelTrigger ? '[data-testid="board-mobile-channels-trigger"]' : '[data-testid="mobile-left-trigger"]'
       );
-      await sleep(250);
+      await cdpClient.nextFrame();
       await cdpClient.clickSelector('[data-testid="board-filter-active"]');
-      await sleep(200);
+      await cdpClient.nextFrame();
       const longBtnClip = await cdpClient.evalJS(`(() => {
         const btns = Array.from(document.querySelectorAll('[data-testid^="board-kanban-switch-channel-"]'));
         return btns.map(b => {
@@ -385,13 +385,13 @@ export async function runKanbanPhase(ctx) {
       }
       await assertViewportContainment(cdpClient, "mobile-360x780-board-kanban-channel-guard");
       await cdpClient.clickSelector('[data-testid="board-kanban-switch-channel-proj/demo"]');
-      await sleep(200);
+      await cdpClient.nextFrame();
     }
   }
 
   // 5) Single-channel desktop Kanban card Enter & J+Enter regression (must open detail, not trigger @dnd-kit KeyboardSensor drag)
   await cdpClient.setViewport(1440, 900, false);
-  await sleep(200);
+  await cdpClient.nextFrame();
   const kanbanDesktopCards = await cdpClient.evalJS(`
     ["todo", "in_progress", "blocked", "done"].flatMap((st) =>
       Array.from(document.querySelectorAll('[data-testid="board-kanban-column-' + st + '"] [data-testid^="board-kanban-card-"]'))
@@ -406,9 +406,9 @@ export async function runKanbanPhase(ctx) {
   const kanbanCard2 = kanbanDesktopCards[1];
 
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterKanbanCardEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -418,7 +418,7 @@ export async function runKanbanPhase(ctx) {
   }
 
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const backToKanban = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().boardViewMode`);
   if (backToKanban !== "kanban") {
     throw new Error(`Slice 1b regression: Escape from Kanban detail did not return to kanban (got ${backToKanban})`);
@@ -426,9 +426,9 @@ export async function runKanbanPhase(ctx) {
 
   // Space on focused board-kanban-card-* must also activate the card and enter detail
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey(" ");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterKanbanCardSpace = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -437,7 +437,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Space on focused Kanban card failed to open detail (expected timeline/${kanbanCard1}, got ${JSON.stringify(afterKanbanCardSpace)})`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const backToKanbanAfterSpace = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().boardViewMode`);
   if (backToKanbanAfterSpace !== "kanban") {
     throw new Error(`Slice 1b regression: Escape after Space detail did not return to kanban (got ${backToKanbanAfterSpace})`);
@@ -445,7 +445,7 @@ export async function runKanbanPhase(ctx) {
 
   // Focus drag handle -> J -> Enter blurs handle, moves focus to next card button, and opens detail
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   const focusedHandle = await cdpClient.evalJS(`(() => {
     const h = document.querySelector('[data-testid="board-kanban-drag-handle-${kanbanCard1}"]');
     if (!(h instanceof HTMLElement)) return false;
@@ -456,7 +456,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b failed to focus board-kanban-drag-handle-${kanbanCard1}`);
   }
   await cdpClient.pressKey("j");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const afterHandleJ = await cdpClient.evalJS(`({
     focusedTopicId: window.__AHUB_EVAL__.getState().focusedBoardTopicId,
     activeTestId: document.activeElement?.getAttribute("data-testid") ?? null
@@ -468,7 +468,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: J from Kanban drag handle did not move DOM focus to ${kanbanCard2}: ${JSON.stringify(afterHandleJ)}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterHandleJEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -477,12 +477,12 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: focus drag handle + J + Enter failed to open ${kanbanCard2}: ${JSON.stringify(afterHandleJEnter)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("j");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const afterKanbanCardJ = await cdpClient.evalJS(`({
     focusedTopicId: window.__AHUB_EVAL__.getState().focusedBoardTopicId,
     activeTestId: document.activeElement?.getAttribute("data-testid") ?? null
@@ -494,7 +494,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: J from Kanban card did not move DOM focus to next card ${kanbanCard2}: ${JSON.stringify(afterKanbanCardJ)}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterKanbanCardJEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -505,11 +505,11 @@ export async function runKanbanPhase(ctx) {
 
   // Exit detail back to kanban for Tab+Space / Tab+Enter / rapid synchronous J+Enter checks
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Tab twice from kanbanCard1 onto kanbanCard2 + Space must open kanbanCard2 (not stale kanbanCard1)
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   const preTabKanbanFocus = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().focusedBoardTopicId`);
   if (preTabKanbanFocus !== kanbanCard1) {
     throw new Error(`Slice 1b Tab+Space setup expected focusedBoardTopicId=${kanbanCard1}, got ${preTabKanbanFocus}`);
@@ -523,7 +523,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Tab twice from ${kanbanCard1} expected activeElement board-kanban-card-${kanbanCard2}, got ${tabSpaceTargetEl}`);
   }
   await cdpClient.pressKey(" ");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterTabSpace = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -532,11 +532,11 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Tab+Space on board-kanban-card-${kanbanCard2} opened ${JSON.stringify(afterTabSpace)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Tab twice from kanbanCard1 onto kanbanCard2 + Enter must also open kanbanCard2
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Tab");
   await cdpClient.pressKey("Tab");
   const tabEnterTargetEl = await cdpClient.evalJS(
@@ -546,7 +546,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Tab+Enter expected activeElement board-kanban-card-${kanbanCard2}, got ${tabEnterTargetEl}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterTabEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -555,11 +555,11 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Tab+Enter on board-kanban-card-${kanbanCard2} opened ${JSON.stringify(afterTabEnter)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Rapid synchronous J + Enter (before rAF/re-render) must move DOM focus synchronously and open kanbanCard2
   await cdpClient.clickSelector(`[data-testid="board-kanban-card-${kanbanCard1}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.evalJS(`(() => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true, cancelable: true }));
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
@@ -573,11 +573,11 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: rapid synchronous J+Enter opened ${JSON.stringify(afterSyncJEnter)} instead of ${kanbanCard2}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // List view Tab onto board-list-item-${kanbanCard2} + Enter must open kanbanCard2
   await cdpClient.clickSelector('[data-testid="board-view-tab-list"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const listOrderForTab = await cdpClient.evalJS(
     `Array.from(document.querySelectorAll('[data-testid^="board-list-item-"]')).map(el => el.getAttribute("data-topic-id")).filter(Boolean)`
   );
@@ -587,9 +587,9 @@ export async function runKanbanPhase(ctx) {
   }
   const listPrevId = listOrderForTab[card2ListIdx - 1];
   await cdpClient.clickSelector(`[data-testid="board-list-item-${listPrevId}"]`);
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const focusedListPrev = await cdpClient.evalJS(`(() => {
     const el = document.querySelector('[data-testid="board-list-item-${listPrevId}"]');
     if (!(el instanceof HTMLElement)) return false;
@@ -607,7 +607,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b list Tab expected activeElement board-list-item-${kanbanCard2}, got ${listTabTargetEl}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterListTabEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -616,13 +616,13 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: list Tab+Enter on board-list-item-${kanbanCard2} opened ${JSON.stringify(afterListTabEnter)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // 6) Cross-channel 近期动态 (Recent Topics)
   await cdpClient.clickSelector('[data-testid="board-filter-recent"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
   const recentCheck = await cdpClient.evalJS(`(() => {
     const s = window.__AHUB_EVAL__.getState();
     const byId = new Map(s.boardTopics.map(t => [t.id, t]));
@@ -683,7 +683,7 @@ export async function runKanbanPhase(ctx) {
       }
     })()
   `);
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Board list J / K / Enter / Esc + 1-4 status shortcut
   await cdpClient.pressKey("j");
@@ -696,7 +696,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Board J/K focus check failed: first=${firstFocus}, second=${secondFocus}, back=${backFocus}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(200);
+  await cdpClient.nextFrame();
   const afterBoardEnter = await cdpClient.evalJS(`({
     viewMode: window.__AHUB_EVAL__.getState().boardViewMode,
     selectedTopicId: window.__AHUB_EVAL__.getState().selectedBoardTopicId
@@ -705,7 +705,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Board Enter into topic detail failed: ${JSON.stringify(afterBoardEnter)}`);
   }
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const afterBoardEsc = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().boardViewMode`);
   if (afterBoardEsc !== "list") {
     throw new Error(`Slice 1b Board Esc return to list failed: expected list, got ${afterBoardEsc}`);
@@ -713,19 +713,19 @@ export async function runKanbanPhase(ctx) {
 
   // Regression: switching channel via left rail clears returnViewModeRef so Esc does not yank back to list
   await cdpClient.pressKey("Enter");
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const afterChannelSwitchEsc = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().boardViewMode`);
   if (afterChannelSwitchEsc !== "timeline") {
     throw new Error(`Slice 1b regression: stale returnViewModeRef yanked viewMode to ${afterChannelSwitchEsc} after channel switch`);
   }
   await cdpClient.clickSelector('[data-testid="board-filter-recent"]');
-  await sleep(200);
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="board-view-tab-list"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
 
   // Navigate to kbTopicB in list and press "4" to set status -> done
   const listOrderNow = await cdpClient.evalJS(
@@ -741,23 +741,23 @@ export async function runKanbanPhase(ctx) {
     await cdpClient.pressKey("k");
   }
   await cdpClient.pressKey("4");
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 60; i++) {
     const tB = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${kbTopicB.id}/messages`)).topic;
     if (tB.status === "done") break;
-    if (i === 19) throw new Error(`Slice 1b Board shortcut '4' failed to update ${kbTopicB.id} to done in D1 (got ${tB.status})`);
-    await sleep(150);
+    if (i === 59) throw new Error(`Slice 1b Board shortcut '4' failed to update ${kbTopicB.id} to done in D1 (got ${tB.status})`);
+    await sleep(50);
   }
 
   // Board detail 1-4 + Enter open question answering on kbQTopic2 / kbBoardQ2
   await cdpClient.clickSelector('[data-testid="board-view-tab-timeline"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const tlOrderNow = await cdpClient.evalJS(
     `Array.from(document.querySelectorAll('[data-testid^="board-topic-item-"]')).map(el => el.getAttribute("data-testid")?.replace("board-topic-item-", ""))`
   );
   const q2Idx = tlOrderNow.indexOf(kbQTopic2.id);
   if (q2Idx < 0) throw new Error("kbQTopic2 missing from timeline list for keyboard answer test");
   await cdpClient.pressKey("Escape");
-  await sleep(100);
+  await cdpClient.nextFrame();
   // Reset focus from start with J
   const curTlFocus = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().focusedBoardTopicId`);
   if (!curTlFocus) {
@@ -767,10 +767,10 @@ export async function runKanbanPhase(ctx) {
   for (let s = curTlIdx; s < q2Idx; s++) await cdpClient.pressKey("j");
   for (let s = curTlIdx; s > q2Idx; s--) await cdpClient.pressKey("k");
   await cdpClient.pressKey("Enter");
-  await sleep(250);
+  await cdpClient.nextFrame();
   // Regression: in Board detail with a <4-option open question, pressing '4' must NOT fall through and mutate topic status to done
   await cdpClient.pressKey("4");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const q2AfterKey4 = await cdpClient.evalJS(`({
     uiStatus: window.__AHUB_EVAL__.getState().boardTopics.find(t => t.id === ${JSON.stringify(kbQTopic2.id)})?.status ?? null,
     opt0Selected: document.querySelector('[data-testid="board-question-option-${kbBoardQ2.id}-0"]')?.getAttribute("data-selected") ?? null
@@ -784,7 +784,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: pressing '4' on 2-option open question mutated status or staged invalid option: ui=${JSON.stringify(q2AfterKey4)}, d1Status=${q2D1AfterKey4.status}`);
   }
   await cdpClient.pressKey("1");
-  await sleep(100);
+  await cdpClient.nextFrame();
   const boardStagedAttr = await cdpClient.evalJS(
     `document.querySelector('[data-testid="board-question-option-${kbBoardQ2.id}-0"]')?.getAttribute("data-selected")`
   );
@@ -792,16 +792,16 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Board detail '1' did not stage option 0: data-selected=${boardStagedAttr}`);
   }
   await cdpClient.pressKey("Enter");
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const q2D1 = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${kbQTopic2.id}/messages`)).messages.find(m => m.id === kbBoardQ2.id);
     if (q2D1?.question_state === "answered") break;
-    if (i === 24) throw new Error(`Slice 1b Board detail Enter failed to submit answer for ${kbBoardQ2.id}`);
-    await sleep(150);
+    if (i === 74) throw new Error(`Slice 1b Board detail Enter failed to submit answer for ${kbBoardQ2.id}`);
+    await sleep(50);
   }
 
   // Inbox J / K / 1-4 / Enter / Esc keyboard flow
   await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-  await sleep(250);
+  await cdpClient.nextFrame();
 
   // Regression: focusing inbox-filter-board + Enter switches filter natively without hijacking/resolving items
   const focusedInboxFilter = await cdpClient.evalJS(`(() => {
@@ -814,7 +814,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error("Slice 1b failed to focus inbox-filter-board");
   }
   await cdpClient.pressKey("Enter");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const inboxFilterBoardPressed = await cdpClient.evalJS(
     `document.querySelector('[data-testid="inbox-filter-board"]')?.getAttribute("aria-pressed")`
   );
@@ -822,7 +822,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Enter on focused inbox-filter-board did not activate filter (aria-pressed=${inboxFilterBoardPressed})`);
   }
   await cdpClient.clickSelector('[data-testid="inbox-filter-all"]');
-  await sleep(150);
+  await cdpClient.nextFrame();
   const inboxOrderBefore = await cdpClient.evalJS(
     `Array.from(document.querySelectorAll('[data-testid^="inbox-item-"]')).map(el => el.getAttribute("data-testid")?.replace("inbox-item-", ""))`
   );
@@ -833,7 +833,7 @@ export async function runKanbanPhase(ctx) {
   }
   // Tab from inbox item 0 to item 1 + Enter must select item 1 (not execute action on stale item 0)
   await cdpClient.clickSelector(`[data-testid="inbox-item-${inboxOrderBefore[0]}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("Tab");
   const inboxTabActive = await cdpClient.evalJS(
     `document.activeElement?.getAttribute("data-testid") ?? null`
@@ -842,7 +842,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Inbox Tab expected activeElement inbox-item-${inboxOrderBefore[1]}, got ${inboxTabActive}`);
   }
   await cdpClient.pressKey("Enter");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const inboxAfterTabEnter = await cdpClient.evalJS(`({
     focusedKey: document.querySelector('[data-testid^="inbox-item-"][data-focused="true"]')?.getAttribute("data-testid")?.replace("inbox-item-", "") ?? null,
     item0Present: Boolean(document.querySelector('[data-testid="inbox-item-${inboxOrderBefore[0]}"]'))
@@ -851,7 +851,7 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b regression: Inbox Tab+Enter acted on stale item 0 or failed to select item 1: ${JSON.stringify(inboxAfterTabEnter)}`);
   }
   await cdpClient.clickSelector(`[data-testid="inbox-item-${inboxOrderBefore[0]}"]`);
-  await sleep(120);
+  await cdpClient.nextFrame();
   await cdpClient.pressKey("j");
   const afterInboxJ = await cdpClient.evalJS(`
     document.querySelector('[data-testid^="inbox-item-"][data-focused="true"]')?.getAttribute("data-testid")?.replace("inbox-item-", "") ?? null
@@ -888,15 +888,15 @@ export async function runKanbanPhase(ctx) {
     throw new Error(`Slice 1b Inbox '2' did not stage option 1: data-selected=${inboxStaged2}`);
   }
   await cdpClient.pressKey("Enter");
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 75; i++) {
     const q1D1 = (await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${kbQTopic1.id}/messages`)).messages.find(m => m.id === kbInboxQ1.id);
     if (q1D1?.question_state === "answered") break;
-    if (i === 24) throw new Error(`Slice 1b Inbox Enter failed to submit staged answer for ${kbInboxQ1.id}`);
-    await sleep(150);
+    if (i === 74) throw new Error(`Slice 1b Inbox Enter failed to submit staged answer for ${kbInboxQ1.id}`);
+    await sleep(50);
   }
   // Esc in Inbox detail returns cleanly to list view (clears active detail)
   await cdpClient.pressKey("Escape");
-  await sleep(150);
+  await cdpClient.nextFrame();
   const inboxAfterEsc = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="inbox-question-option-0"]'))`);
   if (inboxAfterEsc) {
     throw new Error("Slice 1b Inbox Esc did not dismiss detail view on desktop");

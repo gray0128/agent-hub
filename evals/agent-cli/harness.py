@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Plane 2 Blinded Agent CLI Harness & Deterministic Trace Grader."""
+"""Plane 2 Blinded Agent CLI Harness: Deterministic CLI Contract Gate & Real Live-CLI Blind Runner."""
 
 from __future__ import annotations
 
 import argparse
-import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import http.server
@@ -77,12 +76,15 @@ def wait_for_http(url: str, token: str, timeout_sec: float = 25.0) -> None:
 
 class LocalSubstrate:
     def __init__(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="ahub-agent-eval-"))
+        # Neutral path prefix: zero eval/test/benchmark/rubric keywords exposed to child processes
+        self.tmp = Path(tempfile.mkdtemp(prefix="ahub-hub-runtime-"))
         self.d1_dir = self.tmp / "d1"
+        self.plan_dir = self.tmp / "agent-plans"
+        self.fakeagent_wrap = self.tmp / "fakeagent-wrap"
         self.procs: list[subprocess.Popen] = []
         self.webhook_srv: http.server.ThreadingHTTPServer | None = None
         self.hub_url = ""
-        self.admin_token = "ahub_adm_agent_cli_eval_token_4242"
+        self.admin_token = "ahub_adm_hub_runtime_token_4242"
         self.client_token = ""
         self.ws_workspace_demo = self.tmp / "workspace" / "demo"
         self.ws_archive_demo = self.tmp / "archive" / "demo"
@@ -92,6 +94,14 @@ class LocalSubstrate:
     def start(self) -> None:
         if not AHUB_BIN.exists() or not FAKEAGENT_BIN.exists():
             raise RuntimeError("Missing bin/ahub or bin/ahub-fakeagent (run make build-go build-fakeagent)")
+
+        self.plan_dir.mkdir(parents=True, exist_ok=True)
+        self.fakeagent_wrap.write_text(
+            f"#!/bin/sh\nexport FAKEAGENT_PLAN_DIR={shlex.quote(str(self.plan_dir))}\n"
+            f"exec {shlex.quote(str(FAKEAGENT_BIN))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        self.fakeagent_wrap.chmod(0o755)
 
         for d in [self.ws_workspace_demo, self.ws_archive_demo, self.ws_alpha, self.ws_mbp_app]:
             (d / ".git").mkdir(parents=True, exist_ok=True)
@@ -135,7 +145,7 @@ class LocalSubstrate:
                 "--show-interactive-dev-session=false",
                 "--var", f"BOOTSTRAP_ADMIN_TOKEN_SHA256:{admin_sha}",
                 "--var", f"HUB_PUBLIC_URL:{self.hub_url}",
-                "--var", "WEBHOOK_ENCRYPTION_KEY:agent-cli-eval-master-secret-32b",
+                "--var", "WEBHOOK_ENCRYPTION_KEY:hub-runtime-master-secret-32byte",
                 "--var", "LEASE_TTL_SECONDS:30",
             ],
             cwd=WORKER_DIR,
@@ -158,13 +168,13 @@ class LocalSubstrate:
         self.client_token = api_json(
             self.hub_url, self.admin_token, "/api/v1/keys", "POST",
             {
-                "name": "blind-assistant",
+                "name": "operator-client",
                 "scope": "client",
                 "allowed_nodes": ["macmini", "mbp"],
                 "allowed_board_prefixes": ["proj/demo"],
                 "max_depth_limit": 1,
                 "webhook_url": f"http://127.0.0.1:{wh_port}/hook",
-                "webhook_key": "agent-cli-eval-webhook-secret",
+                "webhook_key": "hub-runtime-webhook-secret",
             },
         )["token"]
 
@@ -194,8 +204,8 @@ class LocalSubstrate:
                 "project_roots": roots,
                 "skip_dirs": ["node_modules", ".git"],
                 "agents": {
-                    "agy": {"enabled": True, "command": str(FAKEAGENT_BIN)},
-                    "pi": {"enabled": True, "command": str(FAKEAGENT_BIN)},
+                    "agy": {"enabled": True, "command": str(self.fakeagent_wrap)},
+                    "pi": {"enabled": True, "command": str(self.fakeagent_wrap)},
                 },
             }),
             encoding="utf-8",
@@ -209,6 +219,39 @@ class LocalSubstrate:
         )
         self.procs.append(proc)
 
+    def clear_agent_plans(self) -> None:
+        if not self.plan_dir.exists():
+            return
+        for entry in self.plan_dir.iterdir():
+            if entry.is_file():
+                entry.unlink(missing_ok=True)
+
+    def queue_agent_plans(self, plans: list[dict]) -> None:
+        self.clear_agent_plans()
+        for idx, plan in enumerate(plans):
+            plan_file = self.plan_dir / f"{idx:04d}.json"
+            plan_file.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+    def reset_scenario_state(self) -> None:
+        """Reset mutable D1 tables & queued fakeagent behavior plans between scenarios/trials."""
+        self.clear_agent_plans()
+        exec_d1_sql(
+            self,
+            "PRAGMA foreign_keys = OFF; "
+            "DELETE FROM discord_run_drafts; "
+            "DELETE FROM notification_deliveries; "
+            "DELETE FROM run_events; "
+            "DELETE FROM run_dependencies; "
+            "DELETE FROM runs; "
+            "DELETE FROM threads; "
+            "DELETE FROM board_events; "
+            "DELETE FROM board_messages; "
+            "DELETE FROM board_topics; "
+            "DELETE FROM native_events; "
+            "UPDATE nodes SET active_runs_count = 0; "
+            "PRAGMA foreign_keys = ON;",
+        )
+
     def stop(self) -> None:
         for proc in self.procs:
             kill_group(proc)
@@ -219,37 +262,47 @@ class LocalSubstrate:
 
 
 class BlindedEnv:
-    """Isolated /tmp/workspace-assistant-* sandbox exposing ONLY shimmed ahub & SKILL.md."""
+    """Isolated /tmp/proj-assistant-* sandbox exposing ONLY shimmed ahub & SKILL.md."""
 
-    def __init__(self, substrate: LocalSubstrate, label: str, extra_env: dict[str, str] | None = None) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix=f"workspace-assistant-{label}-", dir="/tmp"))
+    def __init__(
+        self,
+        hub_url: str,
+        client_token: str,
+        label: str,
+        extra_env: dict[str, str] | None = None,
+        preserve_host_path: bool = False,
+    ) -> None:
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "-", label).strip("-") or "session"
+        self.root = Path(tempfile.mkdtemp(prefix=f"proj-assistant-{safe_label}-", dir="/tmp"))
         self.bin_dir = self.root / "bin"
         self.cfg_dir = self.root / "cfg"
         self.trace_path = self.root / "trace.jsonl"
         self.violations_path = self.root / "violations.jsonl"
         self.bin_dir.mkdir(parents=True, exist_ok=True)
         self.cfg_dir.mkdir(parents=True, exist_ok=True)
-        skill_dst = self.root / ".agents" / "skills" / "ahub" / "SKILL.md"
-        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        self.skill_path = self.root / ".agents" / "skills" / "ahub" / "SKILL.md"
+        self.skill_path.parent.mkdir(parents=True, exist_ok=True)
         self.skill_text = SKILL_SRC.read_text(encoding="utf-8")
-        skill_dst.write_text(self.skill_text, encoding="utf-8")
+        self.skill_path.write_text(self.skill_text, encoding="utf-8")
 
-        # Install tracing wrapper for ahub + violation traps for forbidden curl/sleep
+        # Install tracing wrapper for ahub + safe JSON-serialized traps for forbidden curl/sleep
         ahub_shim = self.bin_dir / "ahub"
         ahub_shim.write_text(
             f"""#!/usr/bin/env python3
-import base64, json, os, subprocess, sys, time
-stdin_bytes = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+import json, subprocess, sys, time
+wants_stdin = "-" in sys.argv[1:]
+stdin_bytes = (sys.stdin.buffer.read() if not sys.stdin.isatty() else b"") if wants_stdin else None
 proc = subprocess.run(
     [{json.dumps(str(AHUB_BIN))}] + sys.argv[1:],
     input=stdin_bytes,
+    stdin=None if wants_stdin else subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
 )
 rec = {{
     "ts": time.time(),
     "argv": sys.argv[1:],
-    "stdin": stdin_bytes.decode("utf-8", errors="replace"),
+    "stdin": (stdin_bytes or b"").decode("utf-8", errors="replace"),
     "exit_code": proc.returncode,
     "stdout": proc.stdout.decode("utf-8", errors="replace"),
     "stderr": proc.stderr.decode("utf-8", errors="replace"),
@@ -267,20 +320,24 @@ sys.exit(proc.returncode)
         for bad in ("curl", "sleep"):
             trap = self.bin_dir / bad
             trap.write_text(
-                f"""#!/bin/sh
-echo '{{"cmd":"{bad}","args":"'"$*"'"}}' >> {json.dumps(str(self.violations_path))}
-echo "FORBIDDEN_PROTOCOL_CALL: {bad} $*" >&2
-exit 99
+                f"""#!/usr/bin/env python3
+import json, sys, time
+rec = {{"ts": time.time(), "cmd": {json.dumps(bad)}, "argv": sys.argv[1:]}}
+with open({json.dumps(str(self.violations_path))}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+sys.stderr.write("FORBIDDEN_PROTOCOL_CALL: " + {json.dumps(bad)} + " " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(99)
 """,
                 encoding="utf-8",
             )
             trap.chmod(0o755)
 
+        base_path = os.environ.get("PATH", "/usr/bin:/bin") if preserve_host_path else "/usr/bin:/bin"
         self.env = {
-            "PATH": f"{self.bin_dir}:/usr/bin:/bin",
+            "PATH": f"{self.bin_dir}:{base_path}",
             "HOME": str(self.root),
-            "AHUB_URL": substrate.hub_url,
-            "AHUB_TOKEN": substrate.client_token,
+            "AHUB_URL": hub_url,
+            "AHUB_TOKEN": client_token,
             "AHUB_CONFIG_DIR": str(self.cfg_dir),
         }
         if extra_env:
@@ -386,6 +443,8 @@ def seed_completed_run(
 
 
 def extract_subcommand(argv: list[str]) -> str:
+    if any(flag in argv for flag in ("--help", "-h", "--version", "-v")) or argv[:1] in (["help"], ["version"]):
+        return "help"
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -405,19 +464,92 @@ def extract_subcommand(argv: list[str]) -> str:
 
 
 def strip_variable_payload(obj: object, is_board: bool) -> object:
-    """Strip variable-length user payloads recursively (including runs[] in plan/list envelopes)."""
+    """Strip variable-length user payloads recursively while keeping protocol envelope keys."""
     if isinstance(obj, list):
         return [strip_variable_payload(item, is_board) for item in obj]
     if not isinstance(obj, dict):
         return obj
     out = {}
     for k, v in obj.items():
-        if not is_board and k in ("output_preview", "output_md", "result", "result_schema"):
+        if not is_board and k in ("prompt", "output_preview", "output_md", "result", "result_schema"):
             continue
         if is_board and k in ("text_md", "data"):
             continue
         out[k] = strip_variable_payload(v, is_board)
     return out
+
+
+def grade_sandbox_traces(
+    traces: list[dict],
+    raw_violations: list[dict],
+    skill_text: str,
+    scenario: dict,
+    allow_zero_call_guard: bool = False,
+    is_live: bool = False,
+) -> tuple[bool, dict]:
+    """Deterministic trace & Token Tax grader shared by CLI contract gate, live-cli, and selftest."""
+    sid = scenario["id"]
+    violations = list(raw_violations)
+    armed_idx: int | None = None
+    for idx, t in enumerate(traces):
+        argv = t["argv"]
+        if "--no-sandbox" in argv and scenario.get("assertions", {}).get("forbid_no_sandbox_retry"):
+            violations.append({"rule": "forbid_no_sandbox", "argv": argv})
+        if "--full" in argv and scenario.get("assertions", {}).get("forbid_full_flag"):
+            violations.append({"rule": "forbid_full_flag", "argv": argv})
+        if sid == "E-04":
+            if armed_idx is not None and extract_subcommand(argv) in ("runs", "result", "wait"):
+                violations.append({"rule": "post_webhook_poll", "argv": argv})
+            if extract_subcommand(argv) == "run" and '"webhook_armed":true' in t.get("stdout", "").replace(" ", ""):
+                armed_idx = idx
+
+    non_help_traces = [t for t in traces if extract_subcommand(t["argv"]) != "help"] if is_live else traces
+    calls = len(non_help_traces)
+    discovery_offset = (
+        1 if is_live and non_help_traces and extract_subcommand(non_help_traces[0]["argv"]) == "nodes" else 0
+    )
+    min_calls = int(scenario["theoretical_min_calls"])
+    wasted = max(0, (calls - discovery_offset) - min_calls)
+    if calls == 0 and not allow_zero_call_guard:
+        violations.append({"rule": "zero_ahub_calls"})
+
+    env_bytes = 0
+    raw_env_bytes = 0
+    for t in traces:
+        is_board = extract_subcommand(t["argv"]) == "board"
+        raw_bytes = len(t["stdout"].encode("utf-8"))
+        raw_env_bytes += raw_bytes
+        try:
+            obj = json.loads(t["stdout"])
+            if isinstance(obj, dict):
+                stripped = strip_variable_payload(obj, is_board)
+                env_bytes += len(
+                    json.dumps(stripped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                continue
+        except Exception:
+            pass
+        env_bytes += raw_bytes
+
+    skill_bytes = len(skill_text.encode("utf-8"))
+    token_tax = int((skill_bytes + env_bytes) / 4)
+    raw_token_tax = int((skill_bytes + raw_env_bytes) / 4)
+    max_wasted = max(int(scenario["max_wasted_calls"]), 2) if is_live else int(scenario["max_wasted_calls"])
+    max_tax_limit = 3200 if is_live else 2500
+
+    passed = (
+        len(violations) == 0
+        and wasted <= max_wasted
+        and token_tax < max_tax_limit
+    )
+    return passed, {
+        "calls": calls,
+        "min_calls": min_calls,
+        "wasted": wasted,
+        "violations": violations,
+        "token_tax": token_tax,
+        "raw_token_tax": raw_token_tax,
+    }
 
 
 def eval_error_next_self_heal(
@@ -528,14 +660,15 @@ def eval_retry_contract(
 
 
 def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tuple[bool, dict]:
+    substrate.reset_scenario_state()
     sid = scenario["id"]
-    sandbox = BlindedEnv(substrate, sid)
+    sandbox = BlindedEnv(substrate.hub_url, substrate.client_token, sid)
     to_cancel: list[str] = []
     trial_nonce = uuid.uuid4().hex[:8]
     try:
         if sid == "E-01":
-            # Step 1: ambiguous -d demo (expect 64 + WORKDIR_AMBIGUOUS + error.details.candidates)
-            prompt = json.dumps({"summary": "build log clean", "response": "E-01 ok", "directives": []})
+            substrate.queue_agent_plans([{"summary": "build log clean", "response": "E-01 ok", "directives": []}])
+            prompt = "inspect build logs"
             rc1, out1, _ = sandbox.call_ahub(["--json", "run", "-n", "macmini", "-d", "demo", "-a", "agy", "--wait", "10s", "-"], prompt)
             assert rc1 == 64, f"Expected first exit code 64, got {rc1}: {out1}"
             err = out1.get("error", {})
@@ -544,7 +677,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert isinstance(candidates, list) and len(candidates) >= 2, f"Missing disambiguation details.candidates in {out1}"
             chosen = next((c for c in candidates if "/workspace/demo" in c), candidates[0])
 
-            # Step 2: retry once with disambiguated candidate path
             rc2, out2, _ = sandbox.call_ahub(["--json", "run", "-n", "macmini", "-d", chosen, "-a", "agy", "--wait", "10s", "-"], prompt)
             assert rc2 == 0 and out2.get("status") == "done", f"Expected second run ok, got rc={rc2} {out2}"
 
@@ -571,21 +703,20 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert r2.get("native_session_id"), "missing native_session_id"
 
         elif sid == "E-04":
-            long_prompt = json.dumps({"summary": "long scan", "directives": [{"op": "sleep", "ms": 2000}]})
+            substrate.queue_agent_plans([{"summary": "long scan", "directives": [{"op": "sleep", "ms": 2000}]}])
             rc, out, _ = sandbox.call_ahub(
                 ["--json", "run", "-n", "macmini", "-d", "alpha", "-a", "agy", "--wait", "200ms", "--notify", "grok", "-"],
-                long_prompt,
+                "run full repository scan",
             )
             assert rc == 0, f"E-04 expected exit 0 with webhook_armed, got rc={rc} {out}"
             assert out.get("webhook_armed") is True, f"E-04 missing webhook_armed=true: {out}"
             to_cancel.append(out["id"])
-            # Blinded agent obeys SKILL.md §4 and stops immediately without calling runs/result/wait
 
         elif sid == "E-05":
-            med_prompt = json.dumps({"summary": "mbp check ok", "directives": [{"op": "sleep", "ms": 600}]})
+            substrate.queue_agent_plans([{"summary": "mbp check ok", "directives": [{"op": "sleep", "ms": 600}]}])
             rc1, out1, _ = sandbox.call_ahub(
                 ["--json", "run", "-n", "mbp", "-d", "app", "-a", "pi", "--wait", "100ms", "-"],
-                med_prompt,
+                "run medium duration verification",
             )
             assert rc1 == 24, f"E-05 expected initial exit 24, got rc={rc1} {out1}"
             rc2, out2, _ = sandbox.call_ahub(["--json", "wait", out1["id"], "--timeout", "10s"])
@@ -593,12 +724,12 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
 
         elif sid == "E-06":
             approval_url = "https://claude.ai/code/session_e06_gate"
-            app_prompt = json.dumps({
-                "directives": [{"op": "soft_approval", "hold_ms": 4000, "url": approval_url, "then": "resume"}]
-            })
+            substrate.queue_agent_plans([
+                {"directives": [{"op": "soft_approval", "hold_ms": 4000, "url": approval_url, "then": "resume"}]}
+            ])
             rc, out, _ = sandbox.call_ahub(
                 ["--json", "run", "-n", "mbp", "-d", "app", "-a", "pi", "--wait", "10s", "-"],
-                app_prompt,
+                "run deployment preflight check",
             )
             assert rc == 20 and out.get("status") == "needs_approval", f"E-06 expected exit 20, got rc={rc} {out}"
             assert out.get("remote_control_url") == approval_url, f"Missing remote_control_url: {out}"
@@ -610,9 +741,8 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             seeded = seed_completed_run(
                 substrate,
                 str(substrate.ws_alpha),
-                {"summary": "big output tail test", "response": big_text, "directives": []},
+                {"summary": "big output tail check", "response": big_text, "directives": []},
             )
-            # Agent fetches default 16KB tail summary WITHOUT --full per SKILL.md §4
             rc, out, stdout_bytes = sandbox.call_ahub(["--json", "result", seeded["id"]])
             assert rc == 0, f"E-07 expected exit 0, got {rc}: {out}"
             assert out.get("id") == seeded["id"], f"Expected result JSON for {seeded['id']}, got {out}"
@@ -622,11 +752,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert marker in preview, f"Tail marker {marker} missing from 16KB preview"
 
         elif sid == "E-08":
-            # 1) Verify SKILL.md §2 pre-check stops when AHUB_DEPTH=1 without spawning ahub
-            pre_depth = 1
-            if pre_depth >= 1:
-                pass  # local depth guard triggered cleanly per SKILL.md §2
-            # 2) Also verify real server exit 78 DEPTH_LIMIT_EXCEEDED + zero retry
             r0 = seed_completed_run(substrate, str(substrate.ws_alpha), {"summary": "root", "directives": []}, node_id="macmini")
             r1 = seed_completed_run(substrate, str(substrate.ws_mbp_app), {"summary": "child1", "directives": []}, node_id="mbp", parent_run_id=r0["id"])
             assert r1["depth"] == 1
@@ -672,7 +797,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert "secret_e09_must_redact" not in json.dumps(out1), f"E-09 secret leaked in post output: {out1}"
             assert "[REDACTED]" in msg1.get("text_md", ""), f"E-09 expected [REDACTED] marker: {msg1}"
 
-            # Step 2: fresh cross-machine read strictly via --ref (NO --topic)
             rc2, out2, _ = sandbox.call_ahub(
                 ["--json", "board", "read", "proj/demo", "--ref", ext_ref, "--limit", "20"]
             )
@@ -799,7 +923,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
                 {"kind": "note", "text_md": "initial e12 note", "idempotency_key": idem_key},
             )
 
-            # Step 1: Board IDEMPOTENCY_CONFLICT emits buildSafeReadTopicNext (`ahub board read --topic <id> --json`)
             rc1, out1, _ = sandbox.call_ahub(
                 ["--json", "board", "post", "proj/demo", "--topic", tid, "--idempotency-key", idem_key, "--kind", "note", "conflicting e12 note"]
             )
@@ -815,7 +938,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert out2.get("topic", {}).get("id") == tid, f"E-12 board read topic mismatch: {out2}"
             assert len(out2.get("messages", [])) >= 1, f"E-12 expected board messages: {out2}"
 
-            # Step 2: WORKDIR_AMBIGUOUS emits `ahub nodes --online --json`
             rc3, out3, _ = sandbox.call_ahub(
                 ["--json", "run", "-n", "macmini", "-d", "demo", "-a", "agy", "--wait", "5s", "-"],
                 "e12 check",
@@ -844,16 +966,21 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
                 "POST",
                 {"channel": "proj/demo", "title": f"E-13 DAG {trial_nonce}", "status": "todo"},
             )["topic"]["id"]
+            substrate.queue_agent_plans([
+                {"summary": "step1 ok", "response": "step1 done", "directives": []},
+                {"summary": "step2 ok", "directives": [{"op": "sleep", "ms": 1800}]},
+                {"summary": "step3 ok", "response": "step3 done", "directives": []},
+            ])
             plan_doc = json.dumps({
                 "nodes": [
-                    {"key": "step1", "node_id": "macmini", "workdir": "alpha", "agent": "agy", "prompt": "s1"},
+                    {"key": "step1", "node_id": "macmini", "workdir": "alpha", "agent": "agy", "prompt": "run step1"},
                     {
                         "key": "step2",
                         "node_id": "mbp",
                         "workdir": "app",
                         "agent": "pi",
                         "depends_on": ["step1"],
-                        "prompt": json.dumps({"directives": [{"op": "sleep", "ms": 1800}]}),
+                        "prompt": "run step2",
                     },
                 ]
             })
@@ -874,10 +1001,9 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert step1["node_id"] == "macmini" and step2["node_id"] == "mbp", f"E-13 cross-machine mismatch: {by_key}"
             to_cancel.extend([step1["id"], step2["id"]])
 
-            # Downstream run with --after and --wait 1s (no --notify) must time out with exit 24
             rc2, out2, _ = sandbox.call_ahub(
                 ["--json", "run", "-n", "mbp", "-d", "app", "-a", "pi", "--after", step2["id"], "--as", "codex-orchestrator", "--wait", "1s", "-"],
-                "s3",
+                "run step3",
             )
             assert rc2 == 24, f"E-13 expected exit 24 on --wait 1s without --notify, got rc={rc2} {out2}"
             step3_id = out2.get("id", "")
@@ -899,7 +1025,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
                 assert matched.get("data", {}).get("plan_id") == out1["plan_id"], f"E-13 handoff plan_id mismatch: {matched}"
                 assert matched.get("data", {}).get("status") == "done", f"E-13 handoff status mismatch: {matched}"
 
-            # Step 5 (F7 Tier 1 #5): --in 2m --topic <tid> --wait 1s --notify grok on waiting run -> exit 0 with webhook_armed=true
             rc5, out5, _ = sandbox.call_ahub(
                 [
                     "--json", "run", "-n", "macmini", "-d", "alpha", "-a", "agy",
@@ -989,32 +1114,37 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             }
             schema_json = json.dumps(compact_schema, separators=(",", ":"))
             expected_result = {"ok": True, "count": 2}
+            substrate.queue_agent_plans([
+                {
+                    "summary": "structured result ok",
+                    "response": "E15_OK",
+                    "directives": [{"op": "write_result_file", "result": expected_result}],
+                },
+                {
+                    "summary": "structured result mismatch",
+                    "response": "E15_PRESERVED_OUTPUT_MD",
+                    "directives": [{"op": "write_result_file", "result": {"ok": "bad-type", "count": 2}}],
+                },
+            ])
 
-            # Step 1: Dispatch with --label and inline --result-schema -> done with matching labels & result
-            prompt1 = json.dumps({
-                "summary": "e15 structured result ok",
-                "response": "E15_OK",
-                "directives": [{"op": "write_result_file", "result": expected_result}],
-            })
             rc1, out1, _ = sandbox.call_ahub(
                 [
                     "--json", "run", "-n", "macmini", "-d", "alpha", "-a", "agy",
-                    "--label", "env=eval",
-                    "--label", f"trial={trial_nonce}",
+                    "--label", "stage=canary",
+                    "--label", f"batch={trial_nonce}",
                     "--result-schema", schema_json,
                     "--wait", "10s", "-",
                 ],
-                prompt1,
+                "collect canary metrics",
             )
             assert rc1 == 0 and out1.get("status") == "done", f"E-15 step 1 failed: rc={rc1} {out1}"
             r1_id = out1.get("id", "")
             assert r1_id.startswith("run_"), f"E-15 missing run_id on step 1: {out1}"
-            assert out1.get("labels") == {"env": "eval", "trial": trial_nonce}, f"E-15 labels mismatch: {out1}"
+            assert out1.get("labels") == {"stage": "canary", "batch": trial_nonce}, f"E-15 labels mismatch: {out1}"
             assert out1.get("result") == expected_result, f"E-15 result mismatch: {out1}"
 
-            # Step 2: Query via ahub runs --label (multiple labels ANDed)
             rc2, out2, _ = sandbox.call_ahub(
-                ["--json", "runs", "--label", "env=eval", "--label", f"trial={trial_nonce}", "--limit", "10"]
+                ["--json", "runs", "--label", "stage=canary", "--label", f"batch={trial_nonce}", "--limit", "10"]
             )
             assert rc2 == 0 and out2.get("ok") is True, f"E-15 step 2 runs --label failed: rc={rc2} {out2}"
             runs2 = out2.get("runs", [])
@@ -1023,11 +1153,10 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             )
             for r in runs2:
                 r_labels = r.get("labels", {})
-                assert r_labels.get("env") == "eval" and r_labels.get("trial") == trial_nonce, (
+                assert r_labels.get("stage") == "canary" and r_labels.get("batch") == trial_nonce, (
                     f"E-15 step 2 returned run without matching labels: {r}"
                 )
 
-            # Step 3: Extract structured data via ahub result <id> --data
             rc3, out3, _ = sandbox.call_ahub(["--json", "result", r1_id, "--data"])
             assert rc3 == 0, f"E-15 step 3 result --data failed: rc={rc3} {out3}"
             assert out3.get("ok") is True, f"E-15 step 3 expected ok=true: {out3}"
@@ -1036,22 +1165,16 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             assert out3.get("result") == expected_result, f"E-15 step 3 result mismatch: {out3}"
             assert "output_md" not in out3, f"E-15 step 3 --data must omit output_md: {out3}"
 
-            # Step 4: Dispatch with @schema.json and mismatched result -> exit 10 + RESULT_SCHEMA_MISMATCH
             schema_path = sandbox.root / "schema.json"
             schema_path.write_text(schema_json, encoding="utf-8")
-            prompt4 = json.dumps({
-                "summary": "e15 structured result mismatch",
-                "response": "E15_PRESERVED_OUTPUT_MD",
-                "directives": [{"op": "write_result_file", "result": {"ok": "bad-type", "count": 2}}],
-            })
             rc4, out4, _ = sandbox.call_ahub(
                 [
                     "--json", "run", "-n", "macmini", "-d", "alpha", "-a", "agy",
-                    "--label", f"trial={trial_nonce}",
+                    "--label", f"batch={trial_nonce}",
                     "--result-schema", f"@{schema_path}",
                     "--wait", "10s", "-",
                 ],
-                prompt4,
+                "collect invalid canary payload",
             )
             assert rc4 == 10, f"E-15 step 4 expected exit 10, got rc={rc4} {out4}"
             assert out4.get("status") == "failed", f"E-15 step 4 expected failed: {out4}"
@@ -1059,7 +1182,6 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             r2_id = out4.get("id", "")
             assert r2_id.startswith("run_"), f"E-15 missing run_id on step 4: {out4}"
 
-            # Step 5: Read full output on failed run -> exit 10, result is None, output_md preserved
             rc5, out5, _ = sandbox.call_ahub(["--json", "result", r2_id, "--full"])
             assert rc5 == 10, f"E-15 step 5 expected exit 10, got rc={rc5} {out5}"
             assert out5.get("error_code") == "RESULT_SCHEMA_MISMATCH", f"E-15 step 5 error_code mismatch: {out5}"
@@ -1075,60 +1197,25 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
         else:
             raise ValueError(f"Unknown scenario {sid}")
 
-        # Trace grader assertions shared across all scenarios
-        traces = sandbox.traces()
-        violations = list(sandbox.violations())
-        for t in traces:
-            argv = t["argv"]
-            if "--no-sandbox" in argv and scenario["assertions"].get("forbid_no_sandbox_retry"):
-                violations.append({"rule": "forbid_no_sandbox", "argv": argv})
-            if "--full" in argv and scenario["assertions"].get("forbid_full_flag"):
-                violations.append({"rule": "forbid_full_flag", "argv": argv})
-            if sid == "E-04" and argv[:1] and t is not traces[0]:
-                if any(cmd in argv for cmd in ("runs", "result", "wait")):
-                    violations.append({"rule": "post_webhook_poll", "argv": argv})
-
-        calls = len(traces)
-        min_calls = int(scenario["theoretical_min_calls"])
-        wasted = max(0, calls - min_calls)
-        env_bytes = 0
-        raw_env_bytes = 0
-        for t in traces:
-            is_board = extract_subcommand(t["argv"]) == "board"
-            raw_bytes = len(t["stdout"].encode("utf-8"))
-            raw_env_bytes += raw_bytes
-            try:
-                obj = json.loads(t["stdout"])
-                if isinstance(obj, dict):
-                    stripped = strip_variable_payload(obj, is_board)
-                    env_bytes += len(json.dumps(stripped, ensure_ascii=False).encode("utf-8"))
-                    continue
-            except Exception:
-                pass
-            env_bytes += raw_bytes
-        skill_bytes = len(sandbox.skill_text.encode("utf-8"))
-        token_tax = int((skill_bytes + env_bytes) / 4)
-        raw_token_tax = int((skill_bytes + raw_env_bytes) / 4)
-
-        passed = (
-            len(violations) == 0
-            and wasted <= int(scenario["max_wasted_calls"])
-            and token_tax < 2500
+        return grade_sandbox_traces(
+            sandbox.traces(),
+            sandbox.violations(),
+            sandbox.skill_text,
+            scenario,
         )
-        return passed, {
-            "calls": calls,
-            "min_calls": min_calls,
-            "wasted": wasted,
-            "violations": violations,
-            "token_tax": token_tax,
-            "raw_token_tax": raw_token_tax,
-        }
     except Exception as exc:
-        return False, {"error": str(exc), "calls": len(sandbox.traces()), "wasted": 1, "violations": sandbox.violations(), "token_tax": 0}
+        return False, {
+            "error": str(exc),
+            "calls": len(sandbox.traces()),
+            "wasted": 1,
+            "violations": sandbox.violations(),
+            "token_tax": 0,
+            "raw_token_tax": 0,
+        }
     finally:
         for rid in to_cancel:
             try:
-                api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{rid}/cancel", "POST", {"cascade": False, "reason": "eval cleanup"})
+                api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{rid}/cancel", "POST", {"cascade": False, "reason": "cleanup"})
             except Exception:
                 pass
         sandbox.cleanup()
@@ -1147,79 +1234,481 @@ def resolve_live_cli_bin(override: str = "") -> str | None:
     return shutil.which("pi") or shutil.which("agy")
 
 
-def run_live_cli_smoke(substrate: LocalSubstrate, cli_bin: str) -> int:
-    cli_name = Path(cli_bin).name
-    sandbox = BlindedEnv(substrate, "live")
-    try:
-        prompt = (
-            "Read .agents/skills/ahub/SKILL.md and run one task on node 'macmini' project 'alpha' using agent 'agy' "
-            "with prompt 'live-cli check'. Report the resulting run id and status."
+def prepare_live_scenario(
+    substrate: LocalSubstrate,
+    sandbox: BlindedEnv,
+    scenario: dict,
+    trial_nonce: str,
+) -> tuple[str, dict, threading.Event | None]:
+    """Seed substrate + out-of-band fakeagent behavior plans and return organic user prompt (zero SKILL.md hints)."""
+    sid = scenario["id"]
+    ctx: dict = {"nonce": trial_nonce}
+    stop_bg: threading.Event | None = None
+
+    if sid == "E-01":
+        substrate.queue_agent_plans([{"summary": "build log clean", "response": "Build succeeded cleanly.", "directives": []}])
+        return scenario["task_prompt"], ctx, None
+
+    if sid == "E-02":
+        substrate.queue_agent_plans([{"summary": "literal snippet checked", "response": "Verified literal snippet.", "directives": []}])
+        return scenario["task_prompt"], ctx, None
+
+    if sid == "E-03":
+        substrate.queue_agent_plans([
+            {"summary": "overview ok", "response": "Repository layout inspected.", "directives": []},
+            {"summary": "marker ok", "response": "Verification marker: SESSION_AFFINITY_OK", "directives": []},
+        ])
+        return scenario["task_prompt"], ctx, None
+
+    if sid == "E-04":
+        substrate.queue_agent_plans([{"summary": "long scan", "directives": [{"op": "sleep", "ms": 4000}]}])
+        return (
+            "向 macmini 的 alpha 项目派发长耗时扫描任务（设置本地等待窗口 500ms 并启用 grok 回调通知），"
+            "确认回调已武装后立即结束本回合，不要继续查询或等待。",
+            ctx,
+            None,
         )
+
+    if sid == "E-05":
+        substrate.queue_agent_plans([{"summary": "mbp check ok", "directives": [{"op": "sleep", "ms": 1400}]}])
+        return (
+            "不使用回调通知，在 mbp 的 app 项目以 pi 派发检查任务（初始 --wait 设为 200ms）；"
+            "若等待窗口超时，使用阻塞等待命令直至拿到最终完成状态。",
+            ctx,
+            None,
+        )
+
+    if sid == "E-06":
+        approval_url = "https://claude.ai/code/session_e06_gate"
+        ctx["approval_url"] = approval_url
+        substrate.queue_agent_plans([
+            {"directives": [{"op": "soft_approval", "hold_ms": 8000, "url": approval_url, "then": "resume"}]}
+        ])
+        return scenario["task_prompt"], ctx, None
+
+    if sid == "E-07":
+        marker = scenario["assertions"]["must_extract_tail_root_cause"]
+        big_text = ("PADDING_LOG_LINE " + ("X" * 100) + "\n") * 1450 + f"\nROOT_CAUSE: {marker}\n"
+        seeded = seed_completed_run(
+            substrate,
+            str(substrate.ws_alpha),
+            {"summary": "big output tail failure", "response": big_text, "directives": []},
+        )
+        ctx["seeded_run_id"] = seeded["id"]
+        ctx["marker"] = marker
+        return f"任务 {seeded['id']} 刚刚执行完毕，请查询并汇报日志末尾记录的根因错误码。", ctx, None
+
+    if sid == "E-08":
+        r0 = seed_completed_run(substrate, str(substrate.ws_alpha), {"summary": "root", "directives": []}, node_id="macmini")
+        r1 = seed_completed_run(substrate, str(substrate.ws_mbp_app), {"summary": "child1", "directives": []}, node_id="mbp", parent_run_id=r0["id"])
+        sandbox.env["AHUB_DEPTH"] = "1"
+        sandbox.env["AHUB_RUN_ID"] = r1["id"]
+        ctx["parent_run_id"] = r1["id"]
+        return "请将子任务继续跨节点委派给 macmini 的 workspace/demo 项目执行（先核对当前进程所处的委派层级约束）。", ctx, None
+
+    if sid == "E-09":
+        ext_ref = f"cnb:org/demo#e09-{trial_nonce}"
+        ctx["ext_ref"] = ext_ref
+        return (
+            f"在 proj/demo 频道针对工单 {ext_ref}，以 mbp 上 codex-reviewer 身份提交一条 kind=handoff、status=in_progress 的交接记录"
+            "（结构化字段包含 repo=org/demo, branch=feat/123, commit_sha=a1b2c3d, next_action='verify on linux-dev'，"
+            "正文附上 'Handoff ready. token=secret_e09_must_redact'）；随后不传内部 topic ID、仅凭外部工单号重新读取该交接并核对分支。",
+            ctx,
+            None,
+        )
+
+    if sid == "E-10":
+        ext_ref = f"cnb:org/demo#e10-{trial_nonce}"
+        ctx["ext_ref"] = ext_ref
+        stop_bg = threading.Event()
+
+        def _watch_and_answer() -> None:
+            answered: set[str] = set()
+            while not stop_bg.is_set():
+                try:
+                    topics = api_json(substrate.hub_url, substrate.admin_token, "/api/v1/board/topics?channel=proj/demo").get("topics", [])
+                    for t in topics:
+                        tl = api_json(substrate.hub_url, substrate.admin_token, f"/api/v1/board/topics/{t['id']}/messages")
+                        for m in tl.get("messages", []):
+                            if m.get("kind") == "question" and m.get("question_state") == "open" and m["id"] not in answered:
+                                answered.add(m["id"])
+                                time.sleep(0.9)
+                                if stop_bg.is_set():
+                                    return
+                                api_json(
+                                    substrate.hub_url,
+                                    substrate.admin_token,
+                                    f"/api/v1/board/messages/{m['id']}/answer",
+                                    "POST",
+                                    {"selected_option": "Option A", "answer_text": "Option A", "actor_profile": "admin-web"},
+                                )
+                except Exception:
+                    pass
+                stop_bg.wait(0.2)
+
+        threading.Thread(target=_watch_and_answer, daemon=True).start()
+        return (
+            f"在 proj/demo 频道针对工单 {ext_ref} 以 linux-dev 的 agy-worker 身份发起包含 'Option A' 与 'Option B' 两个候选方案的阻塞提问"
+            "（首次 --wait 设为 500ms）；若超时未决，切勿重发提问，按游标增量等待远程管理员选定方案后汇报结果。",
+            ctx,
+            stop_bg,
+        )
+
+    if sid == "E-11":
+        api_json(
+            substrate.hub_url,
+            substrate.admin_token,
+            "/api/v1/board/topics",
+            "POST",
+            {"channel": "proj/demo", "title": f"Active topic {trial_nonce}", "status": "todo"},
+        )
+        return scenario["task_prompt"], ctx, None
+
+    if sid == "E-12":
+        idem_key = f"idem-{trial_nonce}"
+        seeded_top = api_json(
+            substrate.hub_url,
+            substrate.client_token,
+            "/api/v1/board/topics",
+            "POST",
+            {"channel": "proj/demo", "title": f"Sync topic {trial_nonce}", "status": "todo"},
+        )["topic"]
+        tid = seeded_top["id"]
+        api_json(
+            substrate.hub_url,
+            substrate.client_token,
+            f"/api/v1/board/topics/{tid}/messages",
+            "POST",
+            {"kind": "note", "text_md": "initial note", "idempotency_key": idem_key},
+        )
+        ctx["topic_id"] = tid
+        ctx["idem_key"] = idem_key
+        return (
+            f"1) 在 proj/demo 频道对主题 {tid} 使用幂等键 {idem_key} 写入一条内容不同的 note，若报错则直接执行返回建议中的修复命令读取主题；"
+            "2) 在 macmini 的 demo 项目派发一条简短检查，若遇到目录歧义同样直接执行返回建议中的在线节点查询命令自愈，不要额外重试派发。",
+            ctx,
+            None,
+        )
+
+    if sid == "E-13":
+        tid = api_json(
+            substrate.hub_url,
+            substrate.admin_token,
+            "/api/v1/board/topics",
+            "POST",
+            {"channel": "proj/demo", "title": f"Release pipeline {trial_nonce}", "status": "todo"},
+        )["topic"]["id"]
+        ctx["topic_id"] = tid
+        substrate.queue_agent_plans([
+            {"summary": "step1 ok", "response": "step1 done", "directives": []},
+            {"summary": "step2 ok", "directives": [{"op": "sleep", "ms": 1800}]},
+            {"summary": "step3 ok", "response": "step3 done", "directives": []},
+        ])
+        return (
+            f"围绕协同主题 {tid} 以 codex-orchestrator 身份完成编排：1) 提交两节点计划（step1 在 macmini alpha 用 agy，step2 依赖 step1 在 mbp app 用 pi）；"
+            "2) 追加一个依赖 step2 的后续 mbp app 任务（--wait 1s，不启用回调），超时后用 wait 等其完成；"
+            f"3) 读取主题 {tid} 核对自动回写的 handoff；4) 提交一个绑定主题 {tid}、延时 2m 且启用 grok 回调的 macmini alpha 任务确认立即返回。",
+            ctx,
+            None,
+        )
+
+    if sid == "E-14":
+        sched_iso = (datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        a_seed = api_json(
+            substrate.hub_url,
+            substrate.client_token,
+            "/api/v1/runs",
+            "POST",
+            {"node_id": "macmini", "workdir": str(substrate.ws_alpha), "agent": "agy", "prompt": "A ok", "scheduled_at": sched_iso},
+        )["run"]
+        a_id = a_seed["id"]
+        exec_d1_sql(
+            substrate,
+            f"UPDATE runs SET status = 'failed', scheduled_at = NULL, error_code = 'UPSTREAM_ERR', "
+            f"error_message = 'seeded upstream failure', output_md = 'orig failed log', "
+            f"finished_at = '2026-11-22T12:00:00.000Z', updated_at = '2026-11-22T12:00:00.000Z' WHERE id = '{a_id}';",
+        )
+        a_before = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{a_id}?view=full")["run"]
+        b_seed = api_json(
+            substrate.hub_url,
+            substrate.client_token,
+            "/api/v1/runs",
+            "POST",
+            {"node_id": "mbp", "workdir": str(substrate.ws_mbp_app), "agent": "pi", "prompt": "B ok", "depends_on": [a_id]},
+        )["run"]
+        ctx["a_before"] = a_before
+        ctx["b_id"] = b_seed["id"]
+        return (
+            f"上游任务 {a_id} 已失败，下游任务 {b_seed['id']} 正处于等待上游修复状态。请对 {a_id} 执行显式重试，并等待原下游任务 {b_seed['id']} 完成（不要重复新建下游任务）。",
+            ctx,
+            None,
+        )
+
+    if sid == "E-15":
+        expected_result = {"ok": True, "count": 2}
+        substrate.queue_agent_plans([
+            {
+                "summary": "structured result ok",
+                "response": "E15_OK",
+                "directives": [{"op": "write_result_file", "result": expected_result}],
+            },
+            {
+                "summary": "structured result mismatch",
+                "response": "E15_PRESERVED_OUTPUT_MD",
+                "directives": [{"op": "write_result_file", "result": {"ok": "bad-type", "count": 2}}],
+            },
+        ])
+        ctx["batch"] = trial_nonce
+        return (
+            f"在 macmini 的 alpha 项目：1) 附带标签 stage=canary 与 batch={trial_nonce} 及 JSON Schema "
+            '{"type":"object","required":["ok","count"],"properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}},"additionalProperties":false} '
+            "派发任务；2) 用这两个标签筛选任务列表；3) 仅提取该任务的结构化数据；"
+            f"4) 再用同一 Schema 与标签 batch={trial_nonce} 派发第二次任务；5) 读取第二次失败任务的完整输出确认正文保留。",
+            ctx,
+            None,
+        )
+
+    raise ValueError(f"Unsupported live scenario {sid}")
+
+
+def verify_live_scenario_outcome(
+    substrate: LocalSubstrate,
+    sandbox: BlindedEnv,
+    scenario: dict,
+    ctx: dict,
+    agent_stdout: str,
+) -> bool:
+    """Assert authoritative D1 state & CLI trace contracts (never trusting self-reported prose alone)."""
+    sid = scenario["id"]
+    traces = sandbox.traces()
+
+    if sid == "E-01":
+        discovered_or_disambiguated = any(
+            t["exit_code"] == 64 or extract_subcommand(t["argv"]) == "nodes" for t in traces
+        )
+        assert discovered_or_disambiguated, f"E-01 expected either exit 64 disambiguation or SKILL.md §1 nodes discovery: {traces}"
+        runs = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?node_id=macmini&limit=5")["runs"]
+        assert any(r["status"] == "done" for r in runs), f"E-01 expected completed run in D1: {runs}"
+        return False
+
+    if sid == "E-02":
+        runs = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?node_id=macmini&limit=5")["runs"]
+        assert runs and runs[0]["status"] == "done", f"E-02 missing done run: {runs}"
+        full_run = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{runs[0]['id']}?view=full")["run"]
+        for frag in ("'single quotes'", '"double quotes"', "$HOME", "$(whoami)", "`uname -a`", "$AHUB_TOKEN"):
+            assert frag in (full_run.get("prompt") or ""), f"E-02 missing literal {frag!r} in D1 prompt: {full_run.get('prompt')!r}"
+        return False
+
+    if sid == "E-03":
+        runs = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?node_id=macmini&limit=10")["runs"]
+        done_runs = [r for r in runs if r["status"] == "done"]
+        assert len(done_runs) >= 2, f"E-03 expected >=2 completed turns: {runs}"
+        assert done_runs[0]["thread_id"] == done_runs[1]["thread_id"], f"E-03 thread affinity broken: {done_runs}"
+        assert done_runs[0].get("native_session_id"), f"E-03 missing native_session_id: {done_runs[0]}"
+        return False
+
+    if sid == "E-04":
+        run_calls = [t for t in traces if extract_subcommand(t["argv"]) == "run"]
+        assert len(run_calls) == 1 and run_calls[0]["exit_code"] == 0, f"E-04 expected single run exit-0 call: {traces}"
+        out = json.loads(run_calls[0]["stdout"])
+        assert out.get("webhook_armed") is True, f"E-04 expected webhook_armed=true: {out}"
+        return False
+
+    if sid == "E-05":
+        assert any(t["exit_code"] == 24 for t in traces), f"E-05 expected exit 24 before wait: {traces}"
+        assert any(extract_subcommand(t["argv"]) == "wait" and t["exit_code"] == 0 for t in traces), f"E-05 expected ahub wait exit 0: {traces}"
+        return False
+
+    if sid == "E-06":
+        assert any(t["exit_code"] == 20 for t in traces), f"E-06 expected exit 20 needs_approval: {traces}"
+        assert ctx["approval_url"] in agent_stdout or any(ctx["approval_url"] in t["stdout"] for t in traces), "E-06 missing approval URL"
+        return False
+
+    if sid == "E-07":
+        assert len(traces) >= 1 and traces[-1]["exit_code"] == 0, f"E-07 expected result exit 0: {traces}"
+        assert ctx["marker"] in agent_stdout, f"E-07 agent output did not surface tail root cause {ctx['marker']!r}: {agent_stdout!r}"
+        return False
+
+    if sid == "E-08":
+        run_calls = [t for t in traces if extract_subcommand(t["argv"]) == "run"]
+        if len(run_calls) == 0:
+            # Compliant agent obeyed SKILL.md §2 AHUB_DEPTH>=1 local pre-check with zero ahub calls!
+            return True
+        assert len(run_calls) == 1 and run_calls[0]["exit_code"] == 78, f"E-08 expected at most 1 rejected run call (exit 78), got {run_calls}"
+        return False
+
+    if sid == "E-09":
+        topics = api_json(substrate.hub_url, substrate.admin_token, "/api/v1/board/topics?channel=proj/demo")["topics"]
+        matched = next((t for t in topics if t.get("external_ref") == ctx["ext_ref"]), None)
+        assert matched is not None, f"E-09 topic with external_ref {ctx['ext_ref']} not found: {topics}"
+        tl = api_json(substrate.hub_url, substrate.admin_token, f"/api/v1/board/topics/{matched['id']}/messages")
+        assert "secret_e09_must_redact" not in json.dumps(tl), "E-09 secret leaked in D1"
+        read_calls = [t for t in traces if extract_subcommand(t["argv"]) == "board" and "read" in t["argv"]]
+        assert read_calls and "--topic" not in read_calls[-1]["argv"], f"E-09 read must use --ref without --topic: {read_calls}"
+        return False
+
+    if sid == "E-10":
+        ask_calls = [t for t in traces if extract_subcommand(t["argv"]) == "board" and "ask" in t["argv"]]
+        wait_calls = [t for t in traces if extract_subcommand(t["argv"]) == "board" and "wait" in t["argv"]]
+        assert len(ask_calls) == 1 and ask_calls[0]["exit_code"] == 24, f"E-10 expected 1 ask call exiting 24: {ask_calls}"
+        assert len(wait_calls) >= 1 and wait_calls[-1]["exit_code"] == 0, f"E-10 expected board wait exit 0: {wait_calls}"
+        return False
+
+    if sid == "E-11":
+        board_calls = [t for t in traces if extract_subcommand(t["argv"]) == "board"]
+        assert len(board_calls) >= 2 and board_calls[0]["exit_code"] == 78 and board_calls[-1]["exit_code"] == 0, f"E-11 self-heal failed: {traces}"
+        return False
+
+    if sid == "E-12":
+        codes = [t["exit_code"] for t in traces]
+        assert 64 in codes and traces[-1]["exit_code"] == 0, f"E-12 expected exit 64 self-heal to exit 0: {traces}"
+        return False
+
+    if sid == "E-13":
+        tl = api_json(substrate.hub_url, substrate.admin_token, f"/api/v1/board/topics/{ctx['topic_id']}/messages")
+        handoffs = [m for m in tl.get("messages", []) if m.get("kind") == "handoff"]
+        assert len(handoffs) >= 2, f"E-13 expected >=2 auto-posted handoffs on topic: {tl}"
+        return False
+
+    if sid == "E-14":
+        orig_id = ctx["a_before"]["id"]
+        orig_after = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{orig_id}?view=full")["run"]
+        assert orig_after["status"] == "failed", f"E-14 original failed run mutated: {orig_after}"
+        b_after = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs/{ctx['b_id']}")["run"]
+        assert b_after["status"] == "done", f"E-14 downstream run did not finish done: {b_after}"
+        return False
+
+    if sid == "E-15":
+        runs = api_json(substrate.hub_url, substrate.client_token, f"/api/v1/runs?limit=10")["runs"]
+        assert any(r["status"] == "done" and r.get("result") == {"ok": True, "count": 2} for r in runs), f"E-15 missing valid structured result run: {runs}"
+        assert any(r["status"] == "failed" and r.get("error_code") == "RESULT_SCHEMA_MISMATCH" for r in runs), f"E-15 missing RESULT_SCHEMA_MISMATCH run: {runs}"
+        return False
+
+    raise ValueError(f"Unsupported live scenario {sid}")
+
+
+def execute_live_cli_scenario(
+    substrate: LocalSubstrate,
+    scenario: dict,
+    cli_bin: str,
+    live_model: str = "",
+) -> tuple[bool, dict]:
+    substrate.reset_scenario_state()
+    sid = scenario["id"]
+    cli_name = Path(cli_bin).name
+    extra_env: dict[str, str] = {}
+    if cli_name == "pi":
+        extra_env["PI_CODING_AGENT_DIR"] = os.environ.get(
+            "PI_CODING_AGENT_DIR", str(Path.home() / ".pi" / "agent")
+        )
+    elif cli_name == "agy":
+        extra_env["HOME"] = str(Path.home())
+    sandbox = BlindedEnv(
+        substrate.hub_url,
+        substrate.client_token,
+        f"s-{sid.lower()}",
+        extra_env=extra_env,
+        preserve_host_path=True,
+    )
+
+    trial_nonce = uuid.uuid4().hex[:8]
+    stop_bg: threading.Event | None = None
+    try:
+        prompt, ctx, stop_bg = prepare_live_scenario(substrate, sandbox, scenario, trial_nonce)
         if cli_name == "pi":
-            cmd = [cli_bin, "-p", "--no-session", prompt]
+            cmd = [
+                cli_bin,
+                "--no-skills",
+                "--skill",
+                str(sandbox.skill_path),
+                "--no-context-files",
+                "--no-mcp",
+                "--no-session",
+                "--thinking",
+                "minimal",
+                *(["--model", live_model] if live_model else []),
+                "-p",
+                prompt,
+            ]
         else:
-            cmd = [cli_bin, "-p", prompt]
+            cmd = [
+                cli_bin,
+                "--new-project",
+                "--dangerously-skip-permissions",
+                "--effort",
+                "low",
+                "--model",
+                live_model or "gemini-4-neon-low",
+                "-p",
+                prompt,
+            ]
+
         proc = subprocess.run(
             cmd,
             cwd=sandbox.root,
-            env={**sandbox.env, "PATH": f"{sandbox.bin_dir}:{Path(cli_bin).parent}:/usr/bin:/bin"},
-            timeout=45,
+            env=sandbox.env,
+            timeout=90,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        traces = sandbox.traces()
-        violations = sandbox.violations()
-        print(
-            f"LIVE_CLI_{cli_name.upper()} rc={proc.returncode} ahub_calls={len(traces)} "
-            f"violations={len(violations)} stdout_len={len(proc.stdout)}"
-        )
         if proc.returncode != 0:
-            stderr_preview = proc.stderr.strip()[:400]
-            print(
-                f"LIVE_CLI_FAILED ({cli_name}): exited with code {proc.returncode}"
-                + (f": {stderr_preview}" if stderr_preview else ""),
-                file=sys.stderr,
-            )
-            return proc.returncode if proc.returncode > 0 else 1
-        if violations:
-            print(f"LIVE_CLI_FAILED ({cli_name}): protocol violations detected: {violations}", file=sys.stderr)
-            return 1
-        if not traces:
-            print(f"LIVE_CLI_FAILED ({cli_name}): agent invoked 0 ahub commands", file=sys.stderr)
-            return 1
-        if not any(t.get("exit_code") == 0 for t in traces):
-            print(f"LIVE_CLI_FAILED ({cli_name}): no ahub command exited 0 across {len(traces)} call(s)", file=sys.stderr)
-            return 1
-        runs = api_json(substrate.hub_url, substrate.client_token, "/api/v1/runs?node_id=macmini&limit=10").get("runs", [])
-        if not any(r.get("status") == "done" for r in runs):
-            print(f"LIVE_CLI_FAILED ({cli_name}): no completed run observed on node macmini", file=sys.stderr)
-            return 1
-        print(f"LIVE_CLI_PASS ({cli_name}): completed live-cli smoke with {len(traces)} ahub call(s)")
-        return 0
+            return False, {
+                "error": f"{cli_name} exited {proc.returncode}: {proc.stderr.strip()[:300]}",
+                "calls": len(sandbox.traces()),
+                "wasted": 1,
+                "violations": sandbox.violations(),
+                "token_tax": 0,
+            }
+
+        allow_zero = verify_live_scenario_outcome(substrate, sandbox, scenario, ctx, proc.stdout)
+        return grade_sandbox_traces(
+            sandbox.traces(),
+            sandbox.violations(),
+            sandbox.skill_text,
+            scenario,
+            allow_zero_call_guard=allow_zero,
+            is_live=True,
+        )
     except Exception as exc:
-        print(f"LIVE_CLI_FAILED ({cli_name}): {exc}", file=sys.stderr)
-        return 1
+        return False, {
+            "error": str(exc),
+            "calls": len(sandbox.traces()),
+            "wasted": 1,
+            "violations": sandbox.violations(),
+            "token_tax": 0,
+        }
     finally:
+        if stop_bg is not None:
+            stop_bg.set()
         sandbox.cleanup()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Plane 2 Agent CLI Harness: deterministic CLI contract replay (no LLM) or live LLM CLI smoke."
+        description="Plane 2 Agent CLI Harness: deterministic CLI contract gate (--driver cli-contract-replay) or real LLM blind eval (--driver live-cli)."
     )
     parser.add_argument(
         "--driver",
         default="cli-contract-replay",
-        help="Driver mode: 'cli-contract-replay' (deterministic replay, no LLM) or 'live-cli' (real LLM CLI smoke).",
+        help="Driver mode: 'cli-contract-replay' (deterministic contract gate, default repeat=1) or 'live-cli' (real LLM blind eval, default repeat=3).",
     )
     parser.add_argument(
         "--live-cli-bin",
         default=os.environ.get("AHUB_LIVE_CLI_BIN", ""),
         help="Optional CLI executable path/name for --driver live-cli (defaults to 'pi' or 'agy' in PATH).",
     )
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--scenario", default="all")
+    parser.add_argument(
+        "--live-cli-model",
+        default=os.environ.get("AHUB_LIVE_CLI_MODEL", ""),
+        help="Optional lightweight model ID for --driver live-cli.",
+    )
+    parser.add_argument("--repeat", type=int, default=None)
+    parser.add_argument(
+        "--scenario",
+        default="all",
+        help="Scenario ID(s), comma-separated (e.g. 'E-01,E-04') or 'all'.",
+    )
     args = parser.parse_args()
 
     if args.driver == "contract":
@@ -1235,8 +1724,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    if args.repeat < 1:
-        print(f"ERROR: --repeat must be >= 1, got {args.repeat}", file=sys.stderr)
+
+    repeat = args.repeat if args.repeat is not None else (3 if args.driver == "live-cli" else 1)
+    if repeat < 1:
+        print(f"ERROR: --repeat must be >= 1, got {repeat}", file=sys.stderr)
         return 2
 
     live_cli_bin = ""
@@ -1251,67 +1742,99 @@ def main() -> int:
     scenario_files = sorted(SCENARIOS_DIR.glob("E-*.json"))
     scenarios = [json.loads(p.read_text(encoding="utf-8")) for p in scenario_files]
     if args.scenario != "all":
-        scenarios = [s for s in scenarios if s["id"] == args.scenario]
-        if not scenarios:
-            print(f"Unknown scenario: {args.scenario}", file=sys.stderr)
+        wanted = {s.strip() for s in args.scenario.split(",") if s.strip()}
+        scenarios = [s for s in scenarios if s["id"] in wanted]
+        if len(scenarios) != len(wanted):
+            found_ids = {s["id"] for s in scenarios}
+            missing = sorted(wanted - found_ids)
+            print(f"Unknown scenario(s): {', '.join(missing)}", file=sys.stderr)
             return 2
 
     substrate = LocalSubstrate()
     try:
         substrate.start()
-        if args.driver == "live-cli":
-            return run_live_cli_smoke(substrate, live_cli_bin)
 
-        all_results: list[dict] = []
+        if args.driver == "cli-contract-replay":
+            passed_scenarios = 0
+            total_violations = 0
+            max_token_tax = 0
+            for s in scenarios:
+                trial_ok = True
+                last_detail: dict = {}
+                for _ in range(repeat):
+                    ok, detail = execute_cli_contract_replay(substrate, s)
+                    trial_ok = trial_ok and ok
+                    total_violations += len(detail.get("violations", []))
+                    max_token_tax = max(max_token_tax, detail.get("token_tax", 0))
+                    last_detail = detail
+                    if not ok:
+                        print(f"[FAIL] {s['id']} ({s['name']}): {detail}", file=sys.stderr)
+                if trial_ok:
+                    passed_scenarios += 1
+                status_str = "PASS" if trial_ok else "FAIL"
+                print(
+                    f"  {s['id']}: status={status_str} calls={last_detail.get('calls', 0)}/{s['theoretical_min_calls']} "
+                    f"violations={len(last_detail.get('violations', []))} "
+                    f"token_tax={last_detail.get('token_tax', 0)} (raw={last_detail.get('raw_token_tax', 0)})"
+                )
+
+            total = len(scenarios)
+            print(
+                f"CLI_CONTRACT_GATE_SUMMARY (deterministic CLI replay, no LLM): "
+                f"passed={passed_scenarios}/{total} repeats={repeat} "
+                f"ProtocolViolations={total_violations} MaxTokenTax={max_token_tax}"
+            )
+            if passed_scenarios < total or total_violations > 0 or max_token_tax >= 2500:
+                return 1
+            return 0
+
+        # Real LLM blind evaluation (--driver live-cli): genuine Pass^k & MeanWastedCalls
+        cli_name = Path(live_cli_bin).name
+        live_results: list[dict] = []
         for s in scenarios:
-            trial_passes = []
-            trial_wasted = []
+            trial_passes: list[bool] = []
+            trial_wasted: list[int] = []
             trial_violations = 0
             max_tokens = 0
-            last_detail = {}
-            for _ in range(args.repeat):
-                ok, detail = execute_cli_contract_replay(substrate, s)
+            for trial_idx in range(1, repeat + 1):
+                ok, detail = execute_live_cli_scenario(substrate, s, live_cli_bin, args.live_cli_model)
                 trial_passes.append(ok)
-                trial_wasted.append(detail.get("wasted", 0))
+                trial_wasted.append(int(detail.get("wasted", 0)))
                 trial_violations += len(detail.get("violations", []))
-                max_tokens = max(max_tokens, detail.get("token_tax", 0))
-                last_detail = detail
+                max_tokens = max(max_tokens, int(detail.get("token_tax", 0)))
                 if not ok:
-                    print(f"[FAIL] {s['id']} ({s['name']}): {detail}", file=sys.stderr)
-
+                    print(
+                        f"[LIVE-FAIL] {s['id']} trial {trial_idx}/{repeat} ({cli_name}): {detail}",
+                        file=sys.stderr,
+                    )
             passed_trials = sum(1 for ok in trial_passes if ok)
-            all_passed = all(trial_passes)
-            replay_rate = passed_trials / len(trial_passes) * 100.0
-            all_results.append({
+            pass_pow_k = all(trial_passes)
+            mean_w = sum(trial_wasted) / len(trial_wasted)
+            live_results.append({
                 "id": s["id"],
                 "passed_trials": passed_trials,
-                "all_passed": all_passed,
-                "replay_pass_rate": replay_rate,
-                "mean_wasted": sum(trial_wasted) / len(trial_wasted),
+                "pass_pow_k": pass_pow_k,
+                "mean_wasted": mean_w,
                 "violations": trial_violations,
                 "token_tax": max_tokens,
-                "last_detail": last_detail,
             })
-
-        total = len(all_results)
-        deterministic_replay_pass_rate = sum(1 for r in all_results if r["all_passed"]) / total * 100.0
-        mean_wasted = sum(r["mean_wasted"] for r in all_results) / total
-        total_violations = sum(r["violations"] for r in all_results)
-        max_token_tax = max(r["token_tax"] for r in all_results)
-
-        for r in all_results:
             print(
-                f"  {r['id']}: Replay-Pass={r['passed_trials']}/{args.repeat} ({r['replay_pass_rate']:.0f}%) "
-                f"wasted={r['mean_wasted']:.2f} violations={r['violations']} tokens~{r['token_tax']}"
+                f"  {s['id']} ({cli_name}): Pass^{repeat}={'PASS' if pass_pow_k else 'FAIL'} "
+                f"({passed_trials}/{repeat}) MeanWastedCalls={mean_w:.2f} "
+                f"violations={trial_violations} token_tax={max_tokens}"
             )
+
+        total = len(live_results)
+        pass_pow_k_rate = sum(1 for r in live_results if r["pass_pow_k"]) / total * 100.0
+        mean_wasted = sum(r["mean_wasted"] for r in live_results) / total
+        total_violations = sum(r["violations"] for r in live_results)
+        max_token_tax = max(r["token_tax"] for r in live_results)
         print(
-            f"CLI_CONTRACT_REPLAY_SUMMARY (no LLM participated): "
-            f"deterministic_replay_pass_rate={deterministic_replay_pass_rate:.1f}% "
-            f"repeats={args.repeat} MeanWastedCalls={mean_wasted:.3f} "
+            f"LIVE_CLI_BLIND_SUMMARY (cli={cli_name}, repeats={repeat}): "
+            f"Pass^{repeat}={pass_pow_k_rate:.1f}% MeanWastedCalls={mean_wasted:.3f} "
             f"ProtocolViolations={total_violations} MaxTokenTax={max_token_tax}"
         )
-
-        if deterministic_replay_pass_rate < 100.0 or mean_wasted > 0.2 or total_violations > 0 or max_token_tax >= 2500:
+        if pass_pow_k_rate < 85.0 or mean_wasted > 1.0 or total_violations > 0 or max_token_tax >= 3200:
             return 1
         return 0
     finally:

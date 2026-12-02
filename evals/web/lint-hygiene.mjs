@@ -2,8 +2,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const repoRoot = path.resolve(import.meta.dirname, "../..");
-const webDir = path.join(repoRoot, "apps", "web");
+const defaultRepoRoot = path.resolve(import.meta.dirname, "../..");
+const repoRoot = process.env.AHUB_LINT_REPO_ROOT
+  ? path.resolve(process.env.AHUB_LINT_REPO_ROOT)
+  : defaultRepoRoot;
+const webDir = process.env.AHUB_LINT_WEB_DIR
+  ? path.resolve(process.env.AHUB_LINT_WEB_DIR)
+  : path.join(repoRoot, "apps", "web");
 const pkgPath = path.join(webDir, "package.json");
 const srcDir = path.join(webDir, "src");
 
@@ -22,12 +27,14 @@ const allDeps = {
 const bannedExact = new Set([
   "antd",
   "daisyui",
+  "motion",
   "framer-motion",
   "gsap",
   "react-spring",
   "@formkit/auto-animate",
   "allotment",
   "react-split",
+  "@dnd-kit/modifiers",
   "react-beautiful-dnd",
   "@hello-pangea/dnd",
   "react-dnd",
@@ -371,6 +378,176 @@ function findDynamicNumericSignals(stripped) {
   return signals;
 }
 
+const tabularChildExprRegex =
+  /^(?:[a-zA-Z_$][\w$.]*(?:\.length|(?:Count|Total|Bytes|Duration|Ms|Seq|Cursor|Depth|Attempts|Retries)\b|(?:_count|_total|_bytes|_ms|_seq|active_runs_count|max_concurrency|failure_count|synced_count)\b))$/;
+
+function findMissingTabularInJsxTree(src) {
+  const stack = [];
+  const misses = [];
+  let i = 0;
+  let line = 1;
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n") {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) {
+        if (src[i] === "\n") line += 1;
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      const startLine = line;
+      let lit = ch;
+      i += 1;
+      while (i < src.length) {
+        const c = src[i];
+        lit += c;
+        if (c === "\n") line += 1;
+        if (c === "\\" && i + 1 < src.length) {
+          i += 1;
+          lit += src[i];
+          if (src[i] === "\n") line += 1;
+          i += 1;
+          continue;
+        }
+        i += 1;
+        if (c === q) break;
+      }
+      if (q === "`" && stack.length > 0) {
+        if (
+          dynamicFormatterRegex.test(lit) ||
+          /\$\{[^{}]*(?:\.length|(?:Count|Total|Bytes|Duration|Ms|Seq|Cursor|Attempts|Retries|_count|_total|_bytes|_ms)\b)[^{}]*\}/.test(
+            lit
+          )
+        ) {
+          if (!stack.some((t) => t.hasTabular)) {
+            misses.push(`${startLine} (${lit.replace(/\s+/g, " ").slice(0, 48)})`);
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === "<" && src[i + 1] === "/") {
+      let j = i + 2;
+      let name = "";
+      while (j < src.length && /[A-Za-z0-9_.:-]/.test(src[j])) {
+        name += src[j];
+        j += 1;
+      }
+      while (j < src.length && src[j] !== ">") {
+        if (src[j] === "\n") line += 1;
+        j += 1;
+      }
+      for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].name === name) {
+          stack.length = k;
+          break;
+        }
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "<" && /[A-Za-z]/.test(src[i + 1] ?? "")) {
+      let p = i - 1;
+      while (p >= 0 && /[ \t\r\n]/.test(src[p])) p -= 1;
+      const prevCh = p >= 0 ? src[p] : "";
+      if (
+        !/[A-Za-z0-9_$)\]]/.test(prevCh) ||
+        src.slice(Math.max(0, p - 5), p + 1).endsWith("return")
+      ) {
+        let j = i + 1;
+        let name = "";
+        while (j < src.length && /[A-Za-z0-9_.:-]/.test(src[j])) {
+          name += src[j];
+          j += 1;
+        }
+        let brace = 0;
+        let tagText = "";
+        let lastNonWs = "";
+        const tagLine = line;
+        while (j < src.length) {
+          const c = src[j];
+          tagText += c;
+          if (c === "\n") line += 1;
+          if (c === '"' || c === "'" || c === "`") {
+            const q = c;
+            j += 1;
+            while (j < src.length) {
+              tagText += src[j];
+              if (src[j] === "\n") line += 1;
+              if (src[j] === "\\") {
+                j += 2;
+                continue;
+              }
+              if (src[j] === q) {
+                j += 1;
+                break;
+              }
+              j += 1;
+            }
+            lastNonWs = q;
+            continue;
+          }
+          if (c === "{") brace += 1;
+          else if (c === "}") brace = Math.max(0, brace - 1);
+          else if (c === ">" && brace === 0) {
+            j += 1;
+            break;
+          }
+          if (!/\s/.test(c)) lastNonWs = c;
+          j += 1;
+        }
+        const selfClosing = lastNonWs === "/";
+        const hasTabular = /\btabular-nums\b/.test(tagText);
+        if (!selfClosing) {
+          stack.push({ name, hasTabular, line: tagLine });
+        }
+        i = j;
+        continue;
+      }
+    }
+    if (stack.length > 0 && ch === "{") {
+      const m = /^\{([a-zA-Z_$][\w$.]*)\}/.exec(src.slice(i, i + 64));
+      if (m && tabularChildExprRegex.test(m[1])) {
+        if (!stack.some((t) => t.hasTabular)) {
+          misses.push(`${line} (${m[0]})`);
+        }
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (stack.length > 0 && /[fFtT]/.test(ch)) {
+      const rest = src.slice(i, i + 48);
+      const m =
+        /^(?:format(?:DurationMs|Bytes|ShortTime|ShortDateTime|Relative\w*|Timestamp\w*|Countdown\w*)|toLocale(?:Date|Time)?String)\s*\(/.exec(
+          rest
+        );
+      if (m) {
+        if (!stack.some((t) => t.hasTabular)) {
+          misses.push(`${line} (${m[0].replace(/\s*\($/, "()")})`);
+        }
+        i += m[0].length;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return misses;
+}
+
 const sourceFiles = collectSourceFiles(srcDir);
 let dynamicNumericTsxCount = 0;
 
@@ -387,8 +564,8 @@ for (const file of sourceFiles) {
     if (/\btransition-all\b/.test(line) || /transition\s*:\s*all\b/i.test(line)) {
       fail("no-transition-all", `${rel}:${lineNo} 出现禁止的 transition-all`);
     }
-    if (/from\s+["']framer-motion["']/.test(line)) {
-      fail("motion-import", `${rel}:${lineNo} 必须从 motion/react 导入`);
+    if (/(?:from|import)\s+["'](?:motion(?:\/react)?|framer-motion)["']/.test(strippedLine)) {
+      fail("no-motion-runtime", `${rel}:${lineNo} 禁止导入已退役的 motion / framer-motion 动效库`);
     }
     const emojiMatches = strippedLine.match(emojiRegex) ?? [];
     if (emojiMatches.some((ch) => !nonEmojiSymbols.has(ch))) {
@@ -412,13 +589,15 @@ for (const file of sourceFiles) {
 
   if (file.endsWith(".tsx")) {
     const numericSignals = findDynamicNumericSignals(stripped);
-    if (numericSignals.length > 0) {
+    const missingTabularNodes = findMissingTabularInJsxTree(content);
+    if (numericSignals.length > 0 || missingTabularNodes.length > 0) {
       dynamicNumericTsxCount += 1;
-      if (!stripped.includes("tabular-nums")) {
-        fail(
-          "tabular-nums",
-          `${rel} 渲染动态数字/计数/时间戳 (${numericSignals.join(", ")}) 但未启用 tabular-nums`
-        );
+      if (!stripped.includes("tabular-nums") || missingTabularNodes.length > 0) {
+        const detail =
+          missingTabularNodes.length > 0
+            ? `JSX 子树节点缺少祖先 tabular-nums @ 行 ${missingTabularNodes.join(", ")}`
+            : `渲染动态数字/计数/时间戳 (${numericSignals.join(", ")}) 但未启用 tabular-nums`;
+        fail("tabular-nums", `${rel}: ${detail}`);
       }
     }
   }
