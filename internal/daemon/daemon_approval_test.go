@@ -41,6 +41,7 @@ func TestDaemonNeedsApprovalCheckpointAndResolveAbort(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	tmpDir := t.TempDir()
 	fakeBin := writeFakeAgyApprovalBinary(t, tmpDir)
@@ -162,6 +163,7 @@ func TestDaemonNeedsApprovalTimeoutCompletesWithApprovalTimeout(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	tmpDir := t.TempDir()
 	fakeBin := writeFakeAgyApprovalBinary(t, tmpDir)

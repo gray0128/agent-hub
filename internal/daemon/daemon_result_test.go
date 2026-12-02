@@ -23,6 +23,7 @@ func TestDaemonCompletePayloadStructuredResult(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	cases := []struct {
 		name           string
@@ -76,7 +77,9 @@ exit 1`,
 	}
 
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			workdir := filepath.Join(tmpDir, "repo")
 			if err := os.MkdirAll(workdir, 0o755); err != nil {

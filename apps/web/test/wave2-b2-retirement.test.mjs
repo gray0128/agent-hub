@@ -1,68 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(testDir, "..");
-const srcDir = path.join(webDir, "src");
-
-if (typeof globalThis.window === "undefined") {
-  Object.defineProperty(globalThis, "window", {
-    configurable: true,
-    writable: true,
-    value: {
-      location: {
-        href: "https://ahub.bobocai.win/",
-        origin: "https://ahub.bobocai.win",
-        protocol: "https:",
-        host: "ahub.bobocai.win",
-        pathname: "/",
-        search: "",
-        hash: ""
-      },
-      history: {
-        replaceState() {}
-      },
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis)
-    }
-  });
-}
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith("@/")) {
-      const target = path.join(srcDir, specifier.slice(2));
-      for (const ext of [".ts", ".tsx", ""]) {
-        const candidate = `${target}${ext}`;
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`file://${candidate}`, context);
-        }
-      }
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".tsx") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      for (const ext of [".ts", ".tsx"]) {
-        const candidate = path.resolve(parentDir, `${specifier}${ext}`);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`${specifier}${ext}`, context);
-        }
-      }
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import React from "react";
+import { renderClientHtml, srcDir, webDir } from "./helpers/web-test-env.mjs";
 
 const { apiClient } = await import("../src/lib/api-client.ts");
+const { InspectorPane } = await import("../src/components/workbench/InspectorPane.tsx");
+const { useFleetStore } = await import("../src/stores/fleet-store.ts");
+const { useWorkbenchStore } = await import("../src/stores/workbench-store.ts");
 
 function collectSourceFiles(dir) {
   const out = [];
@@ -95,27 +41,43 @@ test("Wave 2 B2: apps/web/src contains zero retired default_notify_* or DEFAULT_
   );
 });
 
-test("Wave 2 B2: InspectorPane replaces node default-notify binding UI with admin routes shortcut", () => {
-  const inspectorSrc = fs.readFileSync(
-    path.join(srcDir, "components/workbench/InspectorPane.tsx"),
-    "utf8"
-  );
-  const appSrc = fs.readFileSync(path.join(srcDir, "App.tsx"), "utf8");
+test("Wave 2 B2: InspectorPane replaces node default-notify binding UI with admin routes shortcut", async () => {
+  const sampleNode = {
+    id: "macmini",
+    display_name: "Mac mini",
+    os: "darwin",
+    arch: "arm64",
+    version: "0.4.0",
+    capabilities: { agents: { agy: { enabled: true, available: true } } },
+    workspaces: [{ key: "demo", path: "/workspace/demo" }],
+    status: "online",
+    max_concurrency: 4,
+    active_runs_count: 0,
+    last_seen_at: "2026-12-02T00:00:00.000Z",
+    created_at: "2026-12-02T00:00:00.000Z",
+    updated_at: "2026-12-02T00:00:00.000Z"
+  };
+  useFleetStore.setState({ nodes: [sampleNode], selectedNodeId: "macmini" });
 
-  assert.doesNotMatch(inspectorSrc, /node-default-notify-select/);
-  assert.doesNotMatch(inspectorSrc, /node-notify-event-toggle-/);
-  assert.doesNotMatch(inspectorSrc, /onUpdateNodeDefaultNotify/);
-  assert.doesNotMatch(inspectorSrc, /eligibleBotKeys/);
-  assert.match(inspectorSrc, /data-testid="inspector-open-notify-routes-btn"/);
-  assert.match(inspectorSrc, /onOpenNotifyChannels\("routes"\)/);
+  useWorkbenchStore.setState({
+    authStatus: "authenticated",
+    authScope: "admin",
+    activeTab: "control"
+  });
+  const adminHtml = await renderClientHtml(React.createElement(InspectorPane));
+  assert.match(adminHtml, /data-testid="inspector-open-notify-routes-btn"/);
+  assert.match(adminHtml, /data-testid="inspector-tab-deliveries"/);
+  assert.doesNotMatch(adminHtml, /node-default-notify-select/);
+  assert.doesNotMatch(adminHtml, /node-notify-event-toggle-/);
 
-  assert.doesNotMatch(appSrc, /handleUpdateNodeDefaultNotify/);
-  assert.doesNotMatch(appSrc, /\bbotKeys\b/);
-  assert.match(inspectorSrc, /const\s+canViewDeliveries\s*=\s*authScope\s*===\s*"admin"/);
-  assert.match(
-    inspectorSrc,
-    /const\s+onOpenNotifyChannels\s*=\s*canViewDeliveries\s*\?\s*openBrowserNotify\s*:\s*undefined/
-  );
+  useWorkbenchStore.setState({
+    authStatus: "authenticated",
+    authScope: "client",
+    activeTab: "control"
+  });
+  const clientHtml = await renderClientHtml(React.createElement(InspectorPane));
+  assert.doesNotMatch(clientHtml, /data-testid="inspector-open-notify-routes-btn"/);
+  assert.doesNotMatch(clientHtml, /data-testid="inspector-tab-deliveries"/);
 });
 
 test("Wave 2 B2: apiClient.patchNode sends clean PatchNodePayload without retired notify fields", async () => {

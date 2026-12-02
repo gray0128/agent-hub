@@ -55,6 +55,8 @@ export default defineConfig({
     }
   },
   build: {
+    outDir: process.env.VITE_AHUB_EVAL === "1" ? "dist-eval" : "dist",
+    emptyOutDir: true,
     rollupOptions: {
       output: {
         manualChunks: resolveVendorChunk

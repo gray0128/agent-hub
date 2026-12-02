@@ -1,90 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(testDir, "..");
-const srcDir = path.join(webDir, "src");
-
-if (typeof globalThis.window === "undefined") {
-  Object.defineProperty(globalThis, "window", {
-    configurable: true,
-    writable: true,
-    value: {
-      location: {
-        href: "https://ahub.bobocai.win/",
-        origin: "https://ahub.bobocai.win",
-        protocol: "https:",
-        host: "ahub.bobocai.win",
-        pathname: "/",
-        search: "",
-        hash: ""
-      },
-      history: {
-        replaceState() {}
-      },
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis)
-    }
-  });
-}
-
-if (typeof globalThis.localStorage === "undefined") {
-  const mem = new Map();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
-      setItem: (k, v) => {
-        mem.set(k, String(v));
-      },
-      removeItem: (k) => {
-        mem.delete(k);
-      },
-      clear: () => {
-        mem.clear();
-      }
-    }
-  });
-}
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith("@/")) {
-      const target = path.join(srcDir, specifier.slice(2));
-      for (const ext of [".ts", ".tsx", ""]) {
-        const candidate = `${target}${ext}`;
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`file://${candidate}`, context);
-        }
-      }
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".tsx") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      for (const ext of [".ts", ".tsx"]) {
-        const candidate = path.resolve(parentDir, `${specifier}${ext}`);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`${specifier}${ext}`, context);
-        }
-      }
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import React from "react";
+import { renderClientHtml, srcDir, webDir } from "./helpers/web-test-env.mjs";
 
 const capabilitiesMod = await import("../src/lib/capabilities.ts");
 const utilsMod = await import("../src/lib/utils.ts");
 const workbenchStoreMod = await import("../src/stores/workbench-store.ts");
+const { useFleetStore } = await import("../src/stores/fleet-store.ts");
+const { useTaskStore } = await import("../src/stores/task-store.ts");
+const { ConversationPane } = await import("../src/components/workbench/ConversationPane.tsx");
 
 const {
   getAgentProtocol,
@@ -470,7 +396,7 @@ test("Wave 3 A1: buildNativeResumeCommand handles known CLIs and dynamic agents 
   );
 });
 
-test("Wave 3 A1: source tree has zero FALLBACK_EFFORTS_BY_AGENT, buildRunCliPreview, or hardcoded ALL_AGENTS", () => {
+test("Wave 3 A1: source tree has zero FALLBACK_EFFORTS_BY_AGENT, buildRunCliPreview, or hardcoded ALL_AGENTS", async () => {
   const retiredPattern =
     /\b(?:FALLBACK_EFFORTS_BY_AGENT|buildRunCliPreview|ALL_AGENTS|DEFAULT_AGY_MODEL|DEFAULT_AGY_EFFORT|AGY_ALIAS_TO_STEM)\b|run-cmd-preview-|toggle-cmd-/;
   const offenders = [];
@@ -487,12 +413,47 @@ test("Wave 3 A1: source tree has zero FALLBACK_EFFORTS_BY_AGENT, buildRunCliPrev
     `Retired hardcoded symbols must not remain in apps/web/src: ${offenders.join(", ")}`
   );
 
-  const convSrc = fs.readFileSync(
-    path.join(srcDir, "components/workbench/ConversationPane.tsx"),
-    "utf8"
-  );
-  assert.match(convSrc, /data-testid=\{`toggle-run-meta-\$\{run\.id\}`\}/);
-  assert.match(convSrc, /data-testid=\{`run-meta-panel-\$\{run\.id\}`\}/);
-  assert.match(convSrc, /data-testid="composer-no-agents-notice"/);
-  assert.match(convSrc, /proto === "acp"/);
+  // Render ConversationPane directly to verify run metadata toggle & empty-agent notice behavior without private variable regexes
+  const emptyCapNode = makeNode({ id: "macmini", capabilities: { agents: {} } });
+  const acpRun = makeRun({ id: "run_01RENDERACP", thread_id: "thr_01RENDERACP", node_id: "macmini", agent: "custom-acp" });
+  const thread = {
+    id: "thr_01RENDERACP",
+    title: "ACP Thread",
+    node_id: "macmini",
+    workdir: "/Users/dev/demo",
+    project_key: "demo",
+    agent: "custom-acp",
+    native_session_id: null,
+    status: "active",
+    pinned: false,
+    sort_order: 100,
+    last_run_id: acpRun.id,
+    created_at: acpRun.created_at,
+    updated_at: acpRun.updated_at
+  };
+  useFleetStore.setState({ nodes: [emptyCapNode], selectedNodeId: "macmini" });
+  useTaskStore.setState({
+    threads: [thread],
+    runs: [acpRun],
+    selectedThreadId: thread.id,
+    selectedRunId: acpRun.id
+  });
+  workbenchStoreMod.useWorkbenchStore.setState({
+    centerMode: "runs",
+    composer: {
+      mode: "new",
+      nodeId: "macmini",
+      workdir: "/Users/dev/demo",
+      agent: "",
+      model: "",
+      effort: "",
+      sandbox: true,
+      notifyTarget: "none",
+      boardTopicId: null,
+      prompt: ""
+    }
+  });
+  const html = await renderClientHtml(React.createElement(ConversationPane));
+  assert.match(html, /data-testid="toggle-run-meta-run_01RENDERACP"/);
+  assert.match(html, /data-testid="composer-no-agents-notice"/);
 });

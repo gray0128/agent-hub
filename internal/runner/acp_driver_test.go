@@ -357,6 +357,7 @@ func TestACPDriverProbeSuccessAndErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wrapper test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	okWrapper := writeACPMockWrapper(t, tmpDir, "ok", "", "")
 	errWrapper := writeACPMockWrapper(t, tmpDir, "init_error", "", "")
@@ -552,6 +553,7 @@ func TestACPDriverPermissionHandlingSandboxVsNoSandbox(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wrapper test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 
 	for _, tc := range []struct {
@@ -603,6 +605,7 @@ func TestACPDriverCancelSendsSessionCancelAndKillsProcessGroup(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wrapper test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "cancel.log")
 	gcPIDPath := filepath.Join(tmpDir, "grandchild.pid")

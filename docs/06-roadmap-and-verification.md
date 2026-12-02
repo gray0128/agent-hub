@@ -146,11 +146,12 @@
 
 | 命令 / 流水线 | 覆盖范围 | 触发时机 |
 | --- | --- | --- |
-| `make test-unit` | Go 单元与契约往返测试 + Worker 单测（含 7/7 运行时 JSON Schema Ajv 校验与真实 `db.ts` 随机状态机属性测试 `run-lifecycle-property.test.mjs`） | 本地开发、PR/Push CI（`.github/workflows/ci.yml`）与发版流水线（`.github/workflows/release.yml`） |
-| `make eval-fast` | 7 套 JSON Schema 校验 + Go 编译与单测 + Plane 1 真实 `workerd` 底座不变量（`I-1`~`I-21`）+ Plane 3 `L1` 依赖与反模式扫描（`lint-hygiene.mjs`） | 每次代码提交、PR/Push CI 与发版流水线 |
-| `make eval-ui-smoke` | 构建 `build-web-eval` 后运行模块化 `evals/web/cdp/` 核心冒烟阶段（登录、主工作台、Board、Runs、Mobile，目标 `60–90s`） | 前端改动本地快验与 PR/Push CI（`.github/workflows/ci.yml`） |
-| `make eval-ui` | `eval-fast` + `build-web-eval` + 全量 Phase 1–6 Chromium CDP 运行时等价、`2,000` 帧高压测试、移动端视口与 Discord Bot 卡片验证 | 前端大改、每个 Wave 合入与发版前全量回归 |
-| `make eval-agent` | Plane 2 确定性 CLI 契约回放（`--driver cli-contract-replay`，核验 CLI 参数、退出码、信封与 Token 税；不宣称 `Pass^3`）；真实大模型盲测 `Pass^3` 须显式执行 `--driver live-cli` | 修改 CLI 参数/退出码、`error.next` 或 `skills/ahub/SKILL.md` 时按需执行 |
+| `make eval-fast` | Tier 0（`< 10s`）：`eval-schema` + `lint-hygiene` + `eval-selftest` + `@ahub/contracts`（`tsc` + 负向类型锁）+ 全包 `test-unit`（Go `./cmd/... ./internal/...` + Worker 严格 SQLite 单元/属性测试 + Web 单测） | 每次编辑代码、本地提交前、PR/Push CI（`.github/workflows/ci.yml`）与发版流水线（`.github/workflows/release.yml`） |
+| `make eval-substrate` | Tier 1a（`~35–45s`）：Go 二进制编译 + Plane 1 真实 `workerd` + `ahub node serve` 底座不变量（`I-1`~`I-21` + M1 + ACP，`d1-template` 拷贝 + SQL 租期回拨 + `-parallel 4`） | 控制面/守护端变更、PR/Push CI 与发版流水线 |
+| `make eval-contract` | Tier 1b（`~20–35s`）：Plane 2 单次隔离确定性 CLI 契约门禁（`--driver cli-contract-replay --repeat 1`，每场景重置可变表，核验退出码、信封与 `Token Tax < 2,500`） | CLI/`SKILL.md`/信封变更、PR/Push CI 与发版流水线 |
+| `make eval-ui-smoke` | Tier 1c（`~15–30s`）：隔离构建 `apps/web/dist-eval` + 条件轮询 `evals/web/cdp/` 核心冒烟阶段（登录、主工作台、Board、Inbox、Runs、Mobile） | 前端改动本地快验与 PR/Push CI（`.github/workflows/ci.yml`） |
+| `make eval-ui` | Tier 1d（`<= 120s`）：隔离构建 `apps/web/dist-eval` + 全量 10 阶段 Chromium CDP 运行时等价、`2,000` 帧高压与 `JSHeapUsedSize` 断言、移动端视口与 Discord Bot 卡片验证 | 前端大改、每个 Wave 合入与发版前全量回归 |
+| `make eval-live` | Tier 2（按需）：去暗示密封沙箱 + `FAKEAGENT_PLAN_DIR` 驱动真实轻量大模型跑 `E-01`~`E-15` 盲测（`--driver live-cli --repeat 3`，产出真实 `Pass^3` 与 `Wasted CLI Calls`） | 发版、换模或重大调整 CLI / `skills/ahub/SKILL.md` 时显式执行 |
 
 ### 发布前红线验收场景（`V-01` ~ `V-07`）
 

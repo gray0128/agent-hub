@@ -1,5 +1,8 @@
 node_modules/
 dist/
+dist-eval/
+__pycache__/
+*.pyc
 .wrangler/
 bin/
 decisions.tsv

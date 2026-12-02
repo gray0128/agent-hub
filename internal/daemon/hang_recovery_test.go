@@ -19,6 +19,7 @@ import (
 )
 
 func TestDialWebSocketTimeoutOnStalledHandshake(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -60,6 +61,7 @@ func TestDialWebSocketTimeoutOnStalledHandshake(t *testing.T) {
 }
 
 func TestHandshakeTimeoutAndDeadPeerPingReconnect(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 

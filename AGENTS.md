@@ -23,9 +23,9 @@
 | --- | --- | --- |
 | UI 基础组件 | `shadcn/ui`（`radix-nova` 预设，源码置入 `src/components/ui/`）与底层 `@radix-ui/*` | `@mui/*`、`antd`、`@chakra-ui/*`、`@mantine/*` |
 | 图标体系 | `lucide-react` | `@radix-ui/react-icons`、`@heroicons/*`、`react-icons`、`@tabler/icons-react` |
-| 动效引擎 | `motion`（统一从 `motion/react` 导入） | `framer-motion`、`gsap`、`react-spring`、`@formkit/auto-animate` |
+| 动效与减动 | 原生 CSS 合成属性过渡 + `@media (prefers-reduced-motion: reduce)`（零 JS 动效库） | `motion`、`framer-motion`、`gsap`、`react-spring`、`@formkit/auto-animate` |
 | 分栏布局 | `react-resizable-panels`（v4） | `allotment`、`react-split`、手写拖拽分割条 |
-| 拖拽排序 | `@dnd-kit/core`、`@dnd-kit/sortable`、`@dnd-kit/utilities`、`@dnd-kit/modifiers` | `react-beautiful-dnd`、`@hello-pangea/dnd`、`react-dnd`、`sortablejs` |
+| 拖拽排序 | `@dnd-kit/core`、`@dnd-kit/sortable`、`@dnd-kit/utilities` | `@dnd-kit/modifiers`、`react-beautiful-dnd`、`@hello-pangea/dnd`、`react-dnd`、`sortablejs` |
 | 状态管理 | `zustand` | `redux`、`@reduxjs/toolkit`、`jotai`、`recoil`、`mobx`、`valtio` |
 
 前端编码硬性纪律：
@@ -45,5 +45,5 @@
 ## 5. 文档与代码一致交付标准
 
 - 任何涉及状态码、错误码、表字段或 CLI 参数的 PR，必须同时包含对应的契约校验或单元测试。
-- 评测与不变量门禁遵循 `docs/07-eval-framework.md`；新增或修改评测断言须通过变异门禁（Mutation Gate）验证其具备真实的缺陷检出能力，日常提交须通过 `make eval-fast`。
+- 评测与不变量门禁遵循 `docs/07-eval-framework.md`：`evals/` 执行逐提交不可变边界守卫（业务提交禁改 `evals/`，`[eval-only]` 提交禁改业务代码；破坏性契约退场仅允许凭受保护管理员 PR Label `eval-break-glass` 或显式 `Eval-Break-Glass:` 审计 Trailer 放行）；新增或修改评测断言须通过变异门禁（Mutation Gate）或植错自检（`make eval-selftest`）验证真实的缺陷检出能力；本地编辑与日常提交须通过 `< 10s` 的 `make eval-fast`，PR/Push CI 与发版流水线须通过 `make eval-substrate`、`make eval-contract` 与 `make eval-ui-smoke`（前端交互大改与发版前执行 `make eval-ui`）。
 - 中文技术文档遵守克制、准确、可扫读原则，中文引号使用 `「」`，代码标识符、路径与枚举值使用反引号包裹。

@@ -94,6 +94,7 @@ func TestExecuteRunResultFileValidAndInvalidPayloads(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	maxValid := `"` + strings.Repeat("a", MaxResultFileBytes-2) + `"`
 	if len(maxValid) != MaxResultFileBytes {
@@ -177,7 +178,9 @@ func TestExecuteRunResultFileValidAndInvalidPayloads(t *testing.T) {
 	_ = overSize
 
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			workdir := filepath.Join(tmpDir, "repo")
 			if err := os.MkdirAll(workdir, 0o755); err != nil {
@@ -232,8 +235,10 @@ func TestExecuteRunResultFileIgnoredAndCleanedOnNonDoneOutcomes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	t.Run("nonzero_exit", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		workdir := filepath.Join(tmpDir, "repo")
 		_ = os.MkdirAll(workdir, 0o755)
@@ -263,6 +268,7 @@ func TestExecuteRunResultFileIgnoredAndCleanedOnNonDoneOutcomes(t *testing.T) {
 	})
 
 	t.Run("needs_approval", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		workdir := filepath.Join(tmpDir, "repo")
 		_ = os.MkdirAll(workdir, 0o755)
@@ -293,6 +299,7 @@ func TestExecuteRunResultFileIgnoredAndCleanedOnNonDoneOutcomes(t *testing.T) {
 	})
 
 	t.Run("hub_abort_cancelled", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		workdir := filepath.Join(tmpDir, "repo")
 		_ = os.MkdirAll(workdir, 0o755)
@@ -337,6 +344,7 @@ func TestExecuteRunResultFileIgnoredAndCleanedOnNonDoneOutcomes(t *testing.T) {
 	})
 
 	t.Run("timeout", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		workdir := filepath.Join(tmpDir, "repo")
 		_ = os.MkdirAll(workdir, 0o755)

@@ -324,7 +324,7 @@ export function NativeActivityPane() {
                 </div>
 
                 <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span className="font-mono truncate">
+                  <span className="font-mono truncate tabular-nums">
                     {ev.node_id} · {ev.agent} · {ev.source || "hook"}
                     {ev.ack_at ? ` · 确认于 ${formatShortTime(ev.ack_at)}` : ""}
                   </span>

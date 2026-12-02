@@ -26,12 +26,12 @@ Use `ahub` CLI only; never hand-craft HTTP requests.
    - DAG (`<=20` nodes, `<=60` edges) & retry (terminal run immutable; rebinds `waiting` deps):
      `ahub plan --file - [--topic <top_id>] [--as <profile>] [--idempotency-key <k>] --json < plan.json`
      `ahub retry <failed_or_cancelled_run_id> [--model <m@e>] [--effort <e>] [--timeout <dur>] [--as <profile>] [--json]`
-   - Inspect: `ahub runs [--status waiting] [--plan <pln_id>] [--topic <top_id>] [--label k=v] [--json]`; `ahub result <run_id> [--data] [--full] [--json]`; `ahub cancel <run_id> [--cascade] [--json]`.
+   - Inspect: `ahub runs [--status waiting] [--plan <pln_id>] [--topic <top_id>] [--label k=v] [--json]`; `ahub result <run_id> --json` (16KB tail; `--data` for `result`; no `--full` unless tail misses context); `ahub cancel <run_id> [--cascade] [--json]`.
    - If `AHUB_RESULT_FILE` is set in env, write valid JSON (`<=64KB`) to it before exit.
    - Use `--notify grok` if callback available. Show masked prompt + `run_id`/`thread_id` on dispatch; never call `ahub result` post-run for raw `prompt`.
 
 4. **Outcomes by exit code**:
-   - `0` (`done` or `waiting` w/o `--wait`): Read `summary`/`output_preview` (`ahub result <id> --data --json` for `result`; `--full --json` only if needed).
+   - `0` (`done` or `waiting` w/o `--wait`): Read `summary` & 16KB-tail `output_preview` (`--data --json` for `result`; no `--full` unless needed).
    - `0` (`running` + `webhook_armed: true`): Share `run_id`/`thread_id` & masked prompt; stop until callback (no polling).
    - `24` (timeout): Run `ahub wait <run_id> --timeout 15m --json` over WS (no `sleep`/polling).
    - `20` (`needs_approval`): Surface `remote_control_url` immediately; never retry with `--no-sandbox`.

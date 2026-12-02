@@ -1,87 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { registerHooks } from "node:module";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(testDir, "..");
-const srcDir = path.join(webDir, "src");
-
-// Minimal browser-like globals required when importing Zustand stores in Node
-if (typeof globalThis.window === "undefined") {
-  Object.defineProperty(globalThis, "window", {
-    configurable: true,
-    writable: true,
-    value: {
-      location: {
-        href: "https://ahub.bobocai.win/",
-        origin: "https://ahub.bobocai.win",
-        protocol: "https:",
-        host: "ahub.bobocai.win",
-        pathname: "/",
-        search: "",
-        hash: ""
-      },
-      history: {
-        replaceState() {}
-      },
-      setTimeout: globalThis.setTimeout.bind(globalThis),
-      clearTimeout: globalThis.clearTimeout.bind(globalThis)
-    }
-  });
-}
-
-if (typeof globalThis.localStorage === "undefined") {
-  const mem = new Map();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
-      setItem: (k, v) => {
-        mem.set(k, String(v));
-      },
-      removeItem: (k) => {
-        mem.delete(k);
-      },
-      clear: () => {
-        mem.clear();
-      }
-    }
-  });
-}
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.startsWith("@/")) {
-      const target = path.join(srcDir, specifier.slice(2));
-      for (const ext of [".ts", ".tsx", ""]) {
-        const candidate = `${target}${ext}`;
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`file://${candidate}`, context);
-        }
-      }
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".tsx") &&
-      !specifier.endsWith(".js") &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      for (const ext of [".ts", ".tsx"]) {
-        const candidate = path.resolve(parentDir, `${specifier}${ext}`);
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-          return nextResolve(`${specifier}${ext}`, context);
-        }
-      }
-    }
-    return nextResolve(specifier, context);
-  }
-});
+import { srcDir, webDir } from "./helpers/web-test-env.mjs";
 
 const apiClientMod = await import("../src/lib/api-client.ts");
 const { apiClient, ApiClientError } = apiClientMod;
@@ -782,4 +703,78 @@ test("Fix 5d: loadUnloadedRunAndSelect preserves newer user selection on stale f
   });
   assert.equal(ok, false);
   assert.deepEqual(errs, ["任务不存在"]);
+});
+
+test("P2-2: mergeSnapshotRuns/setRuns prune deleted run eventsByRunId and enforce terminal LRU payload cap", () => {
+  const { MAX_CACHED_TERMINAL_RUN_PAYLOADS } = taskStoreMod;
+  assert.ok(MAX_CACHED_TERMINAL_RUN_PAYLOADS > 0);
+
+  // 1) Deleted run inside snapshot window removes BOTH fullOutputByRunId and eventsByRunId
+  const rKeep = makeRun(10, { thread_id: "thr_keep", status: "done", output_md: "keep-md" });
+  const rDrop = makeRun(11, { thread_id: "thr_drop", status: "done", output_md: "drop-md" });
+  const rNew = makeRun(12, { thread_id: "thr_keep", status: "done", output_md: "new-md" });
+
+  useTaskStore.setState({
+    threads: [],
+    runs: [rKeep, rDrop, rNew],
+    eventsByRunId: {
+      [rKeep.id]: [{ seq: 1, kind: "status", payload: {}, ts: rKeep.created_at }],
+      [rDrop.id]: [{ seq: 1, kind: "tool_use", payload: {}, ts: rDrop.created_at }]
+    },
+    fullOutputByRunId: {
+      [rKeep.id]: "keep-md",
+      [rDrop.id]: "drop-md"
+    },
+    selectedThreadId: "thr_keep",
+    selectedRunId: rKeep.id
+  });
+
+  // Snapshot contains rKeep and rNew (non-truncated < 100), so rDrop inside window is pruned
+  useTaskStore.getState().mergeSnapshotRuns([rNew, rKeep], { snapshotLimit: 100 });
+  const afterMerge = useTaskStore.getState();
+  assert.equal(rDrop.id in afterMerge.fullOutputByRunId, false, "pruned run fullOutput must be deleted");
+  assert.equal(rDrop.id in afterMerge.eventsByRunId, false, "pruned run eventsByRunId must be deleted");
+  assert.equal(rKeep.id in afterMerge.eventsByRunId, true, "retained run eventsByRunId must stay");
+
+  // 2) Unselected terminal runs enforce MAX_CACHED_TERMINAL_RUN_PAYLOADS while protecting selected thread & active runs
+  const totalRuns = MAX_CACHED_TERMINAL_RUN_PAYLOADS + 15;
+  const manyRuns = [];
+  for (let i = 1; i <= totalRuns; i++) {
+    manyRuns.push(
+      makeRun(100 + i, {
+        thread_id: i === 1 ? "thr_selected" : `thr_hist_${i}`,
+        status: i === 2 ? "running" : "done"
+      })
+    );
+  }
+  useTaskStore.setState({
+    threads: [],
+    runs: manyRuns,
+    eventsByRunId: {},
+    fullOutputByRunId: {},
+    selectedThreadId: "thr_selected",
+    selectedRunId: manyRuns[0].id
+  });
+
+  for (const r of manyRuns) {
+    useTaskStore.getState().appendEvents(r.id, [{ seq: 1, kind: "status", payload: {}, ts: r.created_at }]);
+    useTaskStore.getState().setFullOutput(r.id, `full-${r.id}`);
+  }
+
+  const capped = useTaskStore.getState();
+  // Protected: manyRuns[0] (selectedThreadId/selectedRunId) + manyRuns[1] (active running)
+  assert.equal(manyRuns[0].id in capped.eventsByRunId, true, "selected thread run events must never be evicted");
+  assert.equal(manyRuns[1].id in capped.eventsByRunId, true, "active running run events must never be evicted");
+  assert.equal(manyRuns[2].id in capped.eventsByRunId, false, "oldest unselected terminal run events must be evicted");
+  assert.equal(manyRuns[2].id in capped.fullOutputByRunId, false, "oldest unselected terminal fullOutput must be evicted");
+  assert.equal(
+    Object.keys(capped.eventsByRunId).length,
+    MAX_CACHED_TERMINAL_RUN_PAYLOADS + 2,
+    "eventsByRunId must equal cap + 2 protected runs"
+  );
+  assert.equal(
+    Object.keys(capped.fullOutputByRunId).length,
+    MAX_CACHED_TERMINAL_RUN_PAYLOADS + 2,
+    "fullOutputByRunId must equal cap + 2 protected runs"
+  );
 });

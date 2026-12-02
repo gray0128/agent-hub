@@ -18,7 +18,9 @@ import (
 )
 
 func TestFinishRunRetriesTransientErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("retries_5xx_until_success", func(t *testing.T) {
+		t.Parallel()
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !strings.HasSuffix(r.URL.Path, "/complete") {
@@ -58,6 +60,7 @@ func TestFinishRunRetriesTransientErrors(t *testing.T) {
 	})
 
 	t.Run("retries_network_error_until_success", func(t *testing.T) {
+		t.Parallel()
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !strings.HasSuffix(r.URL.Path, "/complete") {
@@ -169,6 +172,7 @@ func TestFinishRunRetriesTransientErrors(t *testing.T) {
 }
 
 func TestReconnectBackoffResetsAfterHandshake(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	closedAt := make(chan time.Time, 8)
 	connectedAt := make(chan time.Time, 8)
@@ -260,6 +264,7 @@ func TestReconnectBackoffResetsAfterHandshake(t *testing.T) {
 }
 
 func TestReconnectBackoffEscalatesOnFailureThenResetsAfterHandshake(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	eventTimes := make(chan struct {
 		attempt int32

@@ -3,6 +3,7 @@ import type { RunEventItem, RunRecord, ThreadRecord } from "@/types";
 
 export const MAX_EVENTS_PER_RUN = 500;
 export const WS_SNAPSHOT_RUN_LIMIT = 100;
+export const MAX_CACHED_TERMINAL_RUN_PAYLOADS = 40;
 
 export interface MergeSnapshotRunsOptions {
   snapshotLimit?: number;
@@ -83,6 +84,70 @@ function runStatusRank(status: RunRecord["status"]): number {
 
 function isTerminalRunStatus(status: RunRecord["status"]): boolean {
   return status === "done" || status === "failed" || status === "cancelled";
+}
+
+function pruneBoundedRunPayloads(
+  runs: readonly RunRecord[],
+  selectedThreadId: string | null,
+  selectedRunId: string | null,
+  eventsByRunId: Record<string, RunEventItem[]>,
+  fullOutputByRunId: Record<string, string>
+): {
+  eventsByRunId: Record<string, RunEventItem[]>;
+  fullOutputByRunId: Record<string, string>;
+  eventsChanged: boolean;
+  fullChanged: boolean;
+} {
+  const runById = new Map(runs.map((r) => [r.id, r]));
+  const isProtected = (runId: string): boolean => {
+    if (runId === selectedRunId) return true;
+    const r = runById.get(runId);
+    if (!r) return false;
+    if (!isTerminalRunStatus(r.status)) return true;
+    if (selectedThreadId !== null && r.thread_id === selectedThreadId) return true;
+    return false;
+  };
+
+  let nextEvents = eventsByRunId;
+  let eventsChanged = false;
+  const evictableEventKeys: string[] = [];
+  for (const id of Object.keys(eventsByRunId)) {
+    if (!isProtected(id)) {
+      evictableEventKeys.push(id);
+    }
+  }
+  if (evictableEventKeys.length > MAX_CACHED_TERMINAL_RUN_PAYLOADS) {
+    nextEvents = { ...eventsByRunId };
+    eventsChanged = true;
+    const dropCount = evictableEventKeys.length - MAX_CACHED_TERMINAL_RUN_PAYLOADS;
+    for (let i = 0; i < dropCount; i++) {
+      delete nextEvents[evictableEventKeys[i]];
+    }
+  }
+
+  let nextFull = fullOutputByRunId;
+  let fullChanged = false;
+  const evictableFullKeys: string[] = [];
+  for (const id of Object.keys(fullOutputByRunId)) {
+    if (!isProtected(id)) {
+      evictableFullKeys.push(id);
+    }
+  }
+  if (evictableFullKeys.length > MAX_CACHED_TERMINAL_RUN_PAYLOADS) {
+    nextFull = { ...fullOutputByRunId };
+    fullChanged = true;
+    const dropCount = evictableFullKeys.length - MAX_CACHED_TERMINAL_RUN_PAYLOADS;
+    for (let i = 0; i < dropCount; i++) {
+      delete nextFull[evictableFullKeys[i]];
+    }
+  }
+
+  return {
+    eventsByRunId: nextEvents,
+    fullOutputByRunId: nextFull,
+    eventsChanged,
+    fullChanged
+  };
 }
 
 function mergeRunRecordWithMeta(
@@ -248,8 +313,23 @@ export const useTaskStore = create<TaskState>((set) => ({
   setRuns: (runs) =>
     set((state) => {
       const prevById = new Map(state.runs.map((r) => [r.id, r]));
+      const incomingIds = new Set(runs.map((r) => r.id));
       const nextFullOutput = { ...state.fullOutputByRunId };
+      const nextEvents = { ...state.eventsByRunId };
       let fullChanged = false;
+      let eventsChanged = false;
+      for (const prev of state.runs) {
+        if (!incomingIds.has(prev.id)) {
+          if (prev.id in nextFullOutput) {
+            delete nextFullOutput[prev.id];
+            fullChanged = true;
+          }
+          if (prev.id in nextEvents) {
+            delete nextEvents[prev.id];
+            eventsChanged = true;
+          }
+        }
+      }
       const merged = runs.map((r) => {
         const prev = prevById.get(r.id);
         if (!prev) {
@@ -273,10 +353,19 @@ export const useTaskStore = create<TaskState>((set) => ({
       });
       const sorted = sortRuns(merged);
       const validRun = state.selectedRunId && sorted.some((r) => r.id === state.selectedRunId);
+      const nextSelectedRunId = validRun ? state.selectedRunId : (sorted[0]?.id ?? null);
+      const pruned = pruneBoundedRunPayloads(
+        sorted,
+        state.selectedThreadId,
+        nextSelectedRunId,
+        nextEvents,
+        nextFullOutput
+      );
       return {
         runs: sorted,
-        ...(fullChanged ? { fullOutputByRunId: nextFullOutput } : {}),
-        selectedRunId: validRun ? state.selectedRunId : (sorted[0]?.id ?? null)
+        ...(eventsChanged || pruned.eventsChanged ? { eventsByRunId: pruned.eventsByRunId } : {}),
+        ...(fullChanged || pruned.fullChanged ? { fullOutputByRunId: pruned.fullOutputByRunId } : {}),
+        selectedRunId: nextSelectedRunId
       };
     }),
 
@@ -298,7 +387,9 @@ export const useTaskStore = create<TaskState>((set) => ({
 
       const nextById = new Map<string, RunRecord>();
       const nextFullOutput = { ...state.fullOutputByRunId };
+      const nextEvents = { ...state.eventsByRunId };
       let fullChanged = false;
+      let eventsChanged = false;
 
       for (const prev of state.runs) {
         if (incomingById.has(prev.id)) continue;
@@ -310,9 +401,15 @@ export const useTaskStore = create<TaskState>((set) => ({
 
         if (newerThanSnapshot || beyondTruncatedWindow) {
           nextById.set(prev.id, prev);
-        } else if (prev.id in nextFullOutput) {
-          delete nextFullOutput[prev.id];
-          fullChanged = true;
+        } else {
+          if (prev.id in nextFullOutput) {
+            delete nextFullOutput[prev.id];
+            fullChanged = true;
+          }
+          if (prev.id in nextEvents) {
+            delete nextEvents[prev.id];
+            eventsChanged = true;
+          }
         }
       }
 
@@ -349,10 +446,18 @@ export const useTaskStore = create<TaskState>((set) => ({
         selectedId !== null && !selectedWasLoadedAndPruned
           ? selectedId
           : (sorted[0]?.id ?? null);
+      const bounded = pruneBoundedRunPayloads(
+        sorted,
+        state.selectedThreadId,
+        nextSelectedRunId,
+        nextEvents,
+        nextFullOutput
+      );
 
       return {
         runs: sorted,
-        ...(fullChanged ? { fullOutputByRunId: nextFullOutput } : {}),
+        ...(eventsChanged || bounded.eventsChanged ? { eventsByRunId: bounded.eventsByRunId } : {}),
+        ...(fullChanged || bounded.fullChanged ? { fullOutputByRunId: bounded.fullOutputByRunId } : {}),
         selectedRunId: nextSelectedRunId
       };
     }),
@@ -476,29 +581,55 @@ export const useTaskStore = create<TaskState>((set) => ({
       if (!incoming.length) return state;
       const existing = state.eventsByRunId[runId] ?? [];
       const bounded = mergeBoundedEvents(existing, incoming);
+      const nextEvents = { ...state.eventsByRunId };
+      delete nextEvents[runId];
+      nextEvents[runId] = bounded;
+      const pruned = pruneBoundedRunPayloads(
+        state.runs,
+        state.selectedThreadId,
+        state.selectedRunId,
+        nextEvents,
+        state.fullOutputByRunId
+      );
       return {
-        eventsByRunId: {
-          ...state.eventsByRunId,
-          [runId]: bounded
-        }
+        eventsByRunId: pruned.eventsByRunId
       };
     }),
 
   setFullOutput: (runId, outputMd) =>
-    set((state) => ({
-      fullOutputByRunId: {
-        ...state.fullOutputByRunId,
-        [runId]: outputMd
-      }
-    })),
+    set((state) => {
+      const nextFull = { ...state.fullOutputByRunId };
+      delete nextFull[runId];
+      nextFull[runId] = outputMd;
+      const pruned = pruneBoundedRunPayloads(
+        state.runs,
+        state.selectedThreadId,
+        state.selectedRunId,
+        state.eventsByRunId,
+        nextFull
+      );
+      return {
+        fullOutputByRunId: pruned.fullOutputByRunId
+      };
+    }),
 
   selectThread: (threadId) =>
     set((state) => {
       if (!threadId) return { selectedThreadId: null };
       const latestForThread = state.runs.find((r) => r.thread_id === threadId);
+      const nextSelectedRunId = latestForThread?.id ?? state.selectedRunId;
+      const pruned = pruneBoundedRunPayloads(
+        state.runs,
+        threadId,
+        nextSelectedRunId,
+        state.eventsByRunId,
+        state.fullOutputByRunId
+      );
       return {
         selectedThreadId: threadId,
-        selectedRunId: latestForThread?.id ?? state.selectedRunId
+        selectedRunId: nextSelectedRunId,
+        ...(pruned.eventsChanged ? { eventsByRunId: pruned.eventsByRunId } : {}),
+        ...(pruned.fullChanged ? { fullOutputByRunId: pruned.fullOutputByRunId } : {})
       };
     }),
 

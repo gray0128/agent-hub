@@ -226,6 +226,7 @@ func TestProbeRemoteControlURLNeverCallsStart(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	sentinel := filepath.Join(tmpDir, "start-called.sentinel")
 	modeFile := filepath.Join(tmpDir, "mode.txt")
@@ -561,8 +562,10 @@ func TestExecuteRunPiCancelledMidStreamDoesNotDumpNDJSON(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 
 	t.Run("cancelled_during_thinking_has_empty_output", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		fakePi := filepath.Join(tmpDir, "fake-pi")
 		script := `#!/usr/bin/env bash
@@ -625,6 +628,7 @@ sleep 10
 	})
 
 	t.Run("cancelled_mid_text_delta_preserves_streamed_text", func(t *testing.T) {
+		t.Parallel()
 		tmpDir := t.TempDir()
 		fakePi := filepath.Join(tmpDir, "fake-pi")
 		script := `#!/usr/bin/env bash
@@ -684,6 +688,7 @@ func TestExecuteRunCodexJSONStream(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeCodex := filepath.Join(tmpDir, "fake-codex")
 	var lines []string
@@ -1045,6 +1050,7 @@ func TestExecuteRunStderrCaptureBounded(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "noisy-stderr")
 	// Emit ~200 KB of stderr (200 lines x 1024 bytes) and zero stdout so OutputMD falls back to rawStderrLines.
@@ -1088,6 +1094,7 @@ func TestExecuteRunReleasesMutexBeforeOnEvent(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script test skipped on windows")
 	}
+	t.Parallel()
 	tmpDir := t.TempDir()
 	triggerPath := filepath.Join(tmpDir, "go-stderr")
 	fakeBin := filepath.Join(tmpDir, "mutex-check")
@@ -1145,6 +1152,7 @@ printf 'stderr-unblocked\n' >&2
 }
 
 func TestSplitCLIAdaptersStdinPromptDeliveryAndGenericAdapter(t *testing.T) {
+	t.Parallel()
 	longSecretPrompt := "multiline prompt\nline 2\n" + strings.Repeat("p", 4096)
 
 	// 1. Verify stdin-capable adapters (codex, claude, pi, omp, generic custom) put prompt on stdin and NOT in argv.

@@ -199,7 +199,7 @@ function renderStructuredDataPreview(msg: BoardMessage) {
   if (entries.length === 0) return null;
 
   return (
-    <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px] text-muted-foreground">
+    <div className="mt-2 flex flex-wrap gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
       {entries.slice(0, 6).map(([key, val]) => {
         const display =
           typeof val === "string"
