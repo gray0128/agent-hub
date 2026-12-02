@@ -60,7 +60,7 @@ const {
   validateValueAgainstSchema,
   deepEqualJson
 } = await import("../src/json-schema-subset.ts");
-const { listRuns } = await import("../src/db.ts");
+const { listRuns } = await import("../src/domains/runs/repo.ts");
 
 const require = createRequire(import.meta.url);
 const Ajv2020 = require(path.join(repoRoot, "node_modules/ajv/dist/2020.js"));
@@ -298,7 +298,7 @@ function createTestHarness() {
     db.sqlite
       .prepare(
         `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, created_at, updated_at)
-         VALUES ('macmini', 'MacMini', 'darwin', 'arm64', '0.2.0', '{}', ?, 'online', 4, 0, ?, ?)`
+         VALUES ('macmini', 'MacMini', 'darwin', 'arm64', '0.2.0', '{"agents":{"agy":{"enabled":true,"available":true},"codex":{"enabled":true,"available":true},"claude":{"enabled":true,"available":true}}}', ?, 'online', 4, 0, ?, ?)`
       )
       .run(JSON.stringify([{ key: "demo", path: "/workspace/demo" }]), now, now);
 

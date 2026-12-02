@@ -50,18 +50,16 @@ registerHooks({
 
 const workerModule = await import("./index.ts");
 const worker = workerModule.default;
-const { upsertNodeHello } = await import("./db.ts");
+const { upsertNodeHello } = await import("./domains/nodes/repo.ts");
 const {
   buildDiscordEmbed,
   extractLeadSummary,
-  extractProjectBasename,
-  formatMarkdownForDiscord,
-  matchesNotifyRoute,
-  matchesProjectFilter,
-  normalizeBarkConfig,
-  normalizeDiscordConfig,
-  resolveWorkspaceProjectKey
-} = await import("./notify-channels.ts");
+  formatMarkdownForDiscord
+} = await import("./shared/notify-formatting.ts");
+const { extractProjectBasename } = await import("./shared/ids.ts");
+const { resolveWorkspaceProjectKey } = await import("./shared/db-helpers.ts");
+const { matchesNotifyRoute, matchesProjectFilter } = await import("./domains/notifications/planner.ts");
+const { normalizeBarkConfig, normalizeDiscordConfig } = await import("./domains/notifications/schema.ts");
 const { sha256Hex } = await import("./ulid.ts");
 
 const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../migrations");
@@ -739,15 +737,11 @@ test("Device + Project route delivery, cross-machine matching, dedup, Bot Webhoo
   const harness = createTestHarness({ quietSec: "60", cooldownSec: "300" });
   const { adminTok, macNodeTok, mbpNodeTok, omarchyNodeTok } = await seedNodesAndTokens(harness);
 
-  // Verify upsertNodeHello sets 4-item default on new nodes
+  // Verify upsertNodeHello creates nodes without retired default_notify_* fields
   const nodesRes = await harness.callApi("GET", "/api/v1/nodes", adminTok);
   const macNode = nodesRes.json.nodes.find((n) => n.id === "macmini");
-  assert.deepEqual(macNode.default_notify_events, [
-    "run_needs_approval",
-    "run_failed",
-    "run_done",
-    "run_cancelled"
-  ]);
+  assert.equal("default_notify_key_id" in macNode, false);
+  assert.equal("default_notify_events" in macNode, false);
 
   // Create Bark, Discord, and client Bot Key
   const barkCh = (
@@ -775,10 +769,11 @@ test("Device + Project route delivery, cross-machine matching, dedup, Bot Webhoo
     })
   ).json.key;
 
-  // Bind macmini default Bot key (keeps 4-item default -> native events must NOT go to default Bot)
-  await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
+  // Retired node default_notify_key_id on PATCH /api/v1/nodes/:id is rejected with 400
+  const retiredPatch = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
     default_notify_key_id: botKey.id
   });
+  assert.equal(retiredPatch.status, 400);
 
   // Route 1: (macmini, agent-hub) -> Bark
   const r1 = await harness.callApi("POST", "/api/v1/notify-routes", adminTok, {

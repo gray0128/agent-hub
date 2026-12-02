@@ -48,7 +48,7 @@ registerHooks({
 });
 
 const worker = (await import("./index.ts")).default;
-const { upsertNodeHello } = await import("./db.ts");
+const { upsertNodeHello } = await import("./domains/nodes/repo.ts");
 const { sha256Hex } = await import("./ulid.ts");
 
 const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../migrations");
@@ -263,7 +263,13 @@ async function seed(h) {
       os: "darwin",
       arch: "arm64",
       max_concurrency: 4,
-      capabilities: {},
+      capabilities: {
+        agents: {
+          agy: { enabled: true, available: true, protocol: "cli" },
+          codex: { enabled: true, available: true, protocol: "cli" },
+          claude: { enabled: true, available: true, protocol: "cli" }
+        }
+      },
       workspaces: [{ key: "demo", path: "/Users/demo/workspace/demo" }]
     });
   }
@@ -505,7 +511,7 @@ test("Bot registration validates at the boundary, verifies with Discord and neve
   assert.equal(meCall.userAgent, EXPECTED_USER_AGENT);
   const row = h.db.sqlite.prepare("SELECT * FROM discord_apps WHERE application_id = ?").get(APP_ADMIN);
   assert.equal(row.public_key, keys.publicHex.toLowerCase());
-  assert.ok(row.bot_token_ciphertext.startsWith("v1:"));
+  assert.ok(row.bot_token_ciphertext.startsWith("v2:"));
   assert.equal(row.bot_token_ciphertext.includes(TOKEN_ADMIN_BOT), false);
   assert.equal((await post(base)).status, 400, "duplicate application_id");
 
@@ -1128,6 +1134,98 @@ test("Stale cards settle as handled elsewhere without a second side effect; malf
   assert.equal(lastEdit(mock, confirmCancel.token).content, "已取消");
 });
 
+test("P1-2: stale Discord confirm-cancel on terminal run and repeat native ack settle as handled elsewhere", async (t) => {
+  const { h, mock, send, tokens } = await setup(t);
+
+  // 1. Run finishes 'done' before user clicks confirm-cancel button
+  const doneRunRes = await h.callApi("POST", "/api/v1/runs", tokens.webAdmin, {
+    node_id: "macmini",
+    workdir: "demo",
+    agent: "agy",
+    prompt: "already completed before confirm cancel"
+  });
+  const doneRunId = doneRunRes.json.run.id;
+  h.db.sqlite.prepare("UPDATE runs SET status = 'done' WHERE id = ?").run(doneRunId);
+
+  const confirmCard = {
+    embeds: [{ title: "确认取消" }],
+    components: [
+      {
+        type: 1,
+        components: [
+          { type: 2, style: 4, label: "确认取消", custom_id: `ahub:v1:can:${doneRunId}:confirm` },
+          { type: 2, style: 5, label: "在 Web 查看", url: `https://ahub.bobocai.win/?run=${doneRunId}` }
+        ]
+      }
+    ]
+  };
+  const staleConfirmCancel = interaction(APP_ADMIN, 3, {
+    data: { custom_id: `ahub:v1:can:${doneRunId}:confirm` },
+    message: confirmCard
+  });
+  await send(APP_ADMIN, staleConfirmCancel);
+  const cancelEdit = lastEdit(mock, staleConfirmCancel.token);
+  assert.equal(
+    cancelEdit.content,
+    TEXT_HANDLED,
+    "confirm-cancel on already-done run must settle as handled elsewhere, not '已取消'"
+  );
+  assert.deepEqual(customIds(cancelEdit), ["link:在 Web 查看"]);
+  assert.equal(h.db.sqlite.prepare("SELECT status FROM runs WHERE id = ?").get(doneRunId).status, "done");
+
+  // REST POST /runs/:id/cancel on terminal run stays backward-compatible (returns target's current state)
+  const restCancel = await h.callApi("POST", `/api/v1/runs/${doneRunId}/cancel`, tokens.webAdmin, {});
+  assert.equal(restCancel.status, 200);
+  assert.equal(restCancel.json.cancelled_runs.length, 1);
+  assert.equal(restCancel.json.cancelled_runs[0].id, doneRunId);
+  assert.equal(restCancel.json.cancelled_runs[0].status, "done");
+
+  // 2. Native event ack: first click succeeds, second click (ackedCount === 0) settles as handled elsewhere
+  const evtRes = await h.callApi("POST", "/api/v1/nodes/macmini/native-events", tokens.macNode, {
+    event_id: "claude:sess_p12:ask_1",
+    agent: "claude",
+    event_kind: "interaction_needed",
+    native_session_id: "sess_p12",
+    workdir: "/Users/demo/workspace/demo",
+    title: "Confirm action",
+    summary: "Waiting for user",
+    source: "claude-hook"
+  });
+  const evtId = evtRes.json.event.id;
+  const ackCard = {
+    embeds: [{ title: "Confirm action" }],
+    components: [
+      {
+        type: 1,
+        components: [
+          { type: 2, style: 1, label: "标记已处理", custom_id: `ahub:v1:ack:${evtId}` },
+          { type: 2, style: 5, label: "打开任务中心", url: "https://ahub.bobocai.win/?pane=native" }
+        ]
+      }
+    ]
+  };
+
+  const firstAck = interaction(APP_ADMIN, 3, {
+    data: { custom_id: `ahub:v1:ack:${evtId}` },
+    message: ackCard
+  });
+  await send(APP_ADMIN, firstAck);
+  assert.equal(lastEdit(mock, firstAck.token).content, "已标记处理");
+
+  const secondAck = interaction(APP_ADMIN, 3, {
+    data: { custom_id: `ahub:v1:ack:${evtId}` },
+    message: ackCard
+  });
+  await send(APP_ADMIN, secondAck);
+  const secondAckEdit = lastEdit(mock, secondAck.token);
+  assert.equal(
+    secondAckEdit.content,
+    TEXT_HANDLED,
+    "repeat ack (ackedCount === 0) must settle as handled elsewhere, not '已标记处理'"
+  );
+  assert.deepEqual(customIds(secondAckEdit), ["link:打开任务中心"]);
+});
+
 test("Read-only commands and autocomplete respect the bound key's visibility", async (t) => {
   const { h, mock, send, tokens } = await setup(t);
   await h.callApi("POST", "/api/v1/runs", tokens.webAdmin, { node_id: "mbp", workdir: "demo", agent: "agy", prompt: "web" });
@@ -1360,7 +1458,8 @@ test("Bot channels deliver interactive cards, honor 429 retry_after, fail closed
   assert.equal(closed.status, "failed");
   assert.equal(closed.error_code, "CHANNEL_UNBOUND_OR_REVOKED");
 
-  // Disabled, revoked or deleted Bot: the route is invalid and no delivery row is created.
+  // Disabled, revoked or deleted Bot: the route is invalid, zero outbound Discord POSTs are sent,
+  // and Fail-Closed error surfacing records explicit failed deliveries (CHANNEL_UNBOUND_OR_REVOKED).
   const routes = await h.callApi("GET", "/api/v1/notify-routes", tokens.webAdmin);
   assert.equal(routes.json.routes.find((r) => r.channel_id === adminCh.json.channel.id).channel_valid, false);
   const rowsBefore = h.count("SELECT COUNT(*) AS n FROM notification_deliveries WHERE channel_id = ?", adminCh.json.channel.id);
@@ -1376,8 +1475,17 @@ test("Bot channels deliver interactive cards, honor 429 retry_after, fail closed
   await h.consumeQueue();
   assert.equal(
     h.count("SELECT COUNT(*) AS n FROM notification_deliveries WHERE channel_id = ?", adminCh.json.channel.id),
-    rowsBefore
+    rowsBefore + 3
   );
+  const failClosedRows = h.db.sqlite
+    .prepare(
+      "SELECT status, error_code FROM notification_deliveries WHERE channel_id = ? ORDER BY created_at DESC, id DESC LIMIT 3"
+    )
+    .all(adminCh.json.channel.id);
+  for (const row of failClosedRows) {
+    assert.equal(row.status, "failed");
+    assert.equal(row.error_code, "CHANNEL_UNBOUND_OR_REVOKED");
+  }
   assert.equal(mock.of("POST", "/channels/").length, postsBefore);
   const orphan = (await h.callApi("GET", "/api/v1/notify-channels", tokens.webAdmin)).json.channels.find(
     (c) => c.id === adminCh.json.channel.id
@@ -1674,7 +1782,12 @@ test("Workdir autocomplete prioritizes recent activity, ranks matches, and isola
     os: "darwin",
     arch: "arm64",
     max_concurrency: 4,
-    capabilities: {},
+    capabilities: {
+      agents: {
+        agy: { enabled: true, available: true, protocol: "cli" },
+        opencode: { enabled: true, available: true, protocol: "acp" }
+      }
+    },
     workspaces: manyWorkspaces
   });
 
@@ -1777,6 +1890,64 @@ test("Workdir autocomplete prioritizes recent activity, ranks matches, and isola
   const workdirOpt = runOpt.options.find((o) => o.name === "workdir");
   assert.equal(workdirOpt.description, "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）");
   assert.ok(workdirOpt.description.length <= 100);
+
+  // 4) Synced command definition uses dynamic autocomplete for agent (no static 5-value choices).
+  const agentOpt = runOpt.options.find((o) => o.name === "agent");
+  assert.equal(agentOpt.autocomplete, true);
+  assert.equal(agentOpt.choices, undefined);
+  assert.equal(agentOpt.max_length, 32);
+
+  // 5) Agent autocomplete dynamically lists enabled agents on the selected node (including custom ACP) and respects visibility.
+  const agentAutoAll = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: { value: "", focused: true } }) })
+  );
+  assert.deepEqual(agentAutoAll.json.data.choices.map((c) => c.value), ["agy", "opencode"]);
+  assert.equal(agentAutoAll.json.data.choices[1].name, "opencode · acp");
+
+  const agentAutoPrefix = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: { value: "open", focused: true } }) })
+  );
+  assert.deepEqual(agentAutoPrefix.json.data.choices.map((c) => c.value), ["opencode"]);
+
+  const hiddenAgentAuto = await send(
+    APP_CLIENT,
+    interaction(APP_CLIENT, 4, { data: command("run", { node: "mbp", agent: { value: "", focused: true } }) })
+  );
+  assert.deepEqual(hiddenAgentAuto.json.data.choices, []);
+
+  // 6) Discord /ahub run confirm dispatches custom ACP agent and fails closed on undeclared agent.
+  const runsBeforeConfirm = h.count("SELECT COUNT(*) AS n FROM runs");
+  const acpStart = interaction(APP_ADMIN, 2, {
+    data: command("run", { node: "macmini", workdir: "hub", agent: "opencode", prompt: "run via acp" })
+  });
+  await send(APP_ADMIN, acpStart);
+  const acpConfirm = interaction(APP_ADMIN, 3, {
+    data: { custom_id: `ahub:v1:run:${acpStart.id}:confirm` },
+    message: lastEdit(mock, acpStart.token)
+  });
+  await send(APP_ADMIN, acpConfirm);
+  assert.equal(lastEdit(mock, acpConfirm.token).content, "已派发");
+  assert.equal(h.count("SELECT COUNT(*) AS n FROM runs"), runsBeforeConfirm + 1);
+  assert.equal(
+    h.db.sqlite.prepare("SELECT agent FROM runs WHERE idempotency_key = ?").get(`run:discord:${acpStart.id}`).agent,
+    "opencode"
+  );
+
+  const badStart = interaction(APP_ADMIN, 2, {
+    data: command("run", { node: "macmini", workdir: "hub", agent: "undeclared-agent", prompt: "must fail" })
+  });
+  await send(APP_ADMIN, badStart);
+  const badConfirm = interaction(APP_ADMIN, 3, {
+    data: { custom_id: `ahub:v1:run:${badStart.id}:confirm` },
+    message: lastEdit(mock, badStart.token)
+  });
+  await send(APP_ADMIN, badConfirm);
+  const badFollowup = mock.of("POST", `/webhooks/${APP_ADMIN}/${badConfirm.token}`).at(-1);
+  assert.ok(badFollowup, "expected ephemeral followup error on undeclared agent confirm");
+  assert.match(badFollowup.body.content, /BAD_REQUEST:.*undeclared-agent/);
+  assert.equal(h.count("SELECT COUNT(*) AS n FROM runs"), runsBeforeConfirm + 1, "zero runs created on fail-closed reject");
 });
 
 test("Done run Discord card and /ahub status <run_id> render full formatted output_md instead of trailing summary line", async (t) => {

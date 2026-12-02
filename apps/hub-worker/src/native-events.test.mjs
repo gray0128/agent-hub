@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { registerHooks } from "node:module";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -23,430 +24,255 @@ registerHooks({
   }
 });
 
-const {
-  computeAggregateNotifyStatus,
-  computeAttentionState,
-  createNativeEvent,
-  enqueueRunNotificationIfNeeded,
-  getRunById,
-  listNodes,
-  listRuns,
-  patchNode
-} = await import("./db.ts");
+const { computeAttentionState, createNativeEvent } = await import("./domains/native-activity/repo.ts");
+const { listNodes, patchNode } = await import("./domains/nodes/repo.ts");
+const { computeAggregateNotifyStatus, enqueueRunNotificationIfNeeded } = await import(
+  "./domains/notifications/repo.ts"
+);
+const { getRunById, listRuns } = await import("./domains/runs/repo.ts");
 
-function createControlPlaneMockDb({
+const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../migrations");
+
+function createControlPlaneDb({
   nodes = [],
   keys = [],
+  routes = [],
   webPushSubscriptions = [],
-  runs: initialRuns = []
+  runs = []
 } = {}) {
-  const nodeMap = new Map(
-    nodes.map((n) => [
-      n.id,
-      {
-        display_name: n.id,
-        os: "darwin",
-        arch: "arm64",
-        version: "0.1.5",
-        capabilities_json: "{}",
-        workspaces_json: "[]",
-        status: "online",
-        max_concurrency: 4,
-        active_runs_count: 0,
-        default_notify_key_id: null,
-        last_seen_at: null,
-        created_at: "2026-11-17T00:00:00.000Z",
-        updated_at: "2026-11-17T00:00:00.000Z",
-        ...n
-      }
-    ])
-  );
-  const keyMap = new Map(
-    keys.map((k) => [
-      k.id,
-      {
-        scope: "client",
-        allowed_nodes_json: "[]",
-        notify_webhook_ciphertext: "",
-        notify_webhook_host: "",
-        revoked_at: null,
-        ...k
-      }
-    ])
-  );
-  const nativeEvents = new Map();
-  const runs = new Map(initialRuns.map((r) => [r.id, { ...r }]));
-  const webPushMap = new Map(
-    webPushSubscriptions.map((s) => [
-      s.id,
-      {
-        endpoint_host: "fcm.googleapis.com",
-        node_filter_json: "[]",
-        event_filter_json: '["run_needs_approval","run_failed","native_interaction_needed"]',
-        enabled: 1,
-        revoked_at: null,
-        created_at: "2026-11-18T00:00:00.000Z",
-        ...s
-      }
-    ])
-  );
-  const notificationDeliveries = new Map();
+  const sqlite = new DatabaseSync(":memory:");
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    sqlite.exec(fs.readFileSync(path.join(migrationsDir, file), "utf8"));
+  }
 
-  function attachJoinedNode(n) {
-    const k = n.default_notify_key_id ? keyMap.get(n.default_notify_key_id) ?? null : null;
+  const now = "2026-11-18T00:00:00.000Z";
+  for (const n of nodes) {
+    sqlite
+      .prepare(
+        `INSERT INTO nodes (
+           id, display_name, os, arch, version, capabilities_json, workspaces_json,
+           status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`
+      )
+      .run(
+        n.id,
+        n.display_name ?? n.id,
+        n.os ?? "darwin",
+        n.arch ?? "arm64",
+        n.version ?? "0.2.0",
+        n.capabilities_json ?? "{}",
+        n.workspaces_json ?? "[]",
+        n.status ?? "online",
+        n.max_concurrency ?? 4,
+        n.active_runs_count ?? 0,
+        n.last_seen_at ?? null,
+        n.created_at ?? now,
+        n.updated_at ?? now
+      );
+  }
+
+  for (const k of keys) {
+    sqlite
+      .prepare(
+        `INSERT INTO api_keys (
+           id, name, scope, bound_node_id, key_prefix, key_sha256, allowed_nodes_json,
+           allowed_board_prefixes_json, allow_unsandboxed, max_depth_limit,
+           notify_webhook_ciphertext, notify_webhook_host, revoked_at, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', 1, 2, ?8, ?9, ?10, ?11)`
+      )
+      .run(
+        k.id,
+        k.name ?? k.id,
+        k.scope ?? "client",
+        k.bound_node_id ?? null,
+        k.key_prefix ?? `ahub_${k.id}`,
+        k.key_sha256 ?? `sha_${k.id}`,
+        k.allowed_nodes_json ?? "[]",
+        k.notify_webhook_ciphertext ?? "",
+        k.notify_webhook_host ?? "",
+        k.revoked_at ?? null,
+        k.created_at ?? now
+      );
+  }
+
+  for (const r of routes) {
+    sqlite
+      .prepare(
+        `INSERT INTO notification_routes (
+           id, name, node_id, project_match, channel_kind, channel_id, event_filter_json, enabled, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`
+      )
+      .run(
+        r.id,
+        r.name ?? r.id,
+        r.node_id ?? "",
+        r.project_match ?? "",
+        r.channel_kind ?? "bot_webhook",
+        r.channel_id,
+        r.event_filter_json ?? '["run_needs_approval","run_failed","run_done","run_cancelled"]',
+        r.enabled ?? 1,
+        r.created_at ?? now
+      );
+  }
+
+  for (const s of webPushSubscriptions) {
+    sqlite
+      .prepare(
+        `INSERT INTO web_push_subscriptions (
+           id, label, endpoint_sha256, endpoint_host, subscription_ciphertext,
+           node_filter_json, event_filter_json, enabled, failure_count,
+           last_sent_at, last_error_code, last_error_message, created_at, updated_at, revoked_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, '', '', ?9, ?9, ?10)`
+      )
+      .run(
+        s.id,
+        s.label ?? s.id,
+        s.endpoint_sha256 ?? `sha_${s.id}`,
+        s.endpoint_host ?? "fcm.googleapis.com",
+        s.subscription_ciphertext ?? "v2:iv:ct",
+        s.node_filter_json ?? "[]",
+        s.event_filter_json ?? '["run_needs_approval","run_failed","native_interaction_needed"]',
+        s.enabled ?? 1,
+        s.created_at ?? now,
+        s.revoked_at ?? null
+      );
+  }
+
+  for (const run of runs) {
+    const threadId = run.thread_id ?? "thr_1";
+    sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO threads (id, title, node_id, workdir, project_key, agent, sort_order, created_at, updated_at)
+         VALUES (?1, 'Thread', ?2, ?3, 'demo', ?4, 100, ?5, ?5)`
+      )
+      .run(threadId, run.node_id ?? "macmini", run.workdir ?? "/workspace/demo", run.agent ?? "agy", now);
+
+    sqlite
+      .prepare(
+        `INSERT INTO runs (
+           id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+           model, effort, sandbox, timeout_sec, prompt, status, priority_order,
+           resolved_model, resolved_effort, native_session_id, remote_control_url,
+           summary, output_md, output_bytes, error_code, error_message,
+           notify_policy_json, notify_status, created_by_key_id,
+           lease_expires_at, started_at, finished_at, duration_ms, created_at, updated_at
+         ) VALUES (
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+           ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+           ?17, ?18, ?19, ?20,
+           ?21, ?22, ?23, ?24, ?25,
+           ?26, ?27, ?28,
+           ?29, ?30, ?31, ?32, ?33, ?34
+         )`
+      )
+      .run(
+        run.id,
+        threadId,
+        run.root_run_id ?? run.id,
+        run.parent_run_id ?? null,
+        run.depth ?? 0,
+        run.max_depth ?? 1,
+        run.node_id ?? "macmini",
+        run.workdir ?? "/workspace/demo",
+        run.agent ?? "agy",
+        run.model ?? "",
+        run.effort ?? "",
+        run.sandbox ?? 1,
+        run.timeout_sec ?? 900,
+        run.prompt ?? "hello",
+        run.status ?? "done",
+        run.priority_order ?? 100,
+        run.resolved_model ?? "",
+        run.resolved_effort ?? "",
+        run.native_session_id ?? null,
+        run.remote_control_url ?? "",
+        run.summary ?? "ok",
+        run.output_md ?? "ok",
+        run.output_bytes ?? 2,
+        run.error_code ?? "",
+        run.error_message ?? "",
+        run.notify_policy_json ?? '{"target":"none"}',
+        run.notify_status ?? "none",
+        run.created_by_key_id ?? null,
+        run.lease_expires_at ?? null,
+        run.started_at ?? null,
+        run.finished_at ?? null,
+        run.duration_ms ?? 10,
+        run.created_at ?? now,
+        run.updated_at ?? now
+      );
+  }
+
+  function createStatement(sql, boundArgs = []) {
     return {
-      ...n,
-      notify_key_name: k ? k.name ?? "" : null,
-      notify_key_scope: k ? k.scope : null,
-      notify_key_revoked_at: k ? k.revoked_at : null,
-      notify_key_webhook_host: k ? k.notify_webhook_host ?? "" : null,
-      notify_key_has_webhook: k && k.notify_webhook_ciphertext ? 1 : 0,
-      notify_key_allowed_nodes_json: k ? k.allowed_nodes_json ?? "[]" : null
+      _sql: sql,
+      _args: boundArgs,
+      bind(...params) {
+        return createStatement(sql, params.map((p) => (p === undefined ? null : p)));
+      },
+      async first() {
+        const row = sqlite.prepare(sql).get(...boundArgs);
+        return row === undefined ? null : { ...row };
+      },
+      async all() {
+        const rows = sqlite.prepare(sql).all(...boundArgs);
+        return { success: true, results: rows.map((r) => ({ ...r })) };
+      },
+      async run() {
+        const info = sqlite.prepare(sql).run(...boundArgs);
+        return { success: true, meta: { changes: Number(info.changes ?? 0) } };
+      }
     };
   }
 
   return {
-    nodeMap,
-    keyMap,
-    nativeEvents,
-    runs,
-    webPushMap,
-    notificationDeliveries,
+    sqlite,
     prepare(sql) {
-      let args = [];
-      const stmt = {
-        bind(...params) {
-          args = params;
-          return stmt;
-        },
-        async first() {
-          if (sql.includes("FROM nodes n") && sql.includes("WHERE n.id = ?1")) {
-            const n = nodeMap.get(args[0]);
-            return n ? attachJoinedNode(n) : null;
+      return createStatement(sql);
+    },
+    async batch(statements) {
+      sqlite.exec("BEGIN");
+      try {
+        const results = [];
+        for (const stmt of statements) {
+          if (/^\s*SELECT\b/i.test(stmt._sql)) {
+            results.push(await stmt.all());
+          } else {
+            results.push(await stmt.run());
           }
-          if (sql.includes("FROM nodes WHERE id = ?1")) {
-            return nodeMap.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM api_keys WHERE id = ?1")) {
-            return keyMap.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM native_events WHERE node_id = ?1 AND event_id = ?2")) {
-            for (const ev of nativeEvents.values()) {
-              if (ev.node_id === args[0] && ev.event_id === args[1]) return ev;
-            }
-            return null;
-          }
-          if (sql.includes("FROM native_events WHERE id = ?1")) {
-            return nativeEvents.get(args[0]) ?? null;
-          }
-          if (sql.includes("FROM notification_deliveries WHERE id = ?1")) {
-            return notificationDeliveries.get(args[0]) ?? null;
-          }
-          if (sql.includes("SELECT 1 AS cooldown_hit") && sql.includes("FROM notification_deliveries")) {
-            const [channelKind, channelId, cutoffIso, nodeId, agent, sessionId] = args;
-            for (const d of notificationDeliveries.values()) {
-              if (
-                d.source_kind !== "native_event" ||
-                d.status !== "sent" ||
-                (d.trigger_event !== "turn_summary" && d.trigger_event !== "progress") ||
-                d.channel_kind !== channelKind ||
-                d.channel_id !== channelId ||
-                !d.sent_at ||
-                d.sent_at < cutoffIso
-              ) {
-                continue;
-              }
-              const ev = nativeEvents.get(d.source_id);
-              if (ev && ev.node_id === nodeId && ev.agent === agent && ev.native_session_id === sessionId) {
-                return { cooldown_hit: 1 };
-              }
-            }
-            return null;
-          }
-          if (sql.includes("SELECT 1 AS hit") && sql.includes("FROM native_events")) {
-            const [nodeId, agent, sessionId, createdAt, id] = args;
-            for (const ev of nativeEvents.values()) {
-              if (
-                ev.node_id === nodeId &&
-                ev.agent === agent &&
-                ev.native_session_id === sessionId &&
-                (ev.created_at > createdAt || (ev.created_at === createdAt && ev.id > id))
-              ) {
-                return { hit: 1 };
-              }
-            }
-            return null;
-          }
-          if (sql.includes("SELECT notify_status FROM runs WHERE id = ?1")) {
-            const r = runs.get(args[0]);
-            return r ? { notify_status: r.notify_status ?? "none" } : null;
-          }
-          if (sql.includes("SELECT * FROM runs WHERE id = ?1")) {
-            return runs.get(args[0]) ?? null;
-          }
-          return null;
-        },
-        async all() {
-          if (sql.includes("FROM nodes n")) {
-            return { results: Array.from(nodeMap.values()).map(attachJoinedNode) };
-          }
-          if (sql.includes("FROM web_push_subscriptions")) {
-            return {
-              results: Array.from(webPushMap.values()).filter(
-                (s) => s.enabled === 1 && s.revoked_at === null
-              )
-            };
-          }
-          if (sql.includes("FROM notification_deliveries") && sql.includes("GROUP BY source_id")) {
-            const sourceKind = args[0];
-            const idSet = new Set(args.slice(1));
-            const grouped = new Map();
-            for (const d of notificationDeliveries.values()) {
-              if (d.source_kind !== sourceKind || !idSet.has(d.source_id)) continue;
-              const cur = grouped.get(d.source_id) ?? {
-                source_id: d.source_id,
-                total: 0,
-                sent: 0,
-                queued: 0,
-                failed: 0
-              };
-              cur.total += 1;
-              if (d.status === "sent") cur.sent += 1;
-              else if (d.status === "queued") cur.queued += 1;
-              else if (d.status === "failed") cur.failed += 1;
-              grouped.set(d.source_id, cur);
-            }
-            return { results: Array.from(grouped.values()) };
-          }
-          if (
-            sql.includes("FROM notification_deliveries") &&
-            sql.includes("WHERE source_kind = ?1 AND source_id = ?2")
-          ) {
-            return {
-              results: Array.from(notificationDeliveries.values()).filter(
-                (d) => d.source_kind === args[0] && d.source_id === args[1]
-              )
-            };
-          }
-          if (sql.includes("SELECT d.id, d.source_id") && sql.includes("FROM notification_deliveries d")) {
-            const [nodeId, agent, sessionId, createdAt, id] = args;
-            const results = [];
-            for (const d of notificationDeliveries.values()) {
-              if (
-                d.source_kind !== "native_event" ||
-                d.status !== "queued" ||
-                (d.trigger_event !== "turn_summary" && d.trigger_event !== "progress")
-              ) {
-                continue;
-              }
-              const ev = nativeEvents.get(d.source_id);
-              if (
-                ev &&
-                ev.node_id === nodeId &&
-                ev.agent === agent &&
-                ev.native_session_id === sessionId &&
-                (ev.created_at < createdAt || (ev.created_at === createdAt && ev.id < id))
-              ) {
-                results.push({ id: d.id, source_id: d.source_id });
-              }
-            }
-            return { results };
-          }
-          if (sql.includes("FROM runs")) {
-            return { results: Array.from(runs.values()) };
-          }
-          return { results: [] };
-        },
-        async run() {
-          if (sql.includes("UPDATE nodes") && sql.includes("default_notify_events_json = ?5")) {
-            const n = nodeMap.get(args[6]);
-            if (n) {
-              n.display_name = args[0];
-              n.status = args[1];
-              n.max_concurrency = args[2];
-              n.default_notify_key_id = args[3];
-              n.default_notify_events_json = args[4];
-              n.updated_at = args[5];
-            }
-            return { success: true, meta: { changes: n ? 1 : 0 } };
-          }
-          if (sql.includes("UPDATE nodes") && sql.includes("default_notify_key_id = ?4")) {
-            const n = nodeMap.get(args[5]);
-            if (n) {
-              n.display_name = args[0];
-              n.status = args[1];
-              n.max_concurrency = args[2];
-              n.default_notify_key_id = args[3];
-              n.updated_at = args[4];
-            }
-            return { success: true, meta: { changes: n ? 1 : 0 } };
-          }
-          if (sql.includes("INSERT OR IGNORE INTO native_events")) {
-            for (const existing of nativeEvents.values()) {
-              if (existing.node_id === args[1] && existing.event_id === args[2]) {
-                return { success: true, meta: { changes: 0 } };
-              }
-            }
-            const row = {
-              id: args[0],
-              node_id: args[1],
-              event_id: args[2],
-              agent: args[3],
-              event_kind: args[4],
-              native_session_id: args[5],
-              workdir: args[6],
-              title: args[7],
-              summary: args[8],
-              source: args[9],
-              notify_key_id: args[10],
-              notify_status: args[11],
-              notify_error: args[12],
-              ack_at: null,
-              created_at: args[13],
-              updated_at: args[13]
-            };
-            nativeEvents.set(row.id, row);
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.includes("INSERT OR IGNORE INTO notification_deliveries")) {
-            const isRun = sql.includes("'run'");
-            const sourceKind = isRun ? "run" : "native_event";
-            const isCustomStatus = args.length === 13;
-            const [
-              id,
-              sourceId,
-              triggerEvent,
-              nodeId,
-              channelKind,
-              channelId,
-              channelLabel,
-              targetHost,
-              routeMode
-            ] = args;
-            const status = isCustomStatus ? args[9] : "queued";
-            const errorCode = isCustomStatus ? args[10] : "";
-            const errorMessage = isCustomStatus ? args[11] : "";
-            const now = isCustomStatus ? args[12] : args[9];
-            for (const existing of notificationDeliveries.values()) {
-              if (
-                existing.source_kind === sourceKind &&
-                existing.source_id === sourceId &&
-                existing.trigger_event === triggerEvent &&
-                existing.channel_kind === channelKind &&
-                existing.channel_id === channelId
-              ) {
-                return { success: true, meta: { changes: 0 } };
-              }
-            }
-            const row = {
-              id,
-              source_kind: sourceKind,
-              source_id: sourceId,
-              trigger_event: triggerEvent,
-              node_id: nodeId,
-              channel_kind: channelKind,
-              channel_id: channelId,
-              channel_label: channelLabel,
-              target_host: targetHost,
-              route_mode: routeMode,
-              status,
-              attempts: 0,
-              http_status: null,
-              error_code: errorCode,
-              error_message: errorMessage,
-              sent_at: null,
-              created_at: now,
-              updated_at: now
-            };
-            notificationDeliveries.set(id, row);
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.includes("UPDATE notification_deliveries") && sql.includes("SET status = 'skipped'")) {
-            const d = notificationDeliveries.get(args[1]);
-            if (d && d.status === "queued") {
-              d.status = "skipped";
-              d.error_code = "SUPERSEDED_BY_NEWER_TURN";
-              d.error_message = "Superseded by newer event in the same session during quiet window";
-              d.updated_at = args[0];
-              return { success: true, meta: { changes: 1 } };
-            }
-            return { success: true, meta: { changes: 0 } };
-          }
-          if (sql.includes("UPDATE native_events") && sql.includes("SET notify_status = ?1")) {
-            const ev = nativeEvents.get(args[3]);
-            if (ev) {
-              ev.notify_status = args[0];
-              ev.notify_error = args[1];
-              ev.updated_at = args[2];
-            }
-            return { success: true, meta: { changes: ev ? 1 : 0 } };
-          }
-          if (sql.includes("UPDATE runs SET notify_status = 'failed'")) {
-            const existing = runs.get(args[1]) ?? { id: args[1] };
-            existing.notify_status = "failed";
-            existing.updated_at = args[0];
-            runs.set(args[1], existing);
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.includes("UPDATE runs SET notify_status = ?1")) {
-            const existing = runs.get(args[2]) ?? { id: args[2] };
-            existing.notify_status = args[0];
-            existing.updated_at = args[1];
-            runs.set(args[2], existing);
-            return { success: true, meta: { changes: 1 } };
-          }
-          return { success: true, meta: { changes: 1 } };
         }
-      };
-      return stmt;
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
     }
   };
 }
 
-test("patchNode validates node-bound default Bot channel and supports clean unbinding", async () => {
-  const db = createControlPlaneMockDb({
-    nodes: [{ id: "macmini" }, { id: "mbp" }],
-    keys: [
-      {
-        id: "key_valid_macmini",
-        name: "bot-macmini",
-        scope: "client",
-        allowed_nodes_json: '["macmini"]',
-        notify_webhook_ciphertext: "v1:iv:ct",
-        notify_webhook_host: "hooks.x.ai"
-      },
-      {
-        id: "key_no_webhook",
-        name: "bot-no-hook",
-        scope: "client",
-        notify_webhook_ciphertext: ""
-      },
-      {
-        id: "key_revoked",
-        name: "bot-revoked",
-        scope: "client",
-        notify_webhook_ciphertext: "v1:iv:ct",
-        revoked_at: "2026-11-16T00:00:00.000Z"
-      }
-    ]
+test("patchNode updates display_name, status, and max_concurrency without retired default_notify_* fields", async () => {
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini", display_name: "Mac mini", status: "online", max_concurrency: 2 }]
   });
 
-  await assert.rejects(() => patchNode(db, "mbp", { defaultNotifyKeyId: "key_valid_macmini" }), /does not allow node/);
-  await assert.rejects(() => patchNode(db, "macmini", { defaultNotifyKeyId: "key_no_webhook" }), /no configured Bot Webhook/);
-  await assert.rejects(() => patchNode(db, "macmini", { defaultNotifyKeyId: "key_revoked" }), /revoked/);
-
-  const bound = await patchNode(db, "macmini", { defaultNotifyKeyId: "key_valid_macmini" });
-  assert.equal(bound.default_notify_key_id, "key_valid_macmini");
-  assert.equal(bound.default_notify_key_name, "bot-macmini");
-  assert.equal(bound.default_notify_webhook_host, "hooks.x.ai");
-  assert.equal(bound.default_notify_valid, true);
-
-  const unbound = await patchNode(db, "macmini", { defaultNotifyKeyId: null });
-  assert.equal(unbound.default_notify_key_id, null);
-  assert.equal(unbound.default_notify_valid, undefined);
+  const updated = await patchNode(db, "macmini", {
+    displayName: "Mac Mini Prod",
+    status: "draining",
+    maxConcurrency: 6
+  });
+  assert.equal(updated.display_name, "Mac Mini Prod");
+  assert.equal(updated.status, "draining");
+  assert.equal(updated.max_concurrency, 6);
+  assert.equal("default_notify_key_id" in updated, false);
+  assert.equal("default_notify_events" in updated, false);
 });
 
-test("createNativeEvent skips default Bot on 4-item default, supports opt-in native Bot events, deduplicates, redacts, and fails closed when revoked", async () => {
+test("createNativeEvent routes via notification_routes (Track 2), deduplicates, redacts, and fails closed when bound key is revoked", async () => {
   const queued = [];
   const env = {
     GROK_WEBHOOK_URL: "https://global.example.com/must-not-be-used",
@@ -456,13 +282,36 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
       }
     }
   };
-  const db = createControlPlaneMockDb({
-    nodes: [
-      { id: "macmini_default", default_notify_key_id: "key_bot_1" },
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini_default" }, { id: "macmini" }, { id: "mbp" }],
+    keys: [
       {
-        id: "macmini",
-        default_notify_key_id: "key_bot_1",
-        default_notify_events_json: JSON.stringify([
+        id: "key_bot_1",
+        name: "bot-1",
+        scope: "client",
+        allowed_nodes_json: '["macmini","macmini_default"]',
+        notify_webhook_ciphertext: "v2:iv:ct",
+        notify_webhook_host: "hooks.x.ai"
+      }
+    ],
+    routes: [
+      {
+        id: "nrt_controlled_only",
+        name: "controlled-only",
+        node_id: "macmini_default",
+        project_match: "",
+        channel_kind: "bot_webhook",
+        channel_id: "key_bot_1",
+        event_filter_json: '["run_needs_approval","run_failed","run_done","run_cancelled"]'
+      },
+      {
+        id: "nrt_native_optin",
+        name: "native-opt-in",
+        node_id: "macmini",
+        project_match: "",
+        channel_kind: "bot_webhook",
+        channel_id: "key_bot_1",
+        event_filter_json: JSON.stringify([
           "run_needs_approval",
           "run_failed",
           "run_done",
@@ -471,22 +320,11 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
           "native_turn_summary",
           "native_progress"
         ])
-      },
-      { id: "mbp", default_notify_key_id: null }
-    ],
-    keys: [
-      {
-        id: "key_bot_1",
-        name: "bot-1",
-        scope: "client",
-        allowed_nodes_json: '["macmini","macmini_default"]',
-        notify_webhook_ciphertext: "v1:iv:ct",
-        notify_webhook_host: "hooks.x.ai"
       }
     ]
   });
 
-  // 0. Default bound node (0011 4-item controlled-run default) does NOT push native_event to Bot
+  // 0. Controlled-run-only route does NOT push native_event to Bot
   const defaultSkip = await createNativeEvent(db, env, "macmini_default", {
     eventId: "claude:sess_def:Notification:00001111",
     agent: "claude",
@@ -494,7 +332,7 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
     nativeSessionId: "sess_def",
     workdir: "/workspace/demo",
     title: "Default should stay in ahub only",
-    summary: "No Grok Bot push by default",
+    summary: "No Bot push without matching native route",
     source: "claude-hook"
   });
   assert.equal(defaultSkip.deduplicated, false);
@@ -503,7 +341,7 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
   assert.equal(defaultSkip.event.attention_state, "open");
   assert.equal(queued.length, 0);
 
-  // 1. Valid bound node with opt-in native_* -> creates delivery & queues once, redacts summary, second call deduplicates
+  // 1. Matching route -> creates Track 2 (rule) delivery & queues once, redacts summary, second call deduplicates
   const first = await createNativeEvent(db, env, "macmini", {
     eventId: "claude:sess_1:Notification:abcdef",
     agent: "claude",
@@ -524,11 +362,13 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
   assert.equal(first.event.summary.includes("ahub_cli_[REDACTED]"), true);
   assert.equal(queued.length, 1);
   assert.equal(queued[0].kind, "delivery");
-  const dlv0 = db.notificationDeliveries.get(queued[0].delivery_id);
+  const dlv0 = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[0].delivery_id);
   assert.equal(dlv0.source_kind, "native_event");
   assert.equal(dlv0.source_id, first.event.id);
   assert.equal(dlv0.channel_kind, "bot_webhook");
-  assert.equal(dlv0.route_mode, "node_default");
+  assert.equal(dlv0.route_mode, "rule");
 
   const dup = await createNativeEvent(db, env, "macmini", {
     eventId: "claude:sess_1:Notification:abcdef",
@@ -575,7 +415,7 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
   assert.equal(grokDup.event.id, grokEv.event.id);
   assert.equal(queued.length, 2);
 
-  // 2. Unbound node without Web Push -> skipped without global fallback
+  // 2. Node with no routes and no Web Push -> skipped (NO_MATCHING_CHANNELS), never uses retired global_legacy
   const unbound = await createNativeEvent(db, env, "mbp", {
     eventId: "codex:t1:turn1:turn_summary",
     agent: "codex",
@@ -587,11 +427,13 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
     source: "codex-notify"
   });
   assert.equal(unbound.event.notify_status, "skipped");
-  assert.equal(unbound.event.notify_error, "NODE_DEFAULT_CHANNEL_UNBOUND");
+  assert.equal(unbound.event.notify_error, "NO_MATCHING_CHANNELS");
   assert.equal(queued.length, 2);
 
-  // 3. Revoked bound key without Web Push -> fails closed without enqueueing or global fallback
-  db.keyMap.get("key_bot_1").revoked_at = "2026-11-17T10:00:00.000Z";
+  // 3. Revoked route target key -> Fail-Closed records failed delivery (CHANNEL_UNBOUND_OR_REVOKED), zero enqueue
+  db.sqlite
+    .prepare("UPDATE api_keys SET revoked_at = '2026-11-17T10:00:00.000Z' WHERE id = 'key_bot_1'")
+    .run();
   const revoked = await createNativeEvent(db, env, "macmini", {
     eventId: "claude:sess_1:Stop:fedcba987654",
     agent: "claude",
@@ -603,11 +445,12 @@ test("createNativeEvent skips default Bot on 4-item default, supports opt-in nat
     source: "claude-hook"
   });
   assert.equal(revoked.event.notify_status, "failed");
-  assert.equal(revoked.event.notify_error, "DEFAULT_CHANNEL_INVALID_OR_REVOKED");
+  assert.equal(revoked.event.notify_error, "CHANNEL_UNBOUND_OR_REVOKED");
+  assert.deepEqual(revoked.event.deliveries_summary, { total: 1, sent: 0, queued: 0, failed: 1 });
   assert.equal(queued.length, 2);
 });
 
-test("createNativeEvent delivers to Web Push when node has no default Bot channel", async () => {
+test("createNativeEvent delivers to Web Push when node has no route", async () => {
   const queued = [];
   const env = {
     NOTIFY_QUEUE: {
@@ -616,8 +459,8 @@ test("createNativeEvent delivers to Web Push when node has no default Bot channe
       }
     }
   };
-  const db = createControlPlaneMockDb({
-    nodes: [{ id: "mbp", default_notify_key_id: null }],
+  const db = createControlPlaneDb({
+    nodes: [{ id: "mbp" }],
     webPushSubscriptions: [
       {
         id: "wps_01MBP",
@@ -653,40 +496,40 @@ test("createNativeEvent delivers to Web Push when node has no default Bot channe
   assert.deepEqual(res.event.deliveries_summary, { total: 1, sent: 0, queued: 1, failed: 0 });
   assert.equal(queued.length, 1);
   assert.equal(queued[0].kind, "delivery");
-  const dlv = db.notificationDeliveries.get(queued[0].delivery_id);
+  const dlv = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[0].delivery_id);
   assert.equal(dlv.channel_kind, "web_push");
   assert.equal(dlv.channel_id, "wps_01MBP");
   assert.equal(dlv.route_mode, "web_push");
 });
 
-test("enqueueRunNotificationIfNeeded routes Web/CLI root runs, enforces client depth=0 and depth>=1 Web Push boundaries", async () => {
+test("enqueueRunNotificationIfNeeded enforces strict 3-track routing (key / rule / web_push), zero global_legacy, and depth>=1 guard", async () => {
   const queued = [];
   const env = {
     GROK_WEBHOOK_URL: "https://global.example.com/must-not-bypass",
+    WEBHOOK_URL: "https://legacy.example.com/must-not-bypass",
     NOTIFY_QUEUE: {
       async send(msg) {
         queued.push(msg);
       }
     }
   };
-  const db = createControlPlaneMockDb({
-    nodes: [
-      { id: "macmini", default_notify_key_id: "key_bot_1" },
-      { id: "mbp", default_notify_key_id: null }
-    ],
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini" }, { id: "mbp" }],
     keys: [
       {
         id: "key_bot_1",
         name: "bot-1",
         scope: "client",
-        notify_webhook_ciphertext: "v1:iv:ct",
+        notify_webhook_ciphertext: "v2:iv:ct",
         notify_webhook_host: "hooks.x.ai"
       },
       {
         id: "key_bot_2",
         name: "bot-2",
         scope: "client",
-        notify_webhook_ciphertext: "v1:iv:ct",
+        notify_webhook_ciphertext: "v2:iv:ct",
         notify_webhook_host: "hooks.x.ai"
       },
       {
@@ -694,6 +537,17 @@ test("enqueueRunNotificationIfNeeded routes Web/CLI root runs, enforces client d
         name: "ops-admin",
         scope: "admin",
         notify_webhook_ciphertext: ""
+      }
+    ],
+    routes: [
+      {
+        id: "nrt_macmini_bot1",
+        name: "macmini bot 1",
+        node_id: "macmini",
+        project_match: "",
+        channel_kind: "bot_webhook",
+        channel_id: "key_bot_1",
+        event_filter_json: '["run_needs_approval","run_failed","run_done","run_cancelled"]'
       }
     ]
   });
@@ -712,197 +566,165 @@ test("enqueueRunNotificationIfNeeded routes Web/CLI root runs, enforces client d
     notify_policy_json: JSON.stringify({ target: "none" })
   };
 
-  // Root Web run with target="none" -> uses node_default
+  const insertRunRow = (r) => {
+    db.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO threads (id, title, node_id, workdir, project_key, agent, sort_order, created_at, updated_at)
+         VALUES ('thr_1', 'T', 'macmini', '/workspace/demo', 'demo', 'agy', 100, '2026-11-18T00:00:00.000Z', '2026-11-18T00:00:00.000Z')`
+      )
+      .run();
+    db.sqlite
+      .prepare(
+        `INSERT OR REPLACE INTO runs (
+           id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+           model, effort, sandbox, timeout_sec, prompt, status, priority_order,
+           resolved_model, resolved_effort, native_session_id, remote_control_url,
+           summary, output_md, output_bytes, error_code, error_message,
+           notify_policy_json, notify_status, created_by_key_id,
+           created_at, updated_at
+         ) VALUES (
+           ?1, 'thr_1', ?1, NULL, ?2, 1, ?3, '/workspace/demo', 'agy',
+           '', '', 1, 900, 'p', ?4, 100,
+           '', '', NULL, '',
+           'ok', 'ok', 2, '', '',
+           ?5, 'none', ?6,
+           '2026-11-18T00:00:00.000Z', '2026-11-18T00:00:00.000Z'
+         )`
+      )
+      .run(r.id, r.depth, r.node_id, r.status, r.notify_policy_json, r.created_by_key_id);
+  };
+
+  // Root Web run with target="none" -> matches Track 2 (rule) on macmini!
+  insertRunRow(baseRun);
   const sentRoot = await enqueueRunNotificationIfNeeded(db, env, baseRun, "done");
   assert.equal(sentRoot, true);
   assert.equal(queued.length, 1);
-  assert.equal(queued[0].kind, "delivery");
-  assert.equal(db.notificationDeliveries.get(queued[0].delivery_id).route_mode, "node_default");
-  assert.equal(db.notificationDeliveries.get(queued[0].delivery_id).channel_kind, "bot_webhook");
+  const dlvRoot = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[0].delivery_id);
+  assert.equal(dlvRoot.route_mode, "rule");
+  assert.equal(dlvRoot.channel_kind, "bot_webhook");
+  assert.equal(dlvRoot.channel_id, "key_bot_1");
 
-  // Client key run with target="none" -> MUST NOT leak to node_default
-  const sentClientNoNotify = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    { ...baseRun, id: "run_client_silent_1", created_by_key_id: "key_bot_2" },
-    "done"
-  );
-  assert.equal(sentClientNoNotify, false);
-  assert.equal(queued.length, 1);
-
-  // Admin key run with target="none" on bound node -> uses node_default
-  const sentAdminNoNotify = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    { ...baseRun, id: "run_admin_default_1", created_by_key_id: "key_admin_1" },
-    "done"
-  );
-  assert.equal(sentAdminNoNotify, true);
+  // Client key run with target="none" -> Track 1 disabled, Track 2 (rule) independent and still matches!
+  const cliNoneRun = { ...baseRun, id: "run_client_rule_1", created_by_key_id: "key_bot_2" };
+  insertRunRow(cliNoneRun);
+  const sentClientRule = await enqueueRunNotificationIfNeeded(db, env, cliNoneRun, "done");
+  assert.equal(sentClientRule, true);
   assert.equal(queued.length, 2);
-  assert.equal(db.notificationDeliveries.get(queued[1].delivery_id).route_mode, "node_default");
+  const dlvCliRule = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[1].delivery_id);
+  assert.equal(dlvCliRule.route_mode, "rule");
+  assert.equal(dlvCliRule.channel_id, "key_bot_1");
 
-  // Admin key run with explicit target="grok" -> node_default when bound, global_legacy when unbound
-  const sentAdminBoundExplicit = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    {
-      ...baseRun,
-      id: "run_admin_explicit_bound",
-      created_by_key_id: "key_admin_1",
-      notify_policy_json: JSON.stringify({ target: "grok" })
-    },
-    "done"
-  );
-  assert.equal(sentAdminBoundExplicit, true);
+  // Client key run with explicit --notify grok on same key as Track 2 rule -> deduplicated with key > rule precedence!
+  const cliSameKeyRun = {
+    ...baseRun,
+    id: "run_bot_dedup_1",
+    created_by_key_id: "key_bot_1",
+    notify_policy_json: JSON.stringify({ target: "grok" })
+  };
+  insertRunRow(cliSameKeyRun);
+  const sentDedup = await enqueueRunNotificationIfNeeded(db, env, cliSameKeyRun, "done");
+  assert.equal(sentDedup, true);
   assert.equal(queued.length, 3);
-  assert.equal(db.notificationDeliveries.get(queued[2].delivery_id).route_mode, "node_default");
+  const dlvDedup = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[2].delivery_id);
+  assert.equal(dlvDedup.route_mode, "key");
+  assert.equal(dlvDedup.channel_id, "key_bot_1");
 
-  const sentAdminUnboundExplicit = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    {
-      ...baseRun,
-      id: "run_admin_explicit_unbound",
-      node_id: "mbp",
-      created_by_key_id: "key_admin_1",
-      notify_policy_json: JSON.stringify({ target: "grok" })
-    },
-    "done"
+  // Admin key run with explicit target="grok" on mbp (no rule, admin key has no webhook) -> Fail-Closed! NEVER global_legacy!
+  const adminExplicitUnbound = {
+    ...baseRun,
+    id: "run_admin_explicit_unbound",
+    node_id: "mbp",
+    created_by_key_id: "key_admin_1",
+    notify_policy_json: JSON.stringify({ target: "grok" })
+  };
+  insertRunRow(adminExplicitUnbound);
+  const sentAdminExplicit = await enqueueRunNotificationIfNeeded(db, env, adminExplicitUnbound, "done");
+  assert.equal(sentAdminExplicit, false);
+  assert.equal(queued.length, 3);
+  const failedAdminDlv = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE source_id = ?1")
+    .get("run_admin_explicit_unbound");
+  assert.equal(failedAdminDlv.status, "failed");
+  assert.equal(failedAdminDlv.error_code, "CHANNEL_UNBOUND_OR_REVOKED");
+  assert.equal(failedAdminDlv.route_mode, "key");
+  assert.equal(
+    db.sqlite.prepare("SELECT notify_status FROM runs WHERE id = 'run_admin_explicit_unbound'").get().notify_status,
+    "failed"
   );
-  assert.equal(sentAdminUnboundExplicit, true);
-  assert.equal(queued.length, 4);
-  assert.equal(db.notificationDeliveries.get(queued[3].delivery_id).route_mode, "global_legacy");
-  assert.equal(db.notificationDeliveries.get(queued[3].delivery_id).channel_kind, "legacy_webhook");
 
-  // Child run (depth=1) with target="none" -> skipped (no child notification storm)
-  const sentChild = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    { ...baseRun, id: "run_child_1", depth: 1 },
-    "done"
-  );
+  // Child run (depth=1) with target="none" -> skipped (no Track 2 / Track 3 child notification storm)
+  const childRun = { ...baseRun, id: "run_child_1", depth: 1 };
+  insertRunRow(childRun);
+  const sentChild = await enqueueRunNotificationIfNeeded(db, env, childRun, "done");
   assert.equal(sentChild, false);
+  assert.equal(queued.length, 3);
+
+  // Unrouted node mbp with target="none" -> skipped
+  const unroutedRun = { ...baseRun, id: "run_unbound_1", node_id: "mbp" };
+  insertRunRow(unroutedRun);
+  const sentUnrouted = await enqueueRunNotificationIfNeeded(db, env, unroutedRun, "done");
+  assert.equal(sentUnrouted, false);
+  assert.equal(queued.length, 3);
+
+  // Now add an active admin Web Push subscription listening to run_needs_approval & run_failed on mbp
+  db.sqlite
+    .prepare(
+      `INSERT INTO web_push_subscriptions (
+         id, label, endpoint_sha256, endpoint_host, subscription_ciphertext,
+         node_filter_json, event_filter_json, enabled, failure_count,
+         last_sent_at, last_error_code, last_error_message, created_at, updated_at, revoked_at
+       ) VALUES (
+         'wps_admin_1', 'Admin Browser', 'sha_wps_admin_1', 'fcm.googleapis.com', 'v2:iv:ct',
+         '["mbp"]', '["run_needs_approval","run_failed"]', 1, 0,
+         NULL, '', '', '2026-11-18T00:00:00.000Z', '2026-11-18T00:00:00.000Z', NULL
+       )`
+    )
+    .run();
+
+  // depth=0 target="none" on mbp: done silent, needs_approval & failed deliver to Track 3 (web_push)
+  const mbpDone = { ...baseRun, id: "run_mbp_done", node_id: "mbp", created_by_key_id: "key_bot_2", status: "done" };
+  insertRunRow(mbpDone);
+  assert.equal(await enqueueRunNotificationIfNeeded(db, env, mbpDone, "done"), false);
+
+  const mbpApproval = {
+    ...baseRun,
+    id: "run_mbp_approval",
+    node_id: "mbp",
+    created_by_key_id: "key_bot_2",
+    status: "needs_approval"
+  };
+  insertRunRow(mbpApproval);
+  assert.equal(await enqueueRunNotificationIfNeeded(db, env, mbpApproval, "needs_approval"), true);
   assert.equal(queued.length, 4);
+  const dlvWp = db.sqlite
+    .prepare("SELECT * FROM notification_deliveries WHERE id = ?1")
+    .get(queued[3].delivery_id);
+  assert.equal(dlvWp.channel_kind, "web_push");
+  assert.equal(dlvWp.route_mode, "web_push");
 
-  // Unbound node with target="none" -> skipped
-  const sentUnbound = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    { ...baseRun, id: "run_unbound_1", node_id: "mbp" },
-    "done"
-  );
-  assert.equal(sentUnbound, false);
+  // depth >= 1 stays silent on Track 3 (web_push) & Track 2 (rule)
+  const depth1Fail = {
+    ...baseRun,
+    id: "run_depth1_mbp_fail",
+    node_id: "mbp",
+    depth: 1,
+    created_by_key_id: "key_admin_1",
+    status: "failed"
+  };
+  insertRunRow(depth1Fail);
+  assert.equal(await enqueueRunNotificationIfNeeded(db, env, depth1Fail, "failed"), false);
   assert.equal(queued.length, 4);
-
-  // Grok Bot key run with explicit --notify grok -> routes by key only (no node_default double push)
-  const sentBot = await enqueueRunNotificationIfNeeded(
-    db,
-    env,
-    {
-      ...baseRun,
-      id: "run_bot_1",
-      created_by_key_id: "key_bot_2",
-      notify_policy_json: JSON.stringify({ target: "grok" })
-    },
-    "done"
-  );
-  assert.equal(sentBot, true);
-  assert.equal(queued.length, 5);
-  assert.equal(db.notificationDeliveries.get(queued[4].delivery_id).route_mode, "key");
-
-  // Now add an active admin Web Push subscription listening to all run events
-  db.webPushMap.set("wps_admin_1", {
-    id: "wps_admin_1",
-    label: "Admin Browser",
-    endpoint_host: "fcm.googleapis.com",
-    node_filter_json: "[]",
-    event_filter_json: '["run_needs_approval","run_failed","run_done","run_cancelled"]',
-    enabled: 1,
-    revoked_at: null,
-    created_at: "2026-11-18T00:00:00.000Z"
-  });
-
-  // client depth=0 target="none": done & cancelled MUST stay silent on Web Push; needs_approval & failed notify Web Push
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      { ...baseRun, id: "run_cli_done", created_by_key_id: "key_bot_2", status: "done" },
-      "done"
-    ),
-    false
-  );
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      { ...baseRun, id: "run_cli_cancel", created_by_key_id: "key_bot_2", status: "cancelled" },
-      "cancelled"
-    ),
-    false
-  );
-  assert.equal(queued.length, 5);
-
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      { ...baseRun, id: "run_cli_approval", created_by_key_id: "key_bot_2", status: "needs_approval" },
-      "needs_approval"
-    ),
-    true
-  );
-  assert.equal(queued.length, 6);
-  assert.equal(db.notificationDeliveries.get(queued[5].delivery_id).channel_kind, "web_push");
-  assert.equal(db.notificationDeliveries.get(queued[5].delivery_id).trigger_event, "needs_approval");
-
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      { ...baseRun, id: "run_cli_failed", created_by_key_id: "key_bot_2", status: "failed" },
-      "failed"
-    ),
-    true
-  );
-  assert.equal(queued.length, 7);
-  assert.equal(db.notificationDeliveries.get(queued[6].delivery_id).channel_kind, "web_push");
-  assert.equal(db.notificationDeliveries.get(queued[6].delivery_id).trigger_event, "failed");
-
-  // depth >= 1 (even admin or client with failed/needs_approval) MUST remain silent on Web Push & never hit node_default
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      { ...baseRun, id: "run_depth1_admin", depth: 1, created_by_key_id: "key_admin_1", status: "failed" },
-      "failed"
-    ),
-    false
-  );
-  assert.equal(
-    await enqueueRunNotificationIfNeeded(
-      db,
-      env,
-      {
-        ...baseRun,
-        id: "run_depth1_admin_grok",
-        depth: 1,
-        created_by_key_id: "key_admin_1",
-        status: "failed",
-        notify_policy_json: JSON.stringify({ target: "grok" })
-      },
-      "failed"
-    ),
-    true
-  );
-  assert.equal(queued.length, 8);
-  assert.equal(db.notificationDeliveries.get(queued[7].delivery_id).route_mode, "global_legacy");
 });
 
 test("computeAttentionState handles acked, same-ms ULID supersession, empty session, stale, and open", () => {
   const nowMs = Date.parse("2026-11-18T12:00:00.000Z");
 
-  // Non-interaction -> null
   assert.equal(
     computeAttentionState(
       {
@@ -920,7 +742,6 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
     null
   );
 
-  // acked beats superseded
   assert.equal(
     computeAttentionState(
       {
@@ -946,7 +767,6 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
     "acked"
   );
 
-  // Same-millisecond tie-break using monotonic ULID id
   assert.equal(
     computeAttentionState(
       {
@@ -972,7 +792,6 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
     "superseded"
   );
 
-  // Empty native_session_id is never auto-superseded
   assert.equal(
     computeAttentionState(
       {
@@ -998,7 +817,6 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
     "open"
   );
 
-  // Stale (> 24h) vs Open (<= 24h)
   assert.equal(
     computeAttentionState(
       {
@@ -1015,6 +833,7 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
     ),
     "stale"
   );
+
   assert.equal(
     computeAttentionState(
       {
@@ -1034,15 +853,11 @@ test("computeAttentionState handles acked, same-ms ULID supersession, empty sess
 });
 
 test("computeAggregateNotifyStatus preserves Run schema compatibility and attaches deliveries_summary", async () => {
+  assert.equal(computeAggregateNotifyStatus("native_event", []).notifyStatus, "skipped");
+  assert.equal(computeAggregateNotifyStatus("native_event", []).notifyError, "NO_MATCHING_CHANNELS");
   assert.equal(
-    computeAggregateNotifyStatus("native_event", [], { nodeDefaultNotifyKeyId: null }).notifyStatus,
-    "skipped"
-  );
-  assert.equal(
-    computeAggregateNotifyStatus("native_event", [], {
-      nodeDefaultNotifyKeyId: "key_1",
-      nodeDefaultNotifyValid: false
-    }).notifyStatus,
+    computeAggregateNotifyStatus("native_event", [{ status: "failed", error_code: "CHANNEL_UNBOUND_OR_REVOKED" }])
+      .notifyStatus,
     "failed"
   );
   assert.equal(
@@ -1063,56 +878,22 @@ test("computeAggregateNotifyStatus preserves Run schema compatibility and attach
   assert.equal(mixedRun.notifyStatus, "sent");
   assert.deepEqual(mixedRun.deliveriesSummary, { total: 2, sent: 1, queued: 0, failed: 1 });
 
-  const db = createControlPlaneMockDb({
-    runs: [
-      {
-        id: "run_sum_1",
-        thread_id: "thr_1",
-        root_run_id: "run_sum_1",
-        parent_run_id: null,
-        depth: 0,
-        max_depth: 1,
-        node_id: "macmini",
-        workdir: "/workspace/demo",
-        agent: "agy",
-        model: "",
-        effort: "",
-        sandbox: 1,
-        timeout_sec: 900,
-        prompt: "hello",
-        status: "done",
-        priority_order: 100,
-        resolved_model: "",
-        resolved_effort: "",
-        native_session_id: null,
-        remote_control_url: "",
-        summary: "ok",
-        output_md: "ok",
-        output_bytes: 2,
-        error_code: "",
-        error_message: "",
-        notify_status: "sent",
-        lease_expires_at: null,
-        started_at: null,
-        finished_at: null,
-        duration_ms: 10,
-        created_at: "2026-11-18T00:00:00.000Z",
-        updated_at: "2026-11-18T00:00:00.000Z"
-      }
-    ]
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini" }],
+    runs: [{ id: "run_sum_1", notify_status: "sent" }]
   });
-  db.notificationDeliveries.set("dlv_1", {
-    id: "dlv_1",
-    source_kind: "run",
-    source_id: "run_sum_1",
-    status: "sent"
-  });
-  db.notificationDeliveries.set("dlv_2", {
-    id: "dlv_2",
-    source_kind: "run",
-    source_id: "run_sum_1",
-    status: "failed"
-  });
+  const now = "2026-11-18T00:00:00.000Z";
+  db.sqlite
+    .prepare(
+      `INSERT INTO notification_deliveries (
+         id, source_kind, source_id, trigger_event, node_id,
+         channel_kind, channel_id, channel_label, target_host, route_mode,
+         status, attempts, http_status, error_code, error_message, sent_at, created_at, updated_at
+       ) VALUES
+         ('dlv_1', 'run', 'run_sum_1', 'done', 'macmini', 'bot_webhook', 'key_1', 'b1', 'hooks.x.ai', 'rule', 'sent', 1, 200, '', '', ?1, ?1, ?1),
+         ('dlv_2', 'run', 'run_sum_1', 'done', 'macmini', 'web_push', 'wps_1', 'p1', 'fcm.googleapis.com', 'web_push', 'failed', 1, 500, 'PUSH_UPSTREAM_TIMEOUT', '', NULL, ?1, ?1)`
+    )
+    .run(now);
 
   const adminPrincipal = {
     kind: "api_key",
@@ -1129,21 +910,9 @@ test("computeAggregateNotifyStatus preserves Run schema compatibility and attach
   assert.deepEqual(listed[0].deliveries_summary, { total: 2, sent: 1, queued: 0, failed: 1 });
 });
 
-test("listNodes exposes default_notify metadata only for admin principals", async () => {
-  const db = createControlPlaneMockDb({
-    nodes: [
-      { id: "macmini", default_notify_key_id: "key_bot_1" },
-      { id: "mbp", default_notify_key_id: null }
-    ],
-    keys: [
-      {
-        id: "key_bot_1",
-        name: "bot-1",
-        scope: "client",
-        notify_webhook_ciphertext: "v1:iv:ct",
-        notify_webhook_host: "hooks.x.ai"
-      }
-    ]
+test("listNodes never exposes retired default_notify_* metadata for admin or client principals", async () => {
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini" }, { id: "mbp" }]
   });
 
   const adminNodes = await listNodes(db, {
@@ -1156,10 +925,9 @@ test("listNodes exposes default_notify metadata only for admin principals", asyn
     maxDepthLimit: 2
   });
   const macAdmin = adminNodes.find((n) => n.id === "macmini");
-  assert.equal(macAdmin.default_notify_key_id, "key_bot_1");
-  assert.equal(macAdmin.default_notify_key_name, "bot-1");
-  assert.equal(macAdmin.default_notify_webhook_host, "hooks.x.ai");
-  assert.equal(macAdmin.default_notify_valid, true);
+  assert.equal("default_notify_key_id" in macAdmin, false);
+  assert.equal("default_notify_events" in macAdmin, false);
+  assert.equal("default_notify_valid" in macAdmin, false);
 
   const clientNodes = await listNodes(db, {
     kind: "api_key",
@@ -1171,10 +939,8 @@ test("listNodes exposes default_notify metadata only for admin principals", asyn
     maxDepthLimit: 1
   });
   const macClient = clientNodes.find((n) => n.id === "macmini");
-  assert.equal(macClient.default_notify_key_id, undefined);
-  assert.equal(macClient.default_notify_key_name, undefined);
-  assert.equal(macClient.default_notify_webhook_host, undefined);
-  assert.equal(macClient.default_notify_valid, undefined);
+  assert.equal("default_notify_key_id" in macClient, false);
+  assert.equal("default_notify_events" in macClient, false);
 });
 
 test("createNativeEvent progress routes to native_progress push and supersedes prior interaction_needed", async () => {
@@ -1186,8 +952,8 @@ test("createNativeEvent progress routes to native_progress push and supersedes p
       }
     }
   };
-  const db = createControlPlaneMockDb({
-    nodes: [{ id: "macmini", default_notify_key_id: null }],
+  const db = createControlPlaneDb({
+    nodes: [{ id: "macmini" }],
     webPushSubscriptions: [
       {
         id: "wps_01PROG",
@@ -1230,21 +996,12 @@ test("createNativeEvent progress routes to native_progress push and supersedes p
   assert.equal(prog.event.notify_status, "queued");
   assert.equal(queued.length, 1);
 
-  const firstRow = db.nativeEvents.get(first.event.id);
-  const progRow = db.nativeEvents.get(prog.event.id);
-  assert.equal(
-    computeAttentionState(firstRow, [firstRow, progRow]),
-    "superseded"
-  );
-  assert.deepEqual(
-    computeAggregateNotifyStatus("native_event", [], {
-      nodeDefaultNotifyKeyId: "key_1",
-      nodeDefaultNotifyValid: true
-    }),
-    {
-      notifyStatus: "skipped",
-      notifyError: "NO_MATCHING_CHANNELS",
-      deliveriesSummary: { total: 0, sent: 0, queued: 0, failed: 0 }
-    }
-  );
+  const firstRow = db.sqlite.prepare("SELECT * FROM native_events WHERE id = ?1").get(first.event.id);
+  const progRow = db.sqlite.prepare("SELECT * FROM native_events WHERE id = ?1").get(prog.event.id);
+  assert.equal(computeAttentionState(firstRow, [firstRow, progRow]), "superseded");
+  assert.deepEqual(computeAggregateNotifyStatus("native_event", []), {
+    notifyStatus: "skipped",
+    notifyError: "NO_MATCHING_CHANNELS",
+    deliveriesSummary: { total: 0, sent: 0, queued: 0, failed: 0 }
+  });
 });

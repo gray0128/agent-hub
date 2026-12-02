@@ -3,25 +3,31 @@ import {
   countOpenBoardQuestions,
   getBoardTopicById,
   listMissedTopicStreamFrames
-} from "./board";
+} from "./domains/board/repo";
+import { countOpenNativeInteractions, listNativeEvents } from "./domains/native-activity/repo";
 import {
-  appendRunEvents,
-  applyRunStateFrame,
-  countOpenNativeInteractions,
-  enqueueRunNotificationIfNeeded,
-  getDeliveriesSummaryMap,
   getNodeById,
-  hydrateRunRecord,
-  listNativeEvents,
   listNodes,
-  listRuns,
-  listThreads,
-  renewNodePingLeases,
-  type RunRow,
   sanitizeNodeForScope,
   setNodeOffline,
   upsertNodeHello
-} from "./db";
+} from "./domains/nodes/repo";
+import { parseNodeWsFrame } from "./domains/nodes/schema";
+import {
+  enqueueRunNotificationIfNeeded,
+  getDeliveriesSummaryMap
+} from "./domains/notifications/repo";
+import {
+  appendRunEvents,
+  applyRunStateFrame,
+  hydrateRunRecord,
+  listRuns,
+  renewNodePingLeases
+} from "./domains/runs/repo";
+import { listThreads } from "./domains/threads/repo";
+import { redactJsonValue } from "./redact";
+import type { RunRow } from "./shared/db-helpers";
+import { nowIso } from "./shared/ids";
 import {
   type ApiScope,
   type AuthPrincipal,
@@ -32,11 +38,9 @@ import {
   type NativeEventRecord,
   type NodeRecord,
   type NotificationDeliveryRecord,
-  type RunRecord
+  type RunRecord,
+  type StreamSnapshotFrame
 } from "./types";
-import { redactJsonValue } from "./redact";
-import { nowIso } from "./ulid";
-import { parseNodeWsFrame } from "./validation";
 
 interface NodeWsAttachment {
   role: "node";
@@ -70,7 +74,7 @@ export async function buildStreamSnapshotPayload(
   principal: AuthPrincipal,
   runId: string | null,
   topicId: string | null = null
-): Promise<Record<string, unknown>> {
+): Promise<StreamSnapshotFrame> {
   if (topicId) {
     const topic = await getBoardTopicById(db, principal, topicId);
     return {
@@ -489,16 +493,26 @@ export class NodeHub extends DurableObject<Env> {
     }
 
     if (request.method === "POST" && url.pathname === "/internal/revoke-key") {
-      const body = (await request.json()) as { key_id: string; bound_node_id: string | null };
-      const sockets = this.ctx.getWebSockets(`key:${body.key_id}`);
+      const body = (await request.json()) as {
+        key_id: string;
+        bound_node_id: string | null;
+        stream_only?: boolean;
+        reason?: string;
+      };
+      const sockets = this.ctx.getWebSockets(`key:${body.key_id}`).filter((ws) => {
+        if (!body.stream_only) return true;
+        const att = ws.deserializeAttachment() as WsAttachment | null;
+        return att?.role === "stream";
+      });
+      const closeReason = body.reason || "API key revoked";
       for (const ws of sockets) {
         try {
-          ws.close(4001, "API key revoked");
+          ws.close(4001, closeReason);
         } catch {
           // ignore
         }
       }
-      if (body.bound_node_id) {
+      if (!body.stream_only && body.bound_node_id) {
         const remaining = this.ctx
           .getWebSockets(`node:${body.bound_node_id}`)
           .filter((ws) => (ws.deserializeAttachment() as NodeWsAttachment | null)?.keyId !== body.key_id);
@@ -514,7 +528,11 @@ export class NodeHub extends DurableObject<Env> {
 
     if (request.method === "GET" && url.pathname === "/internal/wait-run") {
       const runId = url.searchParams.get("run_id");
-      const timeoutMs = Math.min(Math.max(Number(url.searchParams.get("timeout_ms") || "0"), 0), 45000);
+      const rawTimeout = url.searchParams.get("timeout_ms")?.trim() || "0";
+      const parsedTimeout = /^\d+$/.test(rawTimeout) ? Number.parseInt(rawTimeout, 10) : 0;
+      const timeoutMs = Number.isSafeInteger(parsedTimeout)
+        ? Math.min(Math.max(parsedTimeout, 0), 45000)
+        : 0;
       if (!runId) {
         return new Response("Missing run_id", { status: 400 });
       }
@@ -596,7 +614,14 @@ export class NodeHub extends DurableObject<Env> {
       }
 
       case "node.ping": {
-        await renewNodePingLeases(this.env.DB, att.nodeId, frame.active_run_ids, this.getLeaseTtl());
+        const leaseOwner = att.connNonce ? `${att.nodeId}:${att.connNonce}` : "";
+        await renewNodePingLeases(
+          this.env.DB,
+          att.nodeId,
+          leaseOwner,
+          frame.active_run_ids,
+          this.getLeaseTtl()
+        );
         break;
       }
 

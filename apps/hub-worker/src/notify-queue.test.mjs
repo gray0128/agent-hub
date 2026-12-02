@@ -38,7 +38,7 @@ registerHooks({
   }
 });
 
-const { processNotifyBatch } = await import("./notify-queue.ts");
+const { processNotifyBatch } = await import("./domains/notifications/queue.ts");
 const { encryptJsonSecret, encryptWebhookConfig, decryptWebhookConfig, toBase64Url } = await import(
   "./webhook-crypto.ts"
 );
@@ -57,7 +57,14 @@ function createMockDb(
   const keys = new Map(
     initialKeys.map((k) => [
       k.id,
-      { scope: "client", allowed_nodes_json: "[]", revoked_at: null, notify_webhook_ciphertext: "", ...k }
+      {
+        scope: "client",
+        bound_node_id: null,
+        allowed_nodes_json: "[]",
+        revoked_at: null,
+        notify_webhook_ciphertext: "",
+        ...k
+      }
     ])
   );
   const nodes = new Map(initialNodes.map((n) => [n.id, { default_notify_key_id: null, ...n }]));
@@ -98,6 +105,9 @@ function createMockDb(
           if (sql.includes("FROM notification_deliveries WHERE id = ?1")) {
             return deliveries.get(args[0]) ?? null;
           }
+          if (sql.includes("FROM api_keys") && sql.includes("WHERE id = ?1")) {
+            return keys.get(args[0]) ?? null;
+          }
           if (sql.includes("FROM web_push_subscriptions") && sql.includes("WHERE id = ?1")) {
             return webPush.get(args[0]) ?? null;
           }
@@ -115,6 +125,7 @@ function createMockDb(
               node_default_key_id: n ? n.default_notify_key_id ?? null : null,
               node_key_scope: nk ? nk.scope ?? null : null,
               node_key_revoked_at: nk ? nk.revoked_at ?? null : null,
+              node_key_bound_node_id: nk ? nk.bound_node_id ?? null : null,
               node_key_allowed_nodes_json: nk ? nk.allowed_nodes_json ?? "[]" : null,
               node_key_webhook_ciphertext: nk ? nk.notify_webhook_ciphertext ?? "" : null
             };
@@ -137,6 +148,7 @@ function createMockDb(
               node_default_key_id: n ? n.default_notify_key_id ?? null : null,
               node_key_scope: nk ? nk.scope ?? null : null,
               node_key_revoked_at: nk ? nk.revoked_at ?? null : null,
+              node_key_bound_node_id: nk ? nk.bound_node_id ?? null : null,
               node_key_allowed_nodes_json: nk ? nk.allowed_nodes_json ?? "[]" : null,
               node_key_webhook_ciphertext: nk ? nk.notify_webhook_ciphertext ?? "" : null
             };
@@ -230,9 +242,11 @@ function createMockDb(
         },
         async run() {
           if (sql.includes("UPDATE notification_deliveries")) {
+            const requireQueued = sql.includes("AND status = 'queued'");
+            let changed = 0;
             if (sql.includes("SET status = 'sent'")) {
               const d = deliveries.get(args[3]);
-              if (d) {
+              if (d && (!requireQueued || d.status === "queued")) {
                 d.status = "sent";
                 d.attempts = args[0];
                 d.http_status = args[1];
@@ -240,28 +254,31 @@ function createMockDb(
                 d.error_message = "";
                 d.sent_at = args[2];
                 d.updated_at = args[2];
+                changed = 1;
               }
             } else if (sql.includes("SET status = 'failed'")) {
               const d = deliveries.get(args[5]);
-              if (d) {
+              if (d && (!requireQueued || d.status === "queued")) {
                 d.status = "failed";
                 d.attempts = args[0];
                 d.http_status = args[1];
                 d.error_code = args[2];
                 d.error_message = args[3];
                 d.updated_at = args[4];
+                changed = 1;
               }
             } else if (sql.includes("SET status = 'skipped'")) {
               const d = deliveries.get(args[3]);
-              if (d) {
+              if (d && (!requireQueued || d.status === "queued")) {
                 d.status = "skipped";
                 d.error_code = args[0];
                 d.error_message = args[1];
                 d.updated_at = args[2];
+                changed = 1;
               }
             } else {
               const d = deliveries.get(args[4]);
-              if (d) {
+              if (d && (!requireQueued || d.status === "queued")) {
                 d.attempts = args[0];
                 d.http_status = args[1];
                 if (sql.includes("'WEBHOOK_DELIVERY_FAILED'")) {
@@ -273,9 +290,10 @@ function createMockDb(
                   d.error_message = args[2];
                   d.updated_at = args[3];
                 }
+                changed = 1;
               }
             }
-            return { success: true, meta: { changes: 1 } };
+            return { success: true, meta: { changes: changed } };
           }
           if (sql.includes("UPDATE web_push_subscriptions")) {
             if (sql.includes("SET failure_count = 0")) {
@@ -361,6 +379,28 @@ function createMockDb(
   };
 }
 
+function makeDeliveryRow(overrides) {
+  return {
+    source_kind: "run",
+    trigger_event: "done",
+    node_id: "macmini",
+    channel_kind: "bot_webhook",
+    channel_id: "key_default",
+    channel_label: "bot",
+    target_host: "127.0.0.1",
+    route_mode: "key",
+    status: "queued",
+    attempts: 0,
+    http_status: null,
+    error_code: "",
+    error_message: "",
+    sent_at: null,
+    created_at: "2026-11-18T08:00:00.000Z",
+    updated_at: "2026-11-18T08:00:00.000Z",
+    ...overrides
+  };
+}
+
 test("processNotifyBatch retries HTTP 500 across attempts 1..4 and marks notify_status='failed' at attempt 5", async (t) => {
   let hits = 0;
   let lastAuthHeader = "";
@@ -374,28 +414,55 @@ test("processNotifyBatch retries HTTP 500 across attempts 1..4 and marks notify_
   t.after(() => server.close());
 
   const port = server.address().port;
-  const mockDb = createMockDb({
-    id: "run_01RETRY",
-    thread_id: "thr_01RETRY",
-    root_run_id: "run_01RETRY",
-    node_id: "macmini",
-    workdir: "/tmp/demo",
-    agent: "agy",
-    status: "done",
-    resolved_model: "carbon",
-    resolved_effort: "high",
-    native_session_id: "sess_1",
-    duration_ms: 120,
-    remote_control_url: "",
-    summary: "ok",
-    output_bytes: 2,
-    notify_status: "queued"
+  const secret = "retry-test-encryption-secret-key!";
+  const encRetry = await encryptWebhookConfig(secret, {
+    url: `http://127.0.0.1:${port}/hook`,
+    key: "whsec_test_123"
   });
+  const mockDb = createMockDb(
+    {
+      id: "run_01RETRY",
+      thread_id: "thr_01RETRY",
+      root_run_id: "run_01RETRY",
+      node_id: "macmini",
+      workdir: "/tmp/demo",
+      agent: "agy",
+      status: "done",
+      resolved_model: "carbon",
+      resolved_effort: "high",
+      native_session_id: "sess_1",
+      duration_ms: 120,
+      remote_control_url: "",
+      summary: "ok",
+      output_bytes: 2,
+      created_by_key_id: "key_retry_bot",
+      notify_policy_json: JSON.stringify({ target: "webhook" }),
+      notify_status: "queued"
+    },
+    [
+      {
+        id: "key_retry_bot",
+        scope: "client",
+        revoked_at: null,
+        notify_webhook_ciphertext: encRetry.ciphertext
+      }
+    ],
+    [],
+    [],
+    [
+      makeDeliveryRow({
+        id: "dlv_01RETRY",
+        source_id: "run_01RETRY",
+        channel_kind: "bot_webhook",
+        channel_id: "key_retry_bot",
+        route_mode: "key"
+      })
+    ]
+  );
 
   const env = {
     DB: mockDb,
-    WEBHOOK_URL: `http://127.0.0.1:${port}/hook`,
-    WEBHOOK_KEY: "whsec_test_123",
+    WEBHOOK_ENCRYPTION_KEY: secret,
     HUB_PUBLIC_URL: "https://ahub.bobocai.win"
   };
 
@@ -407,11 +474,7 @@ test("processNotifyBatch retries HTTP 500 across attempts 1..4 and marks notify_
         messages: [
           {
             attempts: attempt,
-            body: {
-              run_id: "run_01RETRY",
-              event: "done",
-              target: "webhook"
-            },
+            body: { kind: "delivery", delivery_id: "dlv_01RETRY" },
             ack() {
               acked = true;
             },
@@ -435,11 +498,7 @@ test("processNotifyBatch retries HTTP 500 across attempts 1..4 and marks notify_
       messages: [
         {
           attempts: 5,
-          body: {
-            run_id: "run_01RETRY",
-            event: "done",
-            target: "webhook"
-          },
+          body: { kind: "delivery", delivery_id: "dlv_01RETRY" },
           ack() {
             finalAcked = true;
           },
@@ -456,6 +515,7 @@ test("processNotifyBatch retries HTTP 500 across attempts 1..4 and marks notify_
   assert.equal(lastAuthHeader, "Bearer whsec_test_123");
   assert.equal(finalAcked, true, "attempt 5 must ack cleanly for DLQ state");
   assert.equal(finalRetried, false);
+  assert.equal(mockDb.deliveries.get("dlv_01RETRY").status, "failed");
   assert.equal(mockDb.runs.get("run_01RETRY").notify_status, "failed");
 });
 
@@ -478,24 +538,52 @@ test("processNotifyBatch marks notify_status='sent' on HTTP 200 and acks once", 
   t.after(() => server.close());
 
   const port = server.address().port;
-  const mockDb = createMockDb({
-    id: "run_01SENT",
-    thread_id: "thr_01SENT",
-    root_run_id: "run_01SENT",
-    node_id: "mbp",
-    workdir: "/tmp/demo",
-    agent: "pi",
-    status: "done",
-    resolved_model: "gpt-5",
-    resolved_effort: "medium",
-    native_session_id: "sess_2",
-    prompt: "Check repo using token ahub_cli_leak123456 and password=secret_pw",
-    duration_ms: 85,
-    remote_control_url: "",
-    summary: "done",
-    output_bytes: 42,
-    notify_status: "queued"
+  const secret = "sent-test-encryption-secret-key!!";
+  const encSent = await encryptWebhookConfig(secret, {
+    url: `http://127.0.0.1:${port}/grok`
   });
+  const mockDb = createMockDb(
+    {
+      id: "run_01SENT",
+      thread_id: "thr_01SENT",
+      root_run_id: "run_01SENT",
+      node_id: "mbp",
+      workdir: "/tmp/demo",
+      agent: "pi",
+      status: "done",
+      resolved_model: "gpt-5",
+      resolved_effort: "medium",
+      native_session_id: "sess_2",
+      prompt: "Check repo using token ahub_cli_leak123456 and password=secret_pw",
+      duration_ms: 85,
+      remote_control_url: "",
+      summary: "done",
+      output_bytes: 42,
+      created_by_key_id: "key_sent_bot",
+      notify_policy_json: JSON.stringify({ target: "grok" }),
+      notify_status: "queued"
+    },
+    [
+      {
+        id: "key_sent_bot",
+        scope: "client",
+        revoked_at: null,
+        notify_webhook_ciphertext: encSent.ciphertext
+      }
+    ],
+    [],
+    [],
+    [
+      makeDeliveryRow({
+        id: "dlv_01SENT",
+        source_id: "run_01SENT",
+        node_id: "mbp",
+        channel_kind: "bot_webhook",
+        channel_id: "key_sent_bot",
+        route_mode: "key"
+      })
+    ]
+  );
 
   let acked = false;
   await processNotifyBatch(
@@ -503,7 +591,7 @@ test("processNotifyBatch marks notify_status='sent' on HTTP 200 and acks once", 
       messages: [
         {
           attempts: 1,
-          body: { run_id: "run_01SENT", event: "done", target: "grok" },
+          body: { kind: "delivery", delivery_id: "dlv_01SENT" },
           ack() {
             acked = true;
           },
@@ -515,13 +603,14 @@ test("processNotifyBatch marks notify_status='sent' on HTTP 200 and acks once", 
     },
     {
       DB: mockDb,
-      GROK_WEBHOOK_URL: `http://127.0.0.1:${port}/grok`,
+      WEBHOOK_ENCRYPTION_KEY: secret,
       HUB_PUBLIC_URL: "https://ahub.bobocai.win"
     }
   );
 
   assert.equal(hits, 1);
   assert.equal(acked, true);
+  assert.equal(mockDb.deliveries.get("dlv_01SENT").status, "sent");
   assert.equal(mockDb.runs.get("run_01SENT").notify_status, "sent");
   assert.equal(receivedPayload.fetch_full_cmd, "ahub result run_01SENT --full --json");
   assert.equal(receivedPayload.prompt_truncated, false);
@@ -536,7 +625,7 @@ test("encryptWebhookConfig roundtrips URL/key and rejects non-local plain http",
     key: "secret_alpha"
   });
   assert.equal(enc.host, "hooks.example.com");
-  assert.ok(enc.ciphertext.startsWith("v1:"));
+  assert.ok(enc.ciphertext.startsWith("v2:"));
   assert.equal(enc.ciphertext.includes("secret_alpha"), false);
   assert.equal(enc.ciphertext.includes("hooks.example.com"), false);
 
@@ -627,6 +716,12 @@ test("processNotifyBatch isolates per-key bot webhooks without cross-talk", asyn
     [
       { id: "key_botA", revoked_at: null, notify_webhook_ciphertext: encA.ciphertext },
       { id: "key_botB", revoked_at: null, notify_webhook_ciphertext: encB.ciphertext }
+    ],
+    [],
+    [],
+    [
+      makeDeliveryRow({ id: "dlv_01BOTA", source_id: "run_01BOTA", node_id: "macmini", channel_id: "key_botA", route_mode: "key" }),
+      makeDeliveryRow({ id: "dlv_01BOTB", source_id: "run_01BOTB", node_id: "mbp", channel_id: "key_botB", route_mode: "key" })
     ]
   );
 
@@ -636,13 +731,13 @@ test("processNotifyBatch isolates per-key bot webhooks without cross-talk", asyn
       messages: [
         {
           attempts: 1,
-          body: { run_id: "run_01BOTA", event: "done", target: "grok" },
+          body: { kind: "delivery", delivery_id: "dlv_01BOTA" },
           ack: () => acked.push("run_01BOTA"),
           retry: () => assert.fail("unexpected retry A")
         },
         {
           attempts: 1,
-          body: { run_id: "run_01BOTB", event: "done", target: "grok" },
+          body: { kind: "delivery", delivery_id: "dlv_01BOTB" },
           ack: () => acked.push("run_01BOTB"),
           retry: () => assert.fail("unexpected retry B")
         }
@@ -734,6 +829,12 @@ test("processNotifyBatch fails closed when issuing key is revoked or decryption 
         revoked_at: null,
         notify_webhook_ciphertext: encValid.ciphertext
       }
+    ],
+    [],
+    [],
+    [
+      makeDeliveryRow({ id: "dlv_01REVOKED", source_id: "run_01REVOKED", node_id: "macmini", channel_id: "key_revoked", route_mode: "key" }),
+      makeDeliveryRow({ id: "dlv_01BADKEY", source_id: "run_01BADKEY", node_id: "mbp", channel_id: "key_bad_cipher", route_mode: "key" })
     ]
   );
 
@@ -743,13 +844,13 @@ test("processNotifyBatch fails closed when issuing key is revoked or decryption 
       messages: [
         {
           attempts: 1,
-          body: { run_id: "run_01REVOKED", event: "done", target: "grok" },
+          body: { kind: "delivery", delivery_id: "dlv_01REVOKED" },
           ack: () => acked.push("run_01REVOKED"),
           retry: () => assert.fail("revoked key should fail closed immediately")
         },
         {
           attempts: 1,
-          body: { run_id: "run_01BADKEY", event: "done", target: "grok" },
+          body: { kind: "delivery", delivery_id: "dlv_01BADKEY" },
           ack: () => acked.push("run_01BADKEY"),
           retry: () => assert.fail("decrypt error should fail closed immediately")
         }
@@ -848,6 +949,26 @@ test("processNotifyBatch delivers ahub_native_event via node-bound Bot webhook w
         notify_status: "queued",
         created_at: "2026-11-17T12:01:00.000Z"
       }
+    ],
+    [
+      makeDeliveryRow({
+        id: "dlv_evt_01VALID",
+        source_kind: "native_event",
+        source_id: "evt_01VALID",
+        trigger_event: "interaction_needed",
+        node_id: "macmini",
+        channel_id: "key_node_bot",
+        route_mode: "rule"
+      }),
+      makeDeliveryRow({
+        id: "dlv_evt_02UNBOUND",
+        source_kind: "native_event",
+        source_id: "evt_02UNBOUND",
+        trigger_event: "turn_summary",
+        node_id: "mbp",
+        channel_id: "key_node_bot",
+        route_mode: "rule"
+      })
     ]
   );
 
@@ -857,13 +978,13 @@ test("processNotifyBatch delivers ahub_native_event via node-bound Bot webhook w
       messages: [
         {
           attempts: 1,
-          body: { kind: "native_event", native_event_id: "evt_01VALID", node_id: "macmini", attempt: 1 },
+          body: { kind: "delivery", delivery_id: "dlv_evt_01VALID" },
           ack: () => acked.push("evt_01VALID"),
           retry: () => assert.fail("unexpected retry for valid native event")
         },
         {
           attempts: 1,
-          body: { kind: "native_event", native_event_id: "evt_02UNBOUND", node_id: "mbp", attempt: 1 },
+          body: { kind: "delivery", delivery_id: "dlv_evt_02UNBOUND" },
           ack: () => acked.push("evt_02UNBOUND"),
           retry: () => assert.fail("unbound node channel must fail closed immediately")
         }
@@ -890,7 +1011,7 @@ test("processNotifyBatch delivers ahub_native_event via node-bound Bot webhook w
   assert.equal(mockDb.nativeEvents.get("evt_02UNBOUND").notify_status, "failed");
 });
 
-test("processNotifyBatch routes admin-key runs via node_default when bound or global_legacy when unbound", async (t) => {
+test("processNotifyBatch delivers Track 2 rule runs and fails closed on retired node_default and global_legacy deliveries", async (t) => {
   const botHits = [];
   const globalHits = [];
   const makeServer = (sink) =>
@@ -941,8 +1062,27 @@ test("processNotifyBatch routes admin-key runs via node_default when bound or gl
 
   const mockDb = createMockDb(
     [
-      { ...baseRun, id: "run_adm_bound", root_run_id: "run_adm_bound", node_id: "macmini" },
-      { ...baseRun, id: "run_adm_unbound", root_run_id: "run_adm_unbound", node_id: "mbp" }
+      {
+        ...baseRun,
+        id: "run_adm_rule",
+        root_run_id: "run_adm_rule",
+        node_id: "macmini",
+        notify_policy_json: JSON.stringify({ target: "none" })
+      },
+      {
+        ...baseRun,
+        id: "run_adm_retired_ndef",
+        root_run_id: "run_adm_retired_ndef",
+        node_id: "macmini",
+        notify_policy_json: JSON.stringify({ target: "grok" })
+      },
+      {
+        ...baseRun,
+        id: "run_adm_retired_legacy",
+        root_run_id: "run_adm_retired_legacy",
+        node_id: "mbp",
+        notify_policy_json: JSON.stringify({ target: "grok" })
+      }
     ],
     [
       {
@@ -959,9 +1099,33 @@ test("processNotifyBatch routes admin-key runs via node_default when bound or gl
         notify_webhook_ciphertext: encNodeBot.ciphertext
       }
     ],
+    [{ id: "macmini" }, { id: "mbp" }],
+    [],
     [
-      { id: "macmini", default_notify_key_id: "key_node_bot" },
-      { id: "mbp", default_notify_key_id: null }
+      makeDeliveryRow({
+        id: "dlv_adm_rule",
+        source_id: "run_adm_rule",
+        node_id: "macmini",
+        channel_kind: "bot_webhook",
+        channel_id: "key_node_bot",
+        route_mode: "rule"
+      }),
+      makeDeliveryRow({
+        id: "dlv_adm_retired_ndef",
+        source_id: "run_adm_retired_ndef",
+        node_id: "macmini",
+        channel_kind: "bot_webhook",
+        channel_id: "key_node_bot",
+        route_mode: "node_default"
+      }),
+      makeDeliveryRow({
+        id: "dlv_adm_retired_legacy",
+        source_id: "run_adm_retired_legacy",
+        node_id: "mbp",
+        channel_kind: "legacy_webhook",
+        channel_id: "global_legacy",
+        route_mode: "global_legacy"
+      })
     ]
   );
 
@@ -971,15 +1135,21 @@ test("processNotifyBatch routes admin-key runs via node_default when bound or gl
       messages: [
         {
           attempts: 1,
-          body: { run_id: "run_adm_bound", event: "done", target: "grok", route_mode: "node_default" },
-          ack: () => acked.push("run_adm_bound"),
-          retry: () => assert.fail("unexpected retry for admin bound run")
+          body: { kind: "delivery", delivery_id: "dlv_adm_rule" },
+          ack: () => acked.push("run_adm_rule"),
+          retry: () => assert.fail("unexpected retry for Track 2 rule run")
         },
         {
           attempts: 1,
-          body: { run_id: "run_adm_unbound", event: "done", target: "grok", route_mode: "global_legacy" },
-          ack: () => acked.push("run_adm_unbound"),
-          retry: () => assert.fail("unexpected retry for admin unbound run")
+          body: { kind: "delivery", delivery_id: "dlv_adm_retired_ndef" },
+          ack: () => acked.push("run_adm_retired_ndef"),
+          retry: () => assert.fail("retired node_default must fail closed without retry")
+        },
+        {
+          attempts: 1,
+          body: { kind: "delivery", delivery_id: "dlv_adm_retired_legacy" },
+          ack: () => acked.push("run_adm_retired_legacy"),
+          retry: () => assert.fail("retired global_legacy must fail closed without retry")
         }
       ]
     },
@@ -992,15 +1162,18 @@ test("processNotifyBatch routes admin-key runs via node_default when bound or gl
     }
   );
 
-  assert.deepEqual(acked, ["run_adm_bound", "run_adm_unbound"]);
+  assert.deepEqual(acked, ["run_adm_rule", "run_adm_retired_ndef", "run_adm_retired_legacy"]);
   assert.equal(botHits.length, 1);
-  assert.equal(botHits[0].payload.run_id, "run_adm_bound");
+  assert.equal(botHits[0].payload.run_id, "run_adm_rule");
   assert.equal(botHits[0].auth, "Bearer macmini_bot_bearer");
-  assert.equal(globalHits.length, 1);
-  assert.equal(globalHits[0].payload.run_id, "run_adm_unbound");
-  assert.equal(globalHits[0].auth, "Bearer global_grok_bearer");
-  assert.equal(mockDb.runs.get("run_adm_bound").notify_status, "sent");
-  assert.equal(mockDb.runs.get("run_adm_unbound").notify_status, "sent");
+  assert.equal(globalHits.length, 0, "retired global_legacy env var must NEVER be called");
+  assert.equal(mockDb.runs.get("run_adm_rule").notify_status, "sent");
+  assert.equal(mockDb.deliveries.get("dlv_adm_retired_ndef").status, "failed");
+  assert.equal(mockDb.deliveries.get("dlv_adm_retired_ndef").error_code, "CHANNEL_UNBOUND_OR_REVOKED");
+  assert.equal(mockDb.deliveries.get("dlv_adm_retired_legacy").status, "failed");
+  assert.equal(mockDb.deliveries.get("dlv_adm_retired_legacy").error_code, "CHANNEL_UNBOUND_OR_REVOKED");
+  assert.equal(mockDb.runs.get("run_adm_retired_ndef").notify_status, "failed");
+  assert.equal(mockDb.runs.get("run_adm_retired_legacy").notify_status, "failed");
 });
 
 async function makeVapidAndPushFixture(secret, endpointUrl) {
@@ -1108,7 +1281,7 @@ test("per-delivery isolation: 503 retry on Web Push never re-triggers succeeded 
         channel_id: "key_bot_1",
         channel_label: "bot-1",
         target_host: "127.0.0.1",
-        route_mode: "node_default",
+        route_mode: "rule",
         status: "queued",
         attempts: 0,
         http_status: null,
@@ -1736,7 +1909,7 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
         channel_id: "key_bot_1",
         channel_label: "bot-1",
         target_host: "hooks.example.com",
-        route_mode: "node_default",
+        route_mode: "rule",
         status: "queued",
         attempts: 0,
         http_status: null,
@@ -1756,7 +1929,7 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
         channel_id: "key_bot_1",
         channel_label: "bot-1",
         target_host: "hooks.example.com",
-        route_mode: "node_default",
+        route_mode: "rule",
         status: "sent",
         attempts: 1,
         http_status: 200,
@@ -1776,7 +1949,7 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
         channel_id: "key_bot_1",
         channel_label: "bot-1",
         target_host: "hooks.example.com",
-        route_mode: "node_default",
+        route_mode: "rule",
         status: "queued",
         attempts: 0,
         http_status: null,
@@ -1796,7 +1969,7 @@ test("processNotifyBatch skips non-urgent native deliveries on SUPERSEDED_BY_NEW
         channel_id: "key_bot_1",
         channel_label: "bot-1",
         target_host: "hooks.example.com",
-        route_mode: "node_default",
+        route_mode: "rule",
         status: "queued",
         attempts: 0,
         http_status: null,

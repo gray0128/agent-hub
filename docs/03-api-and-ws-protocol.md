@@ -49,13 +49,13 @@
 
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
-| `GET /api/v1/nodes` | `admin`, `client` | 列出所有已注册节点及其在线态、可用 Agent、模型简称及已上报工作区；仅 `admin` Scope 额外返回脱敏默认通知通道状态（`default_notify_key_id`、`default_notify_key_name`、`default_notify_webhook_host`、`default_notify_valid`、`default_notify_events`） | 响应 `nodes[]`（按 `client` Key 的 `bound_node_id` 与 `allowed_nodes_json` 自动过滤可见范围；`client` Scope 一律省略上述 `default_notify_*` 字段） |
-| `PATCH /api/v1/nodes/:id` | `admin` | 修改节点显示名、`status`（如设为 `draining` 停止派发新任务）、`max_concurrency`、节点默认通知通道 `default_notify_key_id` 或默认 Bot 触发事件白名单 `default_notify_events` | 请求体 `{display_name?, status?, max_concurrency?, default_notify_key_id?, default_notify_events?}`；绑定非空 `default_notify_key_id` 时强制校验目标为未吊销、已配置 Webhook 且允许访问该节点的 `client` Key，传 `null` 或 `""` 解绑；`default_notify_events` 接收去重后的 `PushEventFilterKey[]`（全集共 `8` 项，自 `0011` 起默认仅保留 `4` 项受控任务事件 `["run_needs_approval","run_failed","run_done","run_cancelled"]`，3 项原生事件与 `board_question_opened` 默认关闭、按需开启；允许 `[]` 静默默认 Bot） |
-| `POST /api/v1/nodes/:id/native-events` | `node` | 节点上报脱离 `ahub` 运行的本地 Agent 官方 Hook / 扩展 / 阶段里程碑原生事件（`event_kind` 支持 `interaction_needed \| turn_summary \| progress`，`agent` 支持 `agy \| pi \| omp \| codex \| claude \| grok`） | 仅允许 `bound_node_id == :id` 的节点凭证调用；按 `(node_id, event_id)` 幂等去重，入库前二次脱敏；多渠道扇出写入 `notification_deliveries`（`bot_webhook` 按 `nodes.default_notify_key_id` Fail-Closed 校验，节点未绑定时仅跳过 Bot 通道且**不阻断 `web_push`**；若没有任何匹配渠道则保留 `skipped` `NODE_DEFAULT_CHANNEL_UNBOUND` 或 `failed` `DEFAULT_CHANNEL_INVALID_OR_REVOKED`）；当 `!deduplicated` 时经 `NodeHub` DO 向全局 `admin` `/ws/stream` 广播 `native_event.upserted`（含 `open_interaction_count`） |
+| `GET /api/v1/nodes` | `admin`, `client` | 列出所有已注册节点及其在线态、可用 Agent、模型简称及已上报工作区 | 响应 `nodes[]`（按 `client` Key 的 `bound_node_id` 与 `allowed_nodes_json` 自动过滤可见范围；`capabilities.agents` 以动态 Agent 标识符 `^[a-z0-9][a-z0-9_-]{0,31}$` 为键，每项可含可选 `protocol?: "cli" \| "acp"`（默认 `"cli"`）；`0013` 迁移退役节点级默认通知绑定后，`NodeRecord` 不再包含 `default_notify_*` 字段） |
+| `PATCH /api/v1/nodes/:id` | `admin` | 修改节点显示名、`status`（如设为 `draining` 停止派发新任务）或 `max_concurrency` | 请求体 `{display_name?, status?, max_concurrency?}`；节点通知规则已统一迁入 `/api/v1/notify-routes`，传入已退役的 `default_notify_key_id` 或 `default_notify_events` 将在边界校验返回 `400 BAD_REQUEST` |
+| `POST /api/v1/nodes/:id/native-events` | `node` | 节点上报脱离 `ahub` 运行的本地 Agent 官方 Hook / 扩展 / 阶段里程碑原生事件（`event_kind` 支持 `interaction_needed \| turn_summary \| progress`，`agent` 为动态标识符，须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，如 `agy`、`pi`、`omp`、`codex`、`claude`、`grok` 或自定义原生 Hook Agent） | 仅允许 `bound_node_id == :id` 的节点凭证调用；`agent` 边界按 `AGENT_NAME_RE`（`^[a-z0-9][a-z0-9_-]{0,31}$`）校验（不合规返回 `400 BAD_REQUEST`），不要求出现在受控 `capabilities.agents` 白名单中；按 `(node_id, event_id)` 幂等去重，入库前二次脱敏；由统一决策引擎按 `notification_routes`（`route_mode = 'rule'`）与 `web_push_subscriptions`（`route_mode = 'web_push'`）多渠道扇出写入 `notification_deliveries`（若无任何匹配渠道则保留 `skipped` `NO_MATCHING_CHANNELS`；命中已失效渠道则显式记 `failed` `CHANNEL_UNBOUND_OR_REVOKED`）；当 `!deduplicated` 时经 `NodeHub` DO 向全局 `admin` `/ws/stream` 广播 `native_event.upserted`（含 `open_interaction_count`） |
 | `POST /api/v1/nodes/:id/claim` | `node` | 节点认领待执行任务（WS `hub.wake` 后及重连握手后必调） | 请求 `{conn_nonce, busy_workdirs?}`；返回 `claimed_runs[]`（含 `labels` 与 `result_schema`，且为**全系统唯一返回原始未脱敏 `prompt` 的接口**，供节点本地执行；伴随广播至 `/ws/stream` 的 `run.updated` 帧仍须对 `prompt` 脱敏并截断至 `<= 1200` 字符） |
 | `POST /api/v1/runs/:id/heartbeat` | `node` | 为运行中的任务续期 `90s` 租约，并检查是否已被取消 | 请求 `{lease_owner}`；返回 `{ok: true, status, should_abort: boolean, lease_expires_at}` |
 | `POST /api/v1/runs/:id/approval` | `node` | 上报 `needs_approval` 持久检查点（尤其用于子进程退出型的远控审批） | 请求 `{lease_owner, remote_control_url?, native_session_id?, resolved_model?, resolved_effort?, summary?, output_md?, output_bytes?, duration_ms?}`；原子持久化字段、回填 `threads.native_session_id` 并续期租约 |
-| `POST /api/v1/runs/:id/complete` | `node` | 上报任务终态（`done` / `failed` / `cancelled`）与完整输出 | 请求 `{lease_owner, status, native_session_id?, resolved_model?, resolved_effort?, summary, output_md, output_bytes, duration_ms, error_code?, error_message?, result?, result_error?}`；当 `status === "done"` 且任务配置 `result_schema` 时，先对 `result` 递归脱敏并校验 `<= 64 KB` 与 Schema，若缺失、`result_error` 非空或校验失败，则在事务内原子结算 `status = 'failed'`、`error_code = 'RESULT_SCHEMA_MISMATCH'`、`result_json = NULL` 且**完整保留 `output_md` / `output_bytes` / `summary` / `duration_ms`**，仍返回 HTTP `200`；非 `done` 终态绝不改写为 `RESULT_SCHEMA_MISMATCH` |
+| `POST /api/v1/runs/:id/complete` | `node` | 上报任务终态（`done` / `failed` / `cancelled`）与完整输出 | 请求 `{lease_owner, status, native_session_id?, resolved_model?, resolved_effort?, summary, output_md, output_bytes, duration_ms, error_code?, error_message?, result?, result_error?}`；当 `status === "done"` 且任务配置 `result_schema` 时，先对 `result` 递归脱敏并校验 `<= 64 KB` 与 Schema，若缺失、`result_error` 非空或校验失败，则在事务内原子结算 `status = 'failed'`、`error_code = 'RESULT_SCHEMA_MISMATCH'`、`result_json = NULL` 且**完整保留 `output_md` / `output_bytes` / `summary` / `duration_ms`**，仍返回 HTTP `200`；非 `done` 终态绝不改写为 `RESULT_SCHEMA_MISMATCH`；若任务离开 `needs_approval` 或进入终态，同步异步入队 `{ kind: "discord_card_sync", source_kind: "run", source_id }`（见 §4.6） |
 
 ### 2.2 会话线程（Threads）
 
@@ -63,21 +63,21 @@
 | --- | --- | --- | --- |
 | `GET /api/v1/threads` | `admin`, `client` | 分页查询会话列表，支持 `?node_id=&status=active|archived&q=&limit=50&cursor=` | 按 `pinned DESC, sort_order ASC, updated_at DESC` 排序（`client` Key 仅见本人创建且在允许节点内的线程） |
 | `PATCH /api/v1/threads/:id` | `admin`, `client` | 更新会话标题、归档状态或置顶顺序 | 请求 `{title?, status?, pinned?, sort_order?}`（`client` Key 强制校验节点权限与线程归属） |
-| `POST /api/v1/threads/:id/fork` | `admin`, `client` | 将已有会话分叉到新节点或新工作区，建立独立 `Thread` | 请求 `{node_id, workdir, agent?, title?}`；校验源/目标节点权限与线程归属，携带原会话最新一轮摘要作为首条上下文提示 |
+| `POST /api/v1/threads/:id/fork` | `admin`, `client` | 将已有会话分叉到新节点或新工作区，建立独立 `Thread` | 请求 `{node_id, workdir, agent?, title?}`；校验源/目标节点权限与线程归属；生效 `agent`（请求指定或继承源线程）须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 并通过目标节点 `capabilities.agents` 的 Fail-Closed 白名单校验（节点离线时回退读取 D1 最近持久化的 `capabilities.agents`，未声明或禁用返回 `400 BAD_REQUEST`），携带原会话最新一轮摘要作为首条上下文提示 |
 
 ### 2.3 任务执行与 DAG 编排（Runs & Plans）
 
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
-| `POST /api/v1/plans` | `admin`, `client` | 幂等批量提交粗粒度跨机 DAG 执行计划（见 [plan-create.schema.json](schemas/plan-create.schema.json)） | 请求 `{ idempotency_key?, board_topic_id?, actor_profile?, parent_run_id?, nodes: PlanNodeSpec[] }`（`1..20` 节点、总边数 `<= 60`、单节点 `depends_on <= 10`，每节点允许引用计划内 `key` 或既有 `run_...`，可选 `scheduled_at` 或 `in_sec` 二选一，可选节点级 `labels` 与 `result_schema`）；支持 `Idempotency-Key`（命中返回 `200 { ok: true, plan_id, deduplicated: true, runs }`，载荷冲突含 `labels`/`result_schema` 差异返回 `409 IDEMPOTENCY_CONFLICT`）；建图前执行 Kahn 拓扑环检测（成环返回 `400 DEPENDENCY_CYCLE_DETECTED`），并逐项校验 `labels`（`<= 16` 对、禁用 `ahub.*`）、`result_schema`（`<= 16 KB` 受限 Draft 2020-12 子集）、节点存在/`draining`、工作区、`client` 权限、`max_depth = 1`、委派环路、`scheduled_at`（`[now+60s, now+7d]`）及 `board_topic_id` 频道前缀权限；原子入库后返回 `201 { ok: true, plan_id, runs }`，仅对初始状态为 `queued` 的节点下发 `hub.wake` |
-| `POST /api/v1/runs` | `admin`, `client` | 创建单个 `Run`（未传 `thread_id` 时自动新建 `Thread`；存在未完成 `depends_on` 或未来 `scheduled_at` 时初始状态为 `waiting`）。见 [run-create.schema.json](schemas/run-create.schema.json) | 新增可选字段 `depends_on?: string[]`（`<= 10` 条既有 `run_...`）、`scheduled_at?: string`（`[now+60s, now+7d]`）、`board_topic_id?: string`（校验存在与频道前缀权限）、`actor_profile?: string`、`labels?: Record<string, string>`（`<= 16` 项，禁止 `ahub.*` 前缀，落库前脱敏）与 `result_schema?: Record<string, unknown>`（`<= 16 KB` 受限 Draft 2020-12 子集）；均纳入 `Idempotency-Key` 一致性比对（不一致返回 `409 IDEMPOTENCY_CONFLICT`）；支持查询参数 `?wait_ms=0..45000`；若初始状态为 `waiting` 则立即返回 `202` 含 `run` 快照且**不等待 `wait_ms`、不下发 `hub.wake`**；直接入队且在 `wait_ms` 内到达终态或 `needs_approval` 直接返回 `200`，超时仍在跑返回 `202`（绝不超过 `45000ms`） |
+| `POST /api/v1/plans` | `admin`, `client` | 幂等批量提交粗粒度跨机 DAG 执行计划（见 [plan-create.schema.json](schemas/plan-create.schema.json)） | 请求 `{ idempotency_key?, board_topic_id?, actor_profile?, parent_run_id?, nodes: PlanNodeSpec[] }`（`1..20` 节点、总边数 `<= 60`、单节点 `depends_on <= 10`，每节点允许引用计划内 `key` 或既有 `run_...`，可选 `scheduled_at` 或 `in_sec` 二选一，可选节点级 `labels` 与 `result_schema`）；支持 `Idempotency-Key`（命中返回 `200 { ok: true, plan_id, deduplicated: true, runs }`，载荷冲突含 `labels`/`result_schema` 差异返回 `409 IDEMPOTENCY_CONFLICT`）；建图前执行 Kahn 拓扑环检测（成环返回 `400 DEPENDENCY_CYCLE_DETECTED`），并逐项校验动态 `agent`（匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且命中目标节点 `capabilities.agents` 的 Fail-Closed 白名单，离线节点回退 D1 最近持久化能力）、`labels`（`<= 16` 对、禁用 `ahub.*`）、`result_schema`（`<= 16 KB` 受限 Draft 2020-12 子集）、节点存在/`draining`、工作区、`client` 权限、`max_depth = 1`、委派环路、`scheduled_at`（`[now+60s, now+7d]`）及 `board_topic_id` 频道前缀权限；原子入库后返回 `201 { ok: true, plan_id, runs }`，仅对初始状态为 `queued` 的节点下发 `hub.wake` |
+| `POST /api/v1/runs` | `admin`, `client` | 创建单个 `Run`（未传 `thread_id` 时自动新建 `Thread`；存在未完成 `depends_on` 或未来 `scheduled_at` 时初始状态为 `waiting`）。见 [run-create.schema.json](schemas/run-create.schema.json) | `agent` 为动态 Agent 标识符，须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 并对照目标节点 `capabilities.agents` 执行 Fail-Closed 白名单准入（节点离线时回退读取 D1 最近持久化能力；未声明、已禁用或格式非法返回 `400 BAD_REQUEST`）；支持可选字段 `depends_on?: string[]`（`<= 10` 条既有 `run_...`）、`scheduled_at?: string`（`[now+60s, now+7d]`）、`board_topic_id?: string`（校验存在与频道前缀权限）、`actor_profile?: string`、`labels?: Record<string, string>`（`<= 16` 项，禁止 `ahub.*` 前缀，落库前脱敏）与 `result_schema?: Record<string, unknown>`（`<= 16 KB` 受限 Draft 2020-12 子集）；均纳入 `Idempotency-Key` 一致性比对（不一致返回 `409 IDEMPOTENCY_CONFLICT`）；支持查询参数 `?wait_ms=0..45000`；若初始状态为 `waiting` 则立即返回 `202` 含 `run` 快照且**不等待 `wait_ms`、不下发 `hub.wake`**；直接入队且在 `wait_ms` 内到达终态或 `needs_approval` 直接返回 `200`，超时仍在跑返回 `202`（绝不超过 `45000ms`） |
 | `GET /api/v1/runs` | `admin`, `client` | 按条件筛选任务列表，支持 `?node_id=&thread_id=&status=&root_run_id=&plan_id=&board_topic_id=&label=k=v&limit=50` | `status` 支持 8 态（含 `waiting`）；支持可重复查询参数 `label=k=v`（最多 `8` 项、取逻辑 `AND`、按首个 `=` 切分、**允许查询 `ahub.*` 键**，缺少 `=` 或键值格式非法返回 `400 BAD_REQUEST`；底层以 SQLite `json_each` 精确匹配且严格受 `client` Scope 隔离约束）；返回 `runs[]` 摘要列表（不含大体积 `output_md`；`prompt` 统一经凭据脱敏并截断至 `<= 1200` 字符；携带 Slice 2/3 字段与派生 `blocked_reason`，可附带 `deliveries_summary`） |
 | `GET /api/v1/runs/:id` | `admin`, `client` | 查询单条任务详情与输出，支持 `?view=summary|full&tail_bytes=16384` | `view=summary`（默认）按 `tail_bytes` 截断返回 `output_preview` 与 `truncated: true`，同时将 `prompt` 脱敏并截断至 `<= 1200` 字符；`view=full` 返回完整 `output_md` 与完整脱敏后的 `prompt`（保留 `$VAR` / `<PLACEHOLDER>` 占位符，绝不回传未脱敏真实凭据）；返回完整 `depends_on_run_ids`、`blocked_reason` 等 Slice 2/3 字段（含 labels、result_schema、result）及可选 `deliveries_summary` |
 | `GET /api/v1/runs/:id/events` | `admin`, `client` | 增量拉取过程事件，支持 `?after_seq=0&limit=200` | 返回 `events[]` 与 `next_seq` |
 | `PATCH /api/v1/runs/:id` | `admin`, `client` | 仅限任务仍处于 `queued` 或 `waiting` 时调整目标 `node_id`、`workdir`、`model`、`effort` 或 `priority_order` | 若任务处于活跃或终态返回 `409 INVALID_STATE_TRANSITION`；改派 `node_id`/`workdir` 仅限尚未建连的单轮新会话（已建连或多轮会话须走 `/fork`，否则返回 `409 INVALID_STATE_TRANSITION`），并同步校验委派环路（`409 DELEGATION_CYCLE_DETECTED`）与同步更新 `threads(node_id, workdir, project_key)`；仅当任务为 `queued` 时触发 DO `hub.wake` |
 | `POST /api/v1/runs/reorder` | `admin`, `client` | 批量重排同节点待执行队列的 `priority_order`（供前端 `@dnd-kit` 拖拽排序） | 请求 `{node_id, ordered_run_ids: string[]}`（`client` Key 校检节点权限与队列条目归属） |
-| `POST /api/v1/runs/:id/resolve` | `admin`, `client` | 人工在远控完成审批后手动放行结算处于 `needs_approval` 的任务 | 可选请求 `{summary?}`；CAS 置 `status='done'`、释放租约、向 `NodeHub` 发 `hub.abort(approval_resolved)` 解锁本地 `workdir`、唤醒就绪下游 `waiting` 任务、若绑定 `board_topic_id` 则自动回写 `handoff` 并广播 `run.updated` |
-| `POST /api/v1/runs/:id/cancel` | `admin`, `client` | 取消单个任务或整棵衍生/下游依赖任务树 | 请求 `{cascade?: boolean, reason?: string}`；`waiting` 与 `queued` 直接变 `cancelled`，运行中任务立即经 DO 下发 `hub.abort`；`cascade: true` 时同时沿 `root_run_id` 子树及 `run_dependencies` 下游 `waiting` 依赖边级联取消；到达终态若绑定 `board_topic_id` 则自动回写 `handoff` |
+| `POST /api/v1/runs/:id/resolve` | `admin`, `client` | 人工在远控完成审批后手动放行结算处于 `needs_approval` 的任务 | 可选请求 `{summary?}`；CAS 置 `status='done'`、释放租约、向 `NodeHub` 发 `hub.abort(approval_resolved)` 解锁本地 `workdir`、唤醒就绪下游 `waiting` 任务、若绑定 `board_topic_id` 则自动回写 `handoff`、广播 `run.updated` 并异步入队 `discord_card_sync` 刷新关联 Discord 卡片（见 §4.6） |
+| `POST /api/v1/runs/:id/cancel` | `admin`, `client` | 取消单个任务或整棵衍生/下游依赖任务树 | 请求 `{cascade?: boolean, reason?: string}`；`waiting` 与 `queued` 直接变 `cancelled`，运行中任务立即经 DO 下发 `hub.abort`；`cascade: true` 时同时沿 `root_run_id` 子树及 `run_dependencies` 下游 `waiting` 依赖边级联取消；到达终态若绑定 `board_topic_id` 则自动回写 `handoff`，并对本次实际取消的任务异步入队 `discord_card_sync`（见 §4.6） |
 | `POST /api/v1/runs/:id/retry` | `admin`, `client` | 对终态 `failed` 或 `cancelled` 任务创建替代 `Run` 并重绑下游 `waiting` 依赖边 | 仅允许目标任务处于 `failed` / `cancelled`（否则返回 `409 INVALID_STATE_TRANSITION`）；可选请求 `{ idempotency_key?, model?, effort?, timeout_sec?, actor_profile? }`（支持 `Idempotency-Key`）；原子新建替代 `Run`（写入 `retry_of_run_id = :id`、复制原任务参数、`labels`、`result_schema` 与前置 `run_dependencies` 且重置 `result = null`）、将所有处于 `waiting` 状态且依赖 `:id` 的下游边重绑指向新 `run_id`、原终态记录绝对不可变；返回 `201`（幂等命中 `200`）`{ ok: true, run, rebound_run_ids, deduplicated? }`，若新任务初始为 `queued` 则下发 `hub.wake` |
 
 > **Slice 2 / Slice 3 `RunRecord` 扩展字段与 `prompt` 脱敏边界**：
@@ -106,9 +106,9 @@
 
 | 方法与路径 | 允许 Scope | 功能说明 | 关键请求/响应约定 |
 | --- | --- | --- | --- |
-| `GET /api/v1/native-events` | `admin` | 分页查询原生交互会话活动记录及 `deliveries_summary` | 查询参数：`?node_id=&agent=&event_kind=&notify_status=&unacked_only=false&q=&limit=50&before_ts=&before_id=`（`limit` 夹逼 `1..100`）；`unacked_only=true` 仅返回 `event_kind = 'interaction_needed'` 且派生 `attention_state === 'open'` 的记录；响应 `200 { ok: true, events: NativeEventView[], open_interaction_count: number, next_cursor: { before_ts: string, before_id: string } \| null }` |
+| `GET /api/v1/native-events` | `admin` | 分页查询原生交互会话活动记录及 `deliveries_summary` | 查询参数：`?node_id=&agent=&event_kind=&notify_status=&unacked_only=false&q=&limit=50&before_ts=&before_id=`（`agent` 若非空须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，`limit` 夹逼 `1..100`）；`unacked_only=true` 仅返回 `event_kind = 'interaction_needed'` 且派生 `attention_state === 'open'` 的记录；响应 `200 { ok: true, events: NativeEventView[], open_interaction_count: number, next_cursor: { before_ts: string, before_id: string } \| null }` |
 | `GET /api/v1/native-events/:id` | `admin` | 查询单条原生活动详情及其逐渠道投递账本 | 不存在返回 `404 NOT_FOUND`；响应 `200 { ok: true, event: NativeEventView, deliveries: NotificationDeliveryRecord[] }` |
-| `POST /api/v1/native-events/:id/ack` | `admin` | 幂等确认指定 `interaction_needed`（或同会话未确认互动）已处理 | 可选请求体 `{ scope?: "single" \| "session" }`（默认 `"single"`）；`"session"` 且 `native_session_id != ''` 时一并确认同 `(node_id, agent, native_session_id)` 下全部未确认 `interaction_needed`；广播 `native_event.upserted` 至全局 `admin` `/ws/stream`，返回 `200 { ok: true, event: NativeEventView, acked_count: number, open_interaction_count: number }` |
+| `POST /api/v1/native-events/:id/ack` | `admin` | 幂等确认指定 `interaction_needed`（或同会话未确认互动）已处理 | 可选请求体 `{ scope?: "single" \| "session" }`（默认 `"single"`）；`"session"` 且 `native_session_id != ''` 时一并确认同 `(node_id, agent, native_session_id)` 下全部未确认 `interaction_needed`；广播 `native_event.upserted` 至全局 `admin` `/ws/stream`，并对已确认事件异步入队 `discord_card_sync`（见 §4.6），返回 `200 { ok: true, event: NativeEventView, acked_count: number, open_interaction_count: number }` |
 | `POST /api/v1/native-events/:id/redeliver` | `admin` | 对原生事件的失败通道或指定 `delivery_id` 重新入队投递 | 可选请求体 `{ delivery_id?: string }`（指定时校验归属 `('native_event', :id)`，否则 `404 NOT_FOUND`；传入明确 `delivery_id` 时同时允许重推 `failed` 或 `skipped` 明细，并以 `bypass_coalesce: true`、`0s` 延迟立即投递，不传 `delivery_id` 的批量重推仍仅针对 `failed`）；重置目标明细为 `'queued'`、重算外层 `notify_status`、投递 `{ kind: "delivery", delivery_id, bypass_coalesce? }` 并广播 `delivery.updated` 与 `native_event.upserted`，返回 `200 { ok: true, event: NativeEventView, deliveries: NotificationDeliveryRecord[], requeued_count: number }` |
 | `GET /api/v1/runs/:id/deliveries` | `admin` | 查询指定受控 `Run` 的多渠道通知投递账本明细 | 任务不存在返回 `404 NOT_FOUND`；返回 `200 { ok: true, deliveries: NotificationDeliveryRecord[] }` |
 | `POST /api/v1/runs/:id/redeliver` | `admin` | 对受控 `Run` 的失败通道或指定 `delivery_id` 重新入队投递（供 `InspectorPane` 单通道重推复用） | 可选请求体 `{ delivery_id?: string }`（校验归属 `('run', :id)`，否则 `404 NOT_FOUND`）；重置目标明细为 `'queued'`、重算 `runs.notify_status`、投递 `{ kind: "delivery", delivery_id }` 并广播 `delivery.updated` 与 `run.updated`，返回 `200 { ok: true, run: RunRecord, deliveries: NotificationDeliveryRecord[], requeued_count: number }` |
@@ -141,7 +141,7 @@
 | --- | --- | --- | --- |
 | `GET /api/v1/notify-channels` | `admin` | 列出全部已配置的外部通知渠道（Bark / Discord） | 返回 `200 { ok: true, channels: NotifyChannelRecord[] }`（严格脱敏） |
 | `POST /api/v1/notify-channels` | `admin` | 新建外部通知渠道（自建 Bark Server v2 或 Discord Incoming Webhook） | `kind = "bark"`：`{ kind: "bark", name, server_url, device_key?, group?, sound?, auth_header?, enabled? }`（`server_url` 校验 `https://` 或本地测试 `http://localhost` / `127.0.0.1`、禁止内嵌凭据；支持分填 `server_url` + `device_key` 或直接将完整 Bark App 推送 URL 贴入 `server_url` 自动拆分末段为 `device_key`）；`kind = "discord"`：`{ kind: "discord", discord_transport?: "webhook", name, webhook_url, username?, enabled? }`（官方 `discord.com` / `discordapp.com` 域名强制路径以 `/api/webhooks/<id>/<token>` 开头，同时放行自托管 HTTPS 代理）或 `{ kind: "discord", discord_transport: "bot", name, discord_app_id, channel_id, enabled? }`（见上方发送方式字段）；敏感配置经 `WEBHOOK_ENCRYPTION_KEY` 加密后落库，返回 `201 { ok: true, channel }` |
-| `PATCH /api/v1/notify-channels/:id` | `admin` | 更新渠道名称、启停状态、展示参数或轮换加密凭据 | 至少 1 个字段；公共字段 `{ name?, enabled? }`；Bark 字段 `{ server_url?, device_key?, group?, sound?, auth_header?, clear_auth_header? }`；Discord 字段 `{ webhook_url?, username? }`（`webhook` 渠道）或 `{ discord_app_id?, channel_id? }`（`bot` 渠道）；禁止传入跨类型字段（`400 BAD_REQUEST`）；未传入敏感字段时保留既有密文，不存在返回 `404 NOT_FOUND`，成功返回 `200 { ok: true, channel }` |
+| `PATCH /api/v1/notify-channels/:id` | `admin` | 更新渠道名称、启停状态、展示参数或轮换加密凭据 | 至少 1 个字段；公共字段 `{ name?, enabled? }`；Bark 字段 `{ server_url?, device_key?, group?, sound?, auth_header?, clear_auth_header? }`；Discord 字段 `{ webhook_url?, username? }`（`webhook` 渠道）或 `{ discord_app_id?, channel_id? }`（`bot` 渠道）；禁止传入跨类型字段（`400 BAD_REQUEST`）；未传入敏感字段时保留既有密文；当传入完整新凭据（如 Bark `server_url` + `device_key`、Discord `webhook_url` 或 Bot `channel_id`）时允许在旧密文不可解密场景下直接全量覆盖写入新密文（`v2`）；不存在返回 `404 NOT_FOUND`，成功返回 `200 { ok: true, channel }` |
 | `DELETE /api/v1/notify-channels/:id` | `admin` | 删除外部通知渠道并级联清理引用该渠道的路由规则 | 不存在返回 `404 NOT_FOUND`；同步删除 `notification_routes` 中 `channel_kind IN ('bark','discord') AND channel_id = :id` 的规则，返回 `200 { ok: true, deleted_id, deleted_routes_count }` |
 | `POST /api/v1/notify-channels/:id/test` | `admin` | 同步向指定 Bark / Discord 渠道发送测试通知并回显上游结果 | 不存在返回 `404 NOT_FOUND`；同步更新 `last_sent_at` / `failure_count` / `last_error_code` / `last_error_message`，返回 `200 { ok: true, delivered: boolean, http_status: number \| null, error_code: string, error_message: string, channel }` |
 | `GET /api/v1/notify-routes` | `admin` | 列出全部「设备 + 项目 -> 渠道」路由规则及其目标渠道健康度 | 返回 `200 { ok: true, routes: NotifyRouteRecord[] }`（每条附带实时关联的 `channel_label`、`channel_target_host`、`channel_valid`） |
@@ -165,14 +165,14 @@
 | `POST /api/v1/board/topics/reorder` | `admin`, `client` | 批量重排同频道同状态列内的主题 `sort_order`（Slice 1a 后端就绪，供 Slice 1b `@dnd-kit` 看板拖拽 UI 复用） | 请求 `{ channel, status, ordered_topic_ids }`（`ReorderBoardTopicsRequest`）；校验频道前缀并更新 `sort_order`，响应 `200 { ok: true, topics: BoardTopic[] }`（`BoardTopicsResponse`） |
 | `GET /api/v1/board/topics/:id/messages` | `admin`, `client` | 按 `?after_seq=0&limit=50` 读取主题信息与消息时间线 | 响应 `200 { ok: true, topic: BoardTopic, messages: BoardMessage[], cursor: number }`（`BoardMessagesResponse`） |
 | `POST /api/v1/board/topics/:id/messages` | `admin`, `client` | 向主题追加 `note` / `handoff` / `question` / `artifact` 消息（禁止直接传 `kind = 'answer'`） | 请求 `{ kind, text_md, data?, actor_profile?, source_node?, topic_status?, question_options?, question_expires_sec?, idempotency_key? }`（`CreateBoardMessageRequest`，同步支持 `Idempotency-Key` 请求头；`text_md <= 8192` 字符、`data <= 32768` UTF-8 字节、`question_options <= 8` 项、`question_expires_sec` 范围 `600..259200` 默认 `86400`）；若 `kind = 'question'` 自动联锁 `blocked` 并入队高优推送（非 `question` 绝不触发推送）；新建返回 `201`、幂等命中返回 `200 { ok: true, topic, message, cursor, deduplicated? }`（`BoardMessagePostResponse`）并广播 `board.message_created` |
-| `POST /api/v1/board/messages/:id/answer` | **`admin`** | 对处于 `open` 的 `question` 独占 CAS 作答 | 请求 `{ selected_option?, answer_text?, actor_profile? }`（`AnswerBoardQuestionRequest`，`answer_text` 与 `selected_option` 至少提供一项）；非 `admin` 返回 `403 FORBIDDEN_SCOPE`；单语句 CAS 校验 `kind = 'question' AND question_state = 'open'`，冲突返回 `409 INVALID_STATE_TRANSITION`；写入 `kind = 'answer'` 消息、无剩余 `open` 问题时恢复 `previous_status`，返回 `200 { ok: true, topic, question, answer, cursor }`（`AnswerBoardQuestionResponse`）并广播 `board.question_answered` |
+| `POST /api/v1/board/messages/:id/answer` | **`admin`** | 对处于 `open` 的 `question` 独占 CAS 作答 | 请求 `{ selected_option?, answer_text?, actor_profile? }`（`AnswerBoardQuestionRequest`，`answer_text` 与 `selected_option` 至少提供一项）；非 `admin` 返回 `403 FORBIDDEN_SCOPE`；单语句 CAS 校验 `kind = 'question' AND question_state = 'open'`，冲突返回 `409 INVALID_STATE_TRANSITION`；写入 `kind = 'answer'` 消息、无剩余 `open` 问题时恢复 `previous_status`、异步入队 `{ kind: "discord_card_sync", source_kind: "board_message", source_id: :id }` 刷新对应 Discord 卡片（见 §4.6），返回 `200 { ok: true, topic, question, answer, cursor }`（`AnswerBoardQuestionResponse`）并广播 `board.question_answered` |
 | `GET /api/v1/board/events` | `admin`, `client` | 按 `?channel=&topic_id=&after_cursor=0&limit=100` 增量拉取协同事件游标流 | 响应 `200 { ok: true, events: BoardEvent[], next_cursor: number }`（`BoardEventsResponse`） |
 
 > **受控任务终态自动回写（`postSystemRunHandoffToBoard`）**：当绑定非空 `board_topic_id` 的受控 `Run` 通过 `/complete`、`/resolve`、`/cancel` 或 Cron `reapExpiredLeases` 进入终态（`done` / `failed` / `cancelled`）时，控制面在 Worker 内部调用 `postSystemRunHandoffToBoard`（以 `idempotency_key: "run-handoff:" + run.id` 去重），向目标主题追加一条脱敏 `kind = 'handoff'` 消息（`data` 含 `run_id`、`thread_id`、`plan_id`、`plan_key`、`status`、`node_id`、`workdir`、`agent`、`duration_ms`、`error_code`）并经 `NodeHub` 广播 `board.message_created`；系统自动回写**绝不**触发 `NOTIFY_QUEUE` 推送（即使原主题已被删除也不阻塞 `Run` 终态持久化）。
 
-### 2.8 Discord Bot 指令台（RFC-0002 Slice A–C）
+### 2.8 Discord Bot 指令台（RFC-0002 Slice A–D）
 
-本节落地 [RFC-0002](rfcs/RFC-0002-discord-interactions.md) 已裁决的 Slice A–C（Q1 = A、Q2 = A、Q3 = A、Q4 = B）。数据模型见 [02-data-and-state-contracts.md](02-data-and-state-contracts.md) §1.7，机器可读约束见 [discord.schema.json](schemas/discord.schema.json)。所有 Discord REST 调用以 `DISCORD_API_BASE`（`vars`，默认 `https://discord.com/api/v10`，评测环境指向本地 Mock）为前缀。
+本节落地 [RFC-0002](rfcs/RFC-0002-discord-interactions.md) 的 Slice A–C（Q1 = A、Q2 = A、Q3 = A）及 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 2 M1 补齐的 Slice D 跨入口卡片刷新（§4.6）。数据模型见 [02-data-and-state-contracts.md](02-data-and-state-contracts.md) §1.7 与 §5.3.1，机器可读约束见 [discord.schema.json](schemas/discord.schema.json)。所有 Discord REST 调用以 `DISCORD_API_BASE`（`vars`，默认 `https://discord.com/api/v10`，评测环境指向本地 Mock）为前缀。
 
 #### 2.8.1 Bot 管理接口（`admin` Scope）
 
@@ -239,7 +239,7 @@
 
 - **结果映射**：领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND` 时，把原卡片更新为「已由其他入口处理」并移除动作按钮，不视为错误；返回 `403 FORBIDDEN_SCOPE` 时卡片不变，追加 `flags: 64`「当前 Bot 绑定的 Key 无权执行此动作」；其他 `HubError` 追加 `flags: 64` 提示 `error.code` 与脱敏后的 `error.message`。
 - **只读子命令输出**：`status` 无参数时列出最近 `10` 条可见任务，带 `run_id` 时优先展示脱敏且经 Discord 可读化处理（GFM 表格转为条目、`file://` 本地链接去路径）的完整 `output_md`（按行边界截断至 `<= 3500` 字符，无 `output_md` 时回退 `summary` / `prompt` / `workdir`）与 Web 链接；`nodes` 列出可见节点的在线状态、`active_runs_count / max_concurrency` 与默认 Agent；`inbox` 列出最多 `5` 项待办（每项一行动作按钮，`admin` 包含协同板 `open` 提问、`needs_approval` 任务与 `open` 原生互动三类，`client` 仅包含本 Key 可见的 `needs_approval` 任务），超出部分以一个指向 `${HUB_PUBLIC_URL}/?workspace=inbox` 的 Link Button 汇总。
-- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符，单次返回最多 `25` 项）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`——空输入时优先置顶该节点最近活跃过的工作区（`admin` 综合 `threads` 与 `native_events`，`client` 仅取本 Key 创建的 `runs`），其余按忽略大小写字典序补齐至 `25` 项；输入筛选文本时按「`key` 精确 > `key` 前缀 > `key` 子串 > `path` 子串」排序，同级内按最近活跃倒序与忽略大小写字典序排列；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
+- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符，单次返回最多 `25` 项）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`——空输入时优先置顶该节点最近活跃过的工作区（`admin` 综合 `threads` 与 `native_events`，`client` 仅取本 Key 创建的 `runs`），其余按忽略大小写字典序补齐至 `25` 项；输入筛选文本时按「`key` 精确 > `key` 前缀 > `key` 子串 > `path` 子串」排序，同级内按最近活跃倒序与忽略大小写字典序排列；`agent` 从所选 `node` 的 `capabilities.agents` 动态枚举已启用项（匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，离线节点回退最近持久化能力，按输入前缀与字典序筛选；确认派单时仍由 `createRun` 执行 Fail-Closed 白名单权威校验）；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
 
 #### 2.8.4 命令注册载荷
 
@@ -259,11 +259,7 @@
         "options": [
           { "type": 3, "name": "node", "description": "目标节点", "required": true, "autocomplete": true },
           { "type": 3, "name": "workdir", "description": "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）", "required": true, "autocomplete": true },
-          { "type": 3, "name": "agent", "description": "Agent", "required": true,
-            "choices": [
-              { "name": "agy", "value": "agy" }, { "name": "pi", "value": "pi" }, { "name": "omp", "value": "omp" },
-              { "name": "codex", "value": "codex" }, { "name": "claude", "value": "claude" }
-            ] },
+          { "type": 3, "name": "agent", "description": "Agent（按目标节点 capabilities.agents 动态补全）", "required": true, "autocomplete": true, "max_length": 32 },
           { "type": 3, "name": "prompt", "description": "指令；省略时打开输入框", "max_length": 4000 },
           { "type": 3, "name": "model", "description": "模型", "max_length": 128 },
           { "type": 3, "name": "effort", "description": "推理强度", "max_length": 32 }
@@ -294,7 +290,7 @@
 
 **Node -> Hub 帧**：
 
-1. `node.hello`（建连首帧必发，后台异步目录探测就绪后可增量重发刷新）：上报 `conn_nonce`、`version`、`os`、`arch`、`max_concurrency`、`capabilities`（含 `agents.<agent>` 下的 `enabled`、`available`、`default_model`、`default_effort`、`catalog_status` (`pending` | `ready` | `fallback`) 与 `models: [{id, label, efforts, default_effort}]` 结构化目录及兼容 `aliases`）以及 `workspaces`（扫描到的项目短名与规范绝对路径列表）。
+1. `node.hello`（建连首帧必发，后台异步目录探测就绪后可增量重发刷新）：上报 `conn_nonce`、`version`、`os`、`arch`、`max_concurrency`、`capabilities`（含以动态 Agent 标识符 `^[a-z0-9][a-z0-9_-]{0,31}$` 为键的 `agents.<agent>` 映射，每项包含 `enabled`、`available`、可选驱动协议 `protocol?: "cli" | "acp"`（默认 `"cli"`）、`default_model`、`default_effort`、`catalog_status` (`pending` | `ready` | `fallback`) 与 `models: [{id, label, efforts, default_effort}]` 结构化目录及兼容 `aliases`）以及 `workspaces`（扫描到的项目短名与规范绝对路径列表）。控制面落库后的 `NodeRecord.capabilities.agents` 原样保留上述字段，并作为受控派单 Fail-Closed 白名单与前端动态枚举的唯一依据。
 2. `node.ping`：每 `25s` 发送一次，附带当前本机活跃任务 ID 列表 `active_run_ids`，同时续期节点 `last_seen_at` 及活跃任务租约。
 3. `run.event` / `run.events`：实时转发 Agent 执行事件。单条帧 `run.event` 含 `run_id`、`seq`（单调递增）、`kind`（`status` | `tool_use` | `turn_end` | `approval_needed` | `stderr_warn` | `system`）、`payload` 与 `ts`；节点守护端每 `250ms` 或积满 `100` 条打包发送批量帧 `run.events`（`{type: "run.events", run_id, events: [{seq, kind, payload, ts}]}`），其中 `approval_needed` 恒定立即刷新（`0ms`），`status` 仅在单任务 `250ms` 窗口前沿立即刷新（窗口期内连续突发的 `status` 自动并入 `250ms` 批量帧，防止高频状态刷屏绕过聚合冲击 `NodeHub` DO 与 D1）。`NodeHub` 将事件批量落入 D1 `run_events`（`INSERT OR IGNORE`）并原样广播给订阅该任务的 `/ws/stream` 客户端。
 4. `run.state`：即时同步 `claimed -> running` 或 `running -> needs_approval`（附 `remote_control_url`）状态切换。
@@ -313,8 +309,8 @@
 - **单主题协同订阅（`ahub board ask --wait` / `ahub board wait` / `?topic_id=<tid>&after_cursor=<c>`）**：传 `?topic_id=top_xxx`（可选 `&after_cursor=<c>`），允许 `admin` 或拥有该主题频道前缀权限的 `client` 订阅（`node` 或无前缀权限的 `client` 一律拒绝 `403 FORBIDDEN_SCOPE`）。建连时推送极简 `snapshot`（`nodes: []`、`topic`、`ts`，**绝不携带 `open_board_question_count`、`native_events` 或 `open_interaction_count`**），随即按 `board_events.cursor > after_cursor` 顺序补发断线期间遗漏的 `board.topic_updated` / `board.message_created` / `board.question_answered` 完整载荷帧实现零丢答复恢复，此后仅实时转发匹配该 `topic_id` 的 `board.*` 帧。
 
 **Hub -> Client 帧**：
-- `snapshot`：建连瞬间下发当前最新快照。全局或 `run_id` 流包含 `nodes`、可选 `threads` 与 `runs`（`client` Scope 省略 `default_notify_*`，`runs[].prompt` 脱敏截断 `<= 1200` 字符）；**仅当 `att.scope === "admin" && !att.runId && !att.topicId` 时**额外包含 `native_events`（最近最多 `100` 条）、`open_interaction_count`（`integer >= 0`）与 `open_board_question_count`（`integer >= 0`）；`?topic_id=` 流携带 `nodes: []` 与目标 `topic` 详情。
-- `node.status`：节点状态变更增量（推送给 `client` Scope 连接时同样省略 `default_notify_*` 字段）。
+- `snapshot`：建连瞬间下发当前最新快照。全局或 `run_id` 流包含 `nodes`（`NodeRecord[]`，不含已退役的 `default_notify_*` 字段）、可选 `threads` 与 `runs`（`runs[].prompt` 脱敏截断 `<= 1200` 字符）；**仅当 `att.scope === "admin" && !att.runId && !att.topicId` 时**额外包含 `native_events`（最近最多 `100` 条）、`open_interaction_count`（`integer >= 0`）与 `open_board_question_count`（`integer >= 0`）；`?topic_id=` 流携带 `nodes: []` 与目标 `topic` 详情。
+- `node.status`：节点状态变更增量（`node: NodeRecord`，不含任何 `default_notify_*` 字段）。
 - `run.updated`：任意 `Run` 状态（含 `waiting -> queued` 唤醒、`waiting -> cancelled` 取消、以及上游失败/取消或重试重绑导致下游 `waiting` 任务的 `blocked_reason` / `depends_on_run_ids` 更新）、耗时、摘要、`notify_status` 或 `deliveries_summary` 变更（`run.prompt` 统一脱敏并截断至 `<= 1200` 字符）。
 - `run.event` / `run.events`：实时执行流事件增量（单条或批量）。
 - `native_event.upserted`（**仅全局 `admin` 流**）：`{ type: "native_event.upserted", event: NativeEventView, open_interaction_count: number }`。
@@ -328,9 +324,9 @@
 
 队列名固定为 `ahub-outbound-notify`（死信队列 `ahub-outbound-notify-dlq`）。
 
-### 4.1 每渠道隔离队列消息与目标筛选规则
+### 4.1 每渠道隔离队列消息与三轨目标筛选规则
 
-控制面在触发通知时先确定全部候选目标，向 D1 `notification_deliveries` 批量写入 `status = 'queued'` 的明细行，再按每行明细向 `NOTIFY_QUEUE` 投递独立的小体积消息（`< 256 B`）：
+控制面在触发通知时经单一纯决策引擎 `planNotificationDeliveries` 确定全部候选目标，向 D1 `notification_deliveries` 批量写入 `status = 'queued'`（或 Fail-Closed `failed` / 冷却 `skipped`）的明细行，再按每行明细向 `NOTIFY_QUEUE` 投递独立的小体积消息（`< 256 B`）：
 
 ```json
 {
@@ -340,33 +336,42 @@
 }
 ```
 
-> 隔离原则：由于每条消息只负责一个 `(source_kind, source_id, trigger_event, channel_kind, channel_id)` 投递目标，单条 Web Push 返回 `503` / `429` 重试时绝不会重复触发已成功的 Bot Webhook 或其他浏览器设备。`bypass_coalesce` 仅在人工指定 `delivery_id` 重推原生事件明细时置为 `true` 以跳过防抖与冷却复核。
+此外，`NOTIFY_QUEUE` 同时承载 RFC-0002 Slice D 跨入口 Discord 卡片反向刷新消息（见 §4.6）：
 
-目标入队规则如下：
+```json
+{
+  "kind": "discord_card_sync",
+  "source_kind": "board_message",
+  "source_id": "msg_01J..."
+}
+```
+
+> 隔离原则：由于每条 `delivery` 消息只负责一个 `(source_kind, source_id, trigger_event, channel_kind, channel_id)` 投递目标，单条 Web Push 返回 `503` / `429` 重试时绝不会重复触发已成功的 Bot Webhook 或其他浏览器设备。`bypass_coalesce` 仅在人工指定 `delivery_id` 重推或批量重推明细时置为 `true` 以跳过防抖与冷却复核。
+
+自 `0013` 迁移起，早期 `node_default` 与 `global_legacy`（`WEBHOOK_URL` / `GROK_WEBHOOK_URL`）路径已彻底退役，不再产生任何新投递（历史账本行保持只读审计）。所有事件统一收敛至**三轨模型（`key` / `rule` / `web_push`）**：
 
 - **受控 `Run` 任务通知**：
-  - 处于 `waiting` 状态的任务不产生排队期通知；仅当进入 `done`、`failed`、`cancelled`（含 `waiting -> cancelled`）或首次进入 `needs_approval` 时按以下策略结算。
-  - Bot Webhook：若 `runs.notify_policy_json` 显式指定有效目标（`target` 为 `"grok"` 或 `"webhook"` 且命中 `events` 过滤），任务进入 `done`、`failed`、`cancelled` 或首次进入 `needs_approval` 时生成对应 `bot_webhook` / `legacy_webhook` 投递行；若 `target == "none"`，**仅当**满足 `depth == 0` **且**发起方为人工控制面（`runs.created_by_key_id IS NULL`）或 `admin` API Key 时转入 `nodes.default_notify_key_id`（`route_mode = "node_default"`；失效则将 `runs.notify_status` 置为 `'failed'`）。凡走 `node_default` 路由均额外校验 `nodes.default_notify_events` 包含 `run_<status>`。`client` 静默任务与 `depth >= 1` 子任务绝不触发 `node_default`。
-  - Web Push：仅当 `depth == 0` 时匹配 `enabled = 1 AND revoked_at IS NULL` 且 `node_filter_json` 覆盖目标节点的管理员订阅；其中人工/`admin` 任务按 `run_<status>` 过滤，**`client` Key 创建的 `depth == 0` 任务仅匹配 `needs_approval` 与 `failed`（绝不在 `done` / `cancelled` 弹窗）**，`depth >= 1` 子任务对 Web Push 完全静默。
-  - 路由规则（`notification_routes`，`route_mode = "rule"`）：仅当 `depth == 0` 时，按 `node_id`、工作区 `projectKey` / `run.workdir` 与 `run_<status>` 匹配启用的路由规则，扇出至 `bark`、`discord` 或 `bot_webhook`（同一 `(channel_kind, channel_id)` 按账本唯一键去重）。
+  - 处于 `waiting` 状态的任务不产生排队期通知；仅当进入 `done`、`failed`、`cancelled`（含 `waiting -> cancelled`）或首次进入 `needs_approval` 时按以下三轨结算。
+  - **Per-Key 回调轨（`route_mode = "key"`，`--notify` / `notify.target`）**：`--notify`（即 `notify.target` 为 `"grok"` 或 `"webhook"` 且命中 `notify.events` 过滤）仅用于开启发起方 `client` Key 自身加密 Webhook 的回调轨，严格执行 Fail-Closed（若发起方无有效 `client` Key Webhook、Key 已吊销或未配置 Webhook，记录失败诊断 `CHANNEL_UNBOUND_OR_REVOKED`，**绝不回退至已退役的 `node_default` 或 `WEBHOOK_URL` / `GROK_WEBHOOK_URL`**）。当 `notify.target === "none"`（默认）时跳过 `key` 轨，但不影响下方 `rule` 与 `web_push` 轨。
+  - **统一路由规则轨（`route_mode = "rule"`）**：仅当 `depth == 0` 时，按 `node_id`、工作区 `projectKey` / `run.workdir` 与 `run_<status>` 匹配启用的 `notification_routes` 规则，扇出至 `bark`、`discord`（Webhook 或 Bot 交互卡片）或 `bot_webhook`（同一 `(channel_kind, channel_id)` 与 `key` 轨冲突时按 `key` > `rule` 去重）；命中失效/已吊销目标渠道时显式落盘 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）而不被其他健康渠道静默遮蔽。`depth >= 1` 子任务对 `rule` 轨静默。
+  - **浏览器推送轨（`route_mode = "web_push"`）**：仅当 `depth == 0` 时匹配 `enabled = 1 AND revoked_at IS NULL` 且 `node_filter_json` 覆盖目标节点的管理员订阅；其中人工 / `admin` 任务按 `run_<status>` 过滤，**`client` Key 创建的 `depth == 0` 任务仅匹配 `needs_approval` 与 `failed`（绝不在 `done` / `cancelled` 弹窗）**，`depth >= 1` 子任务对 Web Push 完全静默。
 - **节点原生 Agent 事件通知（`native_events`）**：
-  - `POST /api/v1/nodes/:id/native-events` 在 `!deduplicated` 时：若节点存在有效的 `default_notify_key_id` 且 `nodes.default_notify_events` 包含 `native_<event_kind>`（自 `0011` 起默认不包含 `native_*`，需管理员在节点按需开启），生成 `bot_webhook`（`route_mode = "node_default"`）投递行（未绑定或未命中事件过滤时跳过 Bot 通道但**不阻断 Web Push 与路由规则**）；同时为所有匹配 `node_filter_json` 与 `native_<event_kind>` 的活跃 `web_push_subscriptions` 各自生成 `web_push` 投递行，并为所有匹配 `(node_id, workdir/projectKey, native_<event_kind>)` 的启用 `notification_routes` 生成 `bark` / `discord` / `bot_webhook`（`route_mode = "rule"`）投递行。若最终全部渠道皆无匹配，按规则保留 `notify_status = 'skipped'`（`NODE_DEFAULT_CHANNEL_UNBOUND` 或 `NO_MATCHING_CHANNELS`）或 `'failed'`（`DEFAULT_CHANNEL_INVALID_OR_REVOKED`）。
+  - `POST /api/v1/nodes/:id/native-events` 在 `!deduplicated` 时，按匹配 `(node_id, workdir/projectKey, native_<event_kind>)` 的启用 `notification_routes` 生成 `bark` / `discord` / `bot_webhook`（`route_mode = "rule"`）投递行，并同步为所有匹配 `node_filter_json` 与 `native_<event_kind>` 的活跃 `web_push_subscriptions` 生成 `web_push` 投递行。若最终全部渠道皆无匹配，保留 `notify_status = 'skipped'`（`NO_MATCHING_CHANNELS`）；若命中失效目标渠道则显式记 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）。
   - 对于非紧急事件（`turn_summary`、`progress`），入队阶段附带 `delaySeconds = NATIVE_NOTIFY_QUIET_SEC`（默认 `60`），并在 `native_session_id != ''` 时先将同会话在途旧队列行标为 `skipped`（`SUPERSEDED_BY_NEWER_TURN`）；同时在入库与消费双阶段校验同会话同通道 `NATIVE_NOTIFY_COOLDOWN_SEC`（默认 `300`）冷却窗（命中则置 `skipped` `SESSION_COOLDOWN_ACTIVE`）。`interaction_needed` 恒以 `delaySeconds = 0` 立即投递且不受冷却限制。
 - **跨机协同板提问通知（`board_message`，仅限 `kind = 'question'`）**：
   - `POST /api/v1/board/topics/:id/messages` 在 `kind = 'question'` 且未幂等去重时，向 `notification_deliveries` 写入 `source_kind = 'board_message'`、`source_id = <msg_id>`、`trigger_event = 'question_opened'`、`node_id = source_node || 'board'`（保持 `node_id` 非空约束），并以 `delaySeconds = 0` 入队高优推送：
-    - Web Push：匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`，且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）的订阅；
-    - Bot Webhook：仅当 `source_node` 非空且对应节点已绑定有效 `default_notify_key_id` 且管理员已在 `default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认关闭、按需开启）时生成 `node_default` 投递行；
-    - 路由规则（`notification_routes`，`route_mode = "rule"`）：匹配启用规则中 `event_filter` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel` 的渠道（`bark` / `discord` / `bot_webhook`）。
+    - **浏览器推送轨（`route_mode = "web_push"`）**：匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`，且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）的订阅；
+    - **统一路由规则轨（`route_mode = "rule"`）**：匹配启用规则中 `event_filter` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel` 的渠道（`bark` / `discord` / `bot_webhook`）。
   - `note` / `handoff` / `artifact` 绝不写入 `notification_deliveries` 或向 `NOTIFY_QUEUE` 入队。
 
 ### 4.2 Bot Webhook 回调格式与 Fail-Closed 隔离
 
-Queue Consumer 从 D1 实时校验目标路由与 Key 状态（任何失效、解绑或解密失败均 **Fail-Closed**，严禁跨 Bot 或以全局 `GROK_WEBHOOK_URL` 绕过节点绑定）：
+Queue Consumer 从 D1 实时校验目标路由与 Key 状态（任何失效、解绑、越权或解密失败均 **Fail-Closed**，严禁跨 Bot 或回退至已退役的 `node_default` / `global_legacy` 路径）：
 
-1. **任务发起方专属 Bot Webhook（`route_mode = "key"`）**：**仅当**发起方凭证为 `client` Scope API Key 且显式携带 `--notify` 时锁定 `route_mode = "key"`，Fail-Closed 仅使用 `runs.created_by_key_id` 对应的加密 Webhook（已吊销、未配置或解密失败直接将投递行标 `failed` 并 `ack()`，绝不回退 `node_default` 或全局 Webhook）。
-2. **节点显式绑定的默认 Bot 通道（`route_mode = "node_default"` 及 `native_event` Bot 通道）**：投递瞬间从 `nodes.default_notify_key_id` 关联查询 `api_keys`，同时满足 `scope = 'client'`、`revoked_at IS NULL`、`notify_webhook_ciphertext != ''` 且 `allowed_nodes` 允许该 `node_id`；任一条件不满足或解绑，直接标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`，**严禁改用其他节点/其他 Bot 的通道或全局 `GROK_WEBHOOK_URL`**。
-3. **人工 / `admin` 显式请求的兼容兜底（`route_mode = "global_legacy"`）**：当人工控制面入口或 `admin` Key 显式指定 `--notify grok` / `webhook` 且目标节点未绑定 `default_notify_key_id` 时，使用环境变量 `GROK_WEBHOOK_URL` / `WEBHOOK_URL`。
-4. **管理员路由规则绑定的 Bot 通道（`route_mode = "rule"`）**：投递瞬间按 `delivery.channel_id` 实时复核 `api_keys` 满足 `scope = 'client'`、`revoked_at IS NULL`、`notify_webhook_ciphertext != ''` 且（若来源携带具体 `node_id`）`allowed_nodes` 允许该节点；任一条件失效直接 Fail-Closed 标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
+1. **任务发起方专属 Bot Webhook（`route_mode = "key"`）**：**仅当**发起方凭证为 `client` Scope API Key 且显式携带 `--notify`（`notify.target !== "none"`）时锁定 `route_mode = "key"`，Fail-Closed 仅使用 `runs.created_by_key_id` 对应的加密 Webhook（已吊销、未配置或解密失败直接将投递行标 `failed` `CHANNEL_UNBOUND_OR_REVOKED` 并 `ack()`，绝不回退其他通道）。
+2. **管理员路由规则绑定的 Bot 通道（`route_mode = "rule"`）**：投递瞬间按 `delivery.channel_id` 实时复核 `api_keys` 满足 `scope = 'client'`、`revoked_at IS NULL`、`notify_webhook_ciphertext != ''` 且（若来源携带具体 `node_id`）通过统一 `auth.ts` 节点可见性校验（同时校检 `bound_node_id` 与 `allowed_nodes_json`）；任一条件失效直接 Fail-Closed 标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
+
+> **历史模式退场声明**：`route_mode = "node_default"` 与 `route_mode = "global_legacy"`（`GROK_WEBHOOK_URL` / `WEBHOOK_URL`）已随 `0013` 迁移退役，仅保留在历史 `notification_deliveries` 只读审计记录中；消费端遇到已退役模式时直接 Fail-Closed 标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
 
 `ahub_native_event`（本地 Agent 原生会话互动、阶段里程碑或结束总结，`event_kind` 为 `interaction_needed | turn_summary | progress`）回调载荷如下（仅作只读用户通知，不代表自动放行或自动回复）：
 
@@ -560,7 +565,7 @@ Link Button 的 `url` 为 `${HUB_PUBLIC_URL}${targetPath}`，`targetPath` 与 §
 #### 派单与取消确认卡片
 
 - **派单确认**：仅自己可见；Embed 字段为节点、工作区、Agent、模型与推理强度，描述为脱敏后的 Prompt 前 `300` 字符；唯一动作按钮「确认派发」`ahub:v1:run:<interaction_id>:confirm`（`style: 3`）。成功后编辑为「已派发」，展示 `run_id`、`thread_id` 与「在 Web 查看」Link Button。
-- **取消确认**：仅自己可见；Embed 展示节点、项目、状态与摘要，描述使用 [05-web-frontend-spec.md](05-web-frontend-spec.md) §6 的「危险操作：取消运行中任务」文案；唯一动作按钮「确认取消」`ahub:v1:can:<run_id>:confirm`（`style: 4`）。从频道卡片发起的取消在确认后只更新确认消息；原频道卡片保持不变，下次点击按过期卡片处理（RFC-0002 Q4 = B，不实施跨入口刷新）。
+- **取消确认**：仅自己可见；Embed 展示节点、项目、状态与摘要，描述使用 [05-web-frontend-spec.md](05-web-frontend-spec.md) §6 的「危险操作：取消运行中任务」文案；唯一动作按钮「确认取消」`ahub:v1:can:<run_id>:confirm`（`style: 4`）。确认取消成功后，除更新当前确认消息外，同步经 `NOTIFY_QUEUE` 触发 §4.6 跨入口卡片刷新，将原频道卡片收敛为终态并移除动作按钮。
 
 #### 受控回执文案
 
@@ -572,11 +577,37 @@ Link Button 的 `url` 为 `${HUB_PUBLIC_URL}${targetPath}`，`targetPath` 与 §
 | 领域函数返回 `403 FORBIDDEN_SCOPE` | 「当前 Bot 绑定的 Key 无权执行此动作」 |
 | 领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND`（原卡片改写，移除动作按钮） | 「已由其他入口处理」 |
 
+### 4.6 跨入口 Discord 卡片异步反向刷新（RFC-0002 Slice D）
+
+当事项在 Web、CLI、Cron 或 Discord 确认流中完成状态迁移后，控制面利用 `notification_deliveries.external_message_id`（零新增 D1 迁移）经 `NOTIFY_QUEUE` 异步将关联 Discord Bot 交互卡片刷新为终态：
+
+1. **触发边界**（全部仅在 D1 事务提交后非阻塞入队 `{ kind: "discord_card_sync", source_kind, source_id }`，接口与 Cron 绝不同步等待 Discord REST）：
+   - `cancelRun`：对本次实际转入 `cancelled` 的每个任务入队 `("run", run_id)`。
+   - `resolveRunApproval`：放行 `needs_approval -> done` 后入队 `("run", run_id)`。
+   - `completeRun` / `reapExpiredLeases`：受控任务从 `needs_approval` 或运行态进入终态后入队 `("run", run_id)`。
+   - `ackNativeEvent`：对本次已确认的每个 `interaction_needed` 原生事件入队 `("native_event", evt_id)`。
+   - `answerBoardQuestion` / `expireOpenBoardQuestions`：协同板 `question` 变为 `answered` 或 `expired` 后入队 `("board_message", msg_id)`。
+2. **消费端查询与安全复核**：
+   - 查询 `notification_deliveries WHERE source_kind = ? AND source_id = ? AND channel_kind = 'discord' AND status = 'sent' AND external_message_id != ''`（零匹配时直接 `ack()`）。
+   - 逐条联表复核对应 `notification_channels`（`discord_transport = 'bot'`、`enabled = 1`）与 `discord_apps`（满足 `discord_app_valid`：未停用且绑定 Key 未吊销）；任一不满足则跳过该消息不发起外呼。
+   - 读取对应业务实体的最新 D1 状态，解密 Bot Token 与目标 `channel_id`，调用 `PATCH {DISCORD_API_BASE}/channels/{discord_channel_id}/messages/{external_message_id}`（`AbortSignal.timeout(10_000)`，`Authorization: Bot <bot_token>`），将 Embed 标题与描述更新为脱敏终态摘要，移除全部动作按钮，仅保留指向 Web 控制台的 Link Button（`allowed_mentions: { parse: [] }`）。
+3. **状态码处置矩阵**：
+
+| Discord 状态码 | 处置语义 | 队列策略 |
+| --- | --- | --- |
+| `200` | 卡片已刷新为终态 | `message.ack()` |
+| `403` / `404` | 原消息已删除或 Bot 已移出频道，视为已收敛 | **不重试**，`message.ack()` |
+| `429` | 命中 Discord 频道速率限制 | 读取响应体 `retry_after`（秒），`message.retry({ delaySeconds: min(43200, ceil(retry_after)) })`，计入 `5` 次上限 |
+| `5xx` / `10 秒` 超时 / 网络错误 | 上游瞬态故障 | 指数退避重试，最多 `5` 次 |
+| 其他确定性 `4xx`（如 `400` / `401`） | 不可恢复客户端错误 | 记录诊断日志，**不重试**，`message.ack()` |
+
+4. **隐私与脱敏不变量**：`notification_deliveries.external_message_id` 严格限于 D1 与 `NOTIFY_QUEUE` 消费端内部读取，**绝不出现在 `NotificationDeliveryRecord`、任何 REST 响应或 WebSocket 帧中**（受 [ws-frames.schema.json](schemas/ws-frames.schema.json) `additionalProperties: false` 强制门禁）。
+
 ## 5. 标准错误码表
 
 | 错误码 | HTTP 状态 | 语义说明 | 调用方恢复建议 |
 | --- | --- | --- | --- |
-| `BAD_REQUEST` | `400` | 请求 JSON 格式非法、字段校验未通过（含未知 `depends_on`、`scheduled_at` 越界、`plans` 节点/边超配额、`labels` 超 `16` 项 / 使用保留 `ahub.*` 前缀 / 含控制字符或 `?label=` 格式非法、`result_schema` 超 `16 KB` 或含未支持/非法关键字、协同板 `channel`/`actor_profile` 格式非法、`data` 超出 `32 KB`、`question_options` 超过 `8` 项）、VAPID 未配置或 Push 端点未命中 SSRF 白名单 | 按响应 `error.message` 与 `error.next`（若有）修正请求参数或服务端配置后重发 |
+| `BAD_REQUEST` | `400` | 请求 JSON 格式非法、字段校验未通过（含动态 `agent` 不符合 `^[a-z0-9][a-z0-9_-]{0,31}$` 或未命中目标节点 `capabilities.agents` 白名单、未知 `depends_on`、`scheduled_at` 越界、`plans` 节点/边超配额、`labels` 超 `16` 项 / 使用保留 `ahub.*` 前缀 / 含控制字符或 `?label=` 格式非法、`result_schema` 超 `16 KB` 或含未支持/非法关键字、协同板 `channel`/`actor_profile` 格式非法、`data` 超出 `32 KB`、`question_options` 超过 `8` 项）、VAPID 未配置或 Push 端点未命中 SSRF 白名单 | 按响应 `error.message` 与 `error.next`（若有）修正请求参数或服务端配置后重发 |
 | `DEPENDENCY_CYCLE_DETECTED` | `400` | `POST /api/v1/plans` 的节点依赖关系包含环路或自环（Kahn 拓扑排序未通过） | 检查并消除 `nodes[].depends_on` 中的循环依赖后重新提交 |
 | `UNAUTHORIZED` | `401` | 缺少或无效的认证凭证 | 检查 `AHUB_TOKEN` 或重新登录 Cloudflare Access |
 | `FORBIDDEN_SCOPE` | `403` | 当前 Key 无权操作目标节点、禁止关闭 `--sandbox`、跨节点上报、越权访问 `admin` 原生活动/Push 接口、`client` 缺少对应 `allowed_board_prefixes` 或尝试代答提问，或 `node` Key 访问 `/api/v1/board/*` 与 `/ws/stream` | 联系管理员在 Web 控制台调整 Key 权限、改用 `admin` 凭证，或按 `error.next` 切换至已授权频道 |
@@ -606,14 +637,14 @@ Link Button 的 `url` 为 `${HUB_PUBLIC_URL}${targetPath}`，`targetPath` 与 §
 | 诊断码 | 出现位置 | 语义说明 |
 | --- | --- | --- |
 | `VAPID_NOT_CONFIGURED` | `GET /api/v1/push/config`（`reason`） | 服务端尚未注入 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_JWK` / `VAPID_SUBJECT`，前端降级为页内提醒 |
-| `NODE_DEFAULT_CHANNEL_UNBOUND` | `native_events.notify_error` | 节点未绑定 `default_notify_key_id` 且无任何匹配 Web Push 订阅，`notify_status` 记为 `skipped` |
-| `DEFAULT_CHANNEL_INVALID_OR_REVOKED` | `native_events.notify_error` | 节点绑定的 `default_notify_key_id` 已吊销或无效，且无任何匹配 Web Push 订阅，`notify_status` 记为 `failed` |
-| `CHANNEL_UNBOUND_OR_REVOKED` | `notification_deliveries.error_code` | 异步投递消费期复核发现目标 `api_keys` 已吊销、解绑或无加密 Webhook，或 `discord_transport = 'bot'` 渠道所引用的 Bot 已删除、已停用或绑定 Key 已吊销（Fail-Closed） |
-| `WEBHOOK_DELIVERY_FAILED` | `notification_deliveries.error_code` | Bot / Legacy Webhook 投递在退避重试耗尽后仍返回非 `2xx` 或超时 |
+| `NODE_DEFAULT_CHANNEL_UNBOUND` | `native_events.notify_error`（历史只读） | `0013` 迁移前节点未绑定 `default_notify_key_id` 的历史审计诊断码；`0013` 后新事件不再写入 |
+| `DEFAULT_CHANNEL_INVALID_OR_REVOKED` | `native_events.notify_error`（历史只读） | `0013` 迁移前节点默认通道失效的历史审计诊断码；`0013` 后新事件改由 `CHANNEL_UNBOUND_OR_REVOKED` 显影 |
+| `CHANNEL_UNBOUND_OR_REVOKED` | `notification_deliveries.error_code` / `native_events.notify_error` | 入库决策或投递消费期复核发现目标 `api_keys` 已吊销、解绑、无加密 Webhook 或无权访问目标节点，或 `discord_transport = 'bot'` 渠道所引用的 Bot 已删除、已停用或绑定 Key 已吊销，或遇到已退役的 `node_default` / `global_legacy` 路由模式（Fail-Closed） |
+| `WEBHOOK_DELIVERY_FAILED` | `notification_deliveries.error_code` | Bot Webhook 投递在退避重试耗尽后仍返回非 `2xx` 或超时 |
 | `SUBSCRIPTION_EXPIRED` | `notification_deliveries.error_code` | Push 网关返回 `404` / `410 Gone`，订阅已自动写入 `revoked_at` |
 | `PUSH_REJECTED_<status>` | `notification_deliveries.error_code` | Push 网关返回确定性客户端错误（如 `400`、`401`、`403`、`413`），不重试 |
 | `PUSH_UPSTREAM_TIMEOUT` | `notification_deliveries.error_code` | Push 网关返回 `429` / `5xx` 或网络超时，且 `5` 次退避重试均失败 |
-| `NO_MATCHING_CHANNELS` | `native_events.notify_error` | 节点已绑定默认通道但未命中事件过滤规则且无匹配 Web Push 订阅，`notify_status` 记为 `skipped` |
+| `NO_MATCHING_CHANNELS` | `native_events.notify_error` | 无任何匹配的启用路由规则与 Web Push 订阅，`notify_status` 记为 `skipped` |
 | `SUPERSEDED_BY_NEWER_TURN` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件在静默防抖窗内被同 `(node_id, agent, native_session_id)` 的更新事件覆盖消解，`status` 记为 `skipped` |
 | `SESSION_COOLDOWN_ACTIVE` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件命中同会话同通道冷却窗，已跳过外发（仍保留 Web 原生活动记录），`status` 记为 `skipped` |
 | `BARK_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Bark Server v2 投递被确定性拒绝（HTTP `4xx` 非 `429` 或 JSON `code >= 400`）或重试耗尽 |

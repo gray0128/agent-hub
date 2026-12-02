@@ -1,20 +1,25 @@
-import { isNodeVisibleToPrincipal } from "./auth";
-import { getNodeById, getRunById, listNativeEvents, listNodes, listRuns, parseStringArray } from "./db";
-import { actionButton, type DiscordButton, type DiscordMessage, discordText, linkButton, toActionRows } from "./discord";
+import { ACTIVE_RUN_STATUSES, NODE_ID_RE } from "@ahub/contracts";
+import { isNodeVisibleToPrincipal } from "../../auth";
+import { redactSecrets } from "../../redact";
+import { getAllowedAgentsForNode } from "../../shared/db-helpers";
 import {
-  DISCORD_EMBED_DESCRIPTION_MAX,
   extractProjectBasename,
-  formatMarkdownForDiscord,
   normalizeHubPublicUrl,
   normalizeWorkdirPath,
   truncateChars
-} from "./notify-channels";
-import { redactSecrets } from "./redact";
-import type { AuthPrincipal, Env, RunRecord, WorkspaceEntry } from "./types";
-import { NODE_ID_RE } from "./validation";
-
-// Read-only Discord views (03 §2.8.3): `status`, `nodes`, `inbox` and autocomplete. Everything is read with the
-// bound key's principal, so the same visibility rules as the REST API apply.
+} from "../../shared/ids";
+import { parseStringArray } from "../../shared/json";
+import {
+  DISCORD_EMBED_DESCRIPTION_MAX,
+  type DiscordButton,
+  type DiscordMessage,
+  formatMarkdownForDiscord
+} from "../../shared/notify-formatting";
+import type { AuthPrincipal, Env, RunRecord, WorkspaceEntry } from "../../types";
+import { listNativeEvents } from "../native-activity/repo";
+import { getNodeById, listNodes } from "../nodes/repo";
+import { getRunById, listRuns } from "../runs/repo";
+import { actionButton, discordText, linkButton, toActionRows } from "./protocol";
 
 export interface DiscordViewContext {
   env: Env;
@@ -81,13 +86,7 @@ export async function renderStatus(call: DiscordViewContext, runId: string | und
 export async function renderNodes(call: DiscordViewContext): Promise<DiscordMessage> {
   const nodes = await listNodes(call.env.DB, call.principal);
   const lines = nodes.map((n) => {
-    const agents = n.capabilities["agents"];
-    const enabled =
-      agents && typeof agents === "object"
-        ? Object.entries(agents as Record<string, { enabled?: unknown }>)
-            .filter(([, a]) => a?.enabled === true)
-            .map(([name]) => name)
-        : [];
+    const enabled = getAllowedAgentsForNode(n);
     return `${n.id} · ${n.status} · ${n.active_runs_count}/${n.max_concurrency} · ${enabled.join(",") || "-"}`;
   });
   return { embeds: [{ title: "节点", description: discordText(lines.join("\n") || "暂无可见节点", 2000) }] };
@@ -155,10 +154,6 @@ export async function renderInbox(call: DiscordViewContext): Promise<DiscordMess
   };
 }
 
-// ---------------------------------------------------------------------------
-// Autocomplete
-// ---------------------------------------------------------------------------
-
 interface Choice {
   name: string;
   value: string;
@@ -173,7 +168,7 @@ function matches(typed: string, ...haystack: string[]): boolean {
   return t === "" || haystack.some((h) => h.toLowerCase().includes(t));
 }
 
-const ACTIVE_STATUSES = new Set(["waiting", "queued", "claimed", "running", "needs_approval"]);
+const ACTIVE_STATUSES = new Set<string>(ACTIVE_RUN_STATUSES);
 const RETRYABLE_STATUSES = new Set(["failed", "cancelled"]);
 const RECENT_ACTIVITY_SCAN_LIMIT = 60;
 
@@ -324,6 +319,20 @@ export async function autocompleteChoices(
     const workspaces = node?.workspaces ?? [];
     const recentTsByKey = await loadRecentWorkspaceActivity(call, nodeId, workspaces);
     return rankWorkspaces(workspaces, recentTsByKey, typed).map((w) => choice(`${w.key} · ${w.path}`, w.key));
+  }
+  if (sub.name === "run" && focused.name === "agent") {
+    const nodeId = stringOption(sub.options, "node");
+    if (!nodeId || !NODE_ID_RE.test(nodeId) || !isNodeVisibleToPrincipal(call.principal, nodeId)) return [];
+    const node = await getNodeById(call.env.DB, nodeId);
+    if (!node) return [];
+    const q = typed.toLowerCase();
+    return getAllowedAgentsForNode(node)
+      .filter((name) => q === "" || name.startsWith(q))
+      .slice(0, 25)
+      .map((name) => {
+        const proto = node.capabilities.agents?.[name]?.protocol ?? "cli";
+        return choice(`${name} · ${proto}`, name);
+      });
   }
   if (focused.name === "run_id") {
     const allowed =

@@ -1,10 +1,41 @@
 const PREFIX_V1 = "v1";
+const PREFIX_V2 = "v2";
+const SUPPORTED_PREFIXES = new Set([PREFIX_V1, PREFIX_V2]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 export interface WebhookConfig {
   url: string;
   key?: string;
+}
+
+export interface WebhookKeyRing {
+  primary: string;
+  previous?: string;
+}
+
+export type EncryptionKeyInput = string | WebhookKeyRing;
+
+export function normalizeKeyRing(input: EncryptionKeyInput): WebhookKeyRing {
+  if (typeof input === "string") {
+    return { primary: input.trim() };
+  }
+  const primary = input.primary.trim();
+  const previous = input.previous?.trim() || undefined;
+  return {
+    primary,
+    ...(previous && previous !== primary ? { previous } : {})
+  };
+}
+
+export function getEnvKeyRing(env: {
+  WEBHOOK_ENCRYPTION_KEY?: string;
+  WEBHOOK_ENCRYPTION_KEY_PREV?: string;
+}): WebhookKeyRing {
+  return normalizeKeyRing({
+    primary: env.WEBHOOK_ENCRYPTION_KEY ?? "",
+    previous: env.WEBHOOK_ENCRYPTION_KEY_PREV
+  });
 }
 
 export function toBase64Url(bytes: Uint8Array): string {
@@ -75,32 +106,27 @@ async function deriveAesKey(
 }
 
 export async function encryptJsonSecret<T>(
-  secretMaterial: string,
-  payload: T
+  secretMaterial: EncryptionKeyInput,
+  payload: T,
+  options: { version?: "v1" | "v2" } = {}
 ): Promise<string> {
-  const aesKey = await deriveAesKey(secretMaterial, ["encrypt"]);
+  const ring = normalizeKeyRing(secretMaterial);
+  const aesKey = await deriveAesKey(ring.primary, ["encrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     aesKey,
     encoder.encode(JSON.stringify(payload))
   );
-  return `${PREFIX_V1}:${toBase64Url(iv)}:${toBase64Url(new Uint8Array(encrypted))}`;
+  const prefix = options.version === "v1" ? PREFIX_V1 : PREFIX_V2;
+  return `${prefix}:${toBase64Url(iv)}:${toBase64Url(new Uint8Array(encrypted))}`;
 }
 
-export async function decryptJsonSecret<T = unknown>(
+async function decryptRawWithSingleKey(
   secretMaterial: string,
-  ciphertext: string
-): Promise<T> {
-  const parts = ciphertext.trim().split(":");
-  if (parts.length !== 3 || parts[0] !== PREFIX_V1) {
-    throw new Error("Unsupported encrypted payload format");
-  }
-  const iv = fromBase64Url(parts[1]!);
-  const encryptedBytes = fromBase64Url(parts[2]!);
-  if (iv.length !== 12 || encryptedBytes.length === 0) {
-    throw new Error("Malformed encrypted payload");
-  }
+  iv: Uint8Array<ArrayBuffer>,
+  encryptedBytes: Uint8Array<ArrayBuffer>
+): Promise<string> {
   const aesKey = await deriveAesKey(secretMaterial, ["decrypt"]);
   const ivBuf = new Uint8Array(iv.length);
   ivBuf.set(iv);
@@ -111,11 +137,45 @@ export async function decryptJsonSecret<T = unknown>(
     aesKey,
     ctBuf
   );
-  return JSON.parse(decoder.decode(decrypted)) as T;
+  return decoder.decode(decrypted);
+}
+
+export async function decryptJsonSecret<T = unknown>(
+  secretMaterial: EncryptionKeyInput,
+  ciphertext: string
+): Promise<T> {
+  const parts = ciphertext.trim().split(":");
+  if (parts.length !== 3 || !SUPPORTED_PREFIXES.has(parts[0]!)) {
+    throw new Error("Unsupported encrypted payload format");
+  }
+  const iv = fromBase64Url(parts[1]!);
+  const encryptedBytes = fromBase64Url(parts[2]!);
+  if (iv.length !== 12 || encryptedBytes.length === 0) {
+    throw new Error("Malformed encrypted payload");
+  }
+
+  const ring = normalizeKeyRing(secretMaterial);
+  const keysToTry: string[] = [];
+  if (ring.primary) keysToTry.push(ring.primary);
+  if (ring.previous) keysToTry.push(ring.previous);
+  if (keysToTry.length === 0) {
+    throw new Error("WEBHOOK_ENCRYPTION_KEY is not configured");
+  }
+
+  let lastErr: unknown;
+  for (const candidateKey of keysToTry) {
+    try {
+      const plaintext = await decryptRawWithSingleKey(candidateKey, iv, encryptedBytes);
+      return JSON.parse(plaintext) as T;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Failed to decrypt encrypted payload");
 }
 
 export async function encryptWebhookConfig(
-  secretMaterial: string,
+  secretMaterial: EncryptionKeyInput,
   payload: WebhookConfig
 ): Promise<{ ciphertext: string; host: string }> {
   const parsedUrl = validateWebhookUrl(payload.url);
@@ -132,7 +192,7 @@ export async function encryptWebhookConfig(
 }
 
 export async function decryptWebhookConfig(
-  secretMaterial: string,
+  secretMaterial: EncryptionKeyInput,
   ciphertext: string
 ): Promise<WebhookConfig> {
   const raw = await decryptJsonSecret<unknown>(secretMaterial, ciphertext);

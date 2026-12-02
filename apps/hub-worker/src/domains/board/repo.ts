@@ -1,21 +1,21 @@
 import {
+  ACTOR_PROFILE_RE,
+  BOARD_CHANNEL_RE,
+  BOARD_MESSAGE_ID_RE,
+  BOARD_TOPIC_ID_RE,
+  NODE_ID_RE
+} from "@ahub/contracts";
+import {
   buildBoardPrefixNextHints,
   ensureBoardChannelAllowed,
   ensureBoardReadAllowed,
   isBoardChannelAllowed,
-  requireScope,
-  sanitizeNextHints
-} from "./auth";
-import {
-  getDeliveriesSummaryMap,
-  getNodeById,
-  listMatchingWebPushSubscriptions,
-  parseJsonObject,
-  parseStringArray,
-  recomputeSourceNotifyStatus
-} from "./db";
-import { listMatchingRouteDeliveryCandidates } from "./notify-channels";
-import { redactBoardData, redactSecrets } from "./redact";
+  requireScope
+} from "../../auth";
+import { redactBoardData, redactSecrets } from "../../redact";
+import { sanitizeNextHints } from "../../shared/errors";
+import { codePointLength, newId, nowIso, utf8ByteLength } from "../../shared/ids";
+import { parseJsonObject, parseStringArray } from "../../shared/json";
 import {
   type AuthPrincipal,
   type BoardChannelSummary,
@@ -29,27 +29,22 @@ import {
   type BoardTopic,
   type BoardTopicStatus,
   type DeliveriesSummary,
-  type DeliveryCandidate,
   type Env,
   HubError
-} from "./types";
-import { newId, nowIso } from "./ulid";
+} from "../../types";
 import {
-  ACTOR_PROFILE_RE,
-  BOARD_CHANNEL_RE,
-  BOARD_MESSAGE_ID_RE,
-  BOARD_TOPIC_ID_RE,
-  codePointLength,
-  DEFAULT_NODE_NOTIFY_EVENTS,
-  NODE_ID_RE,
-  type ParsedAnswerBoardQuestion,
-  type ParsedCreateBoardMessage,
-  type ParsedCreateBoardTopic,
-  type ParsedListBoardTopicsQuery,
-  type ParsedPatchBoardTopic,
-  type ParsedReorderBoardTopics,
-  utf8ByteLength
-} from "./validation";
+  enqueueBoardQuestionNotification,
+  enqueueDiscordCardSync,
+  getDeliveriesSummaryMap
+} from "../notifications/repo";
+import type {
+  ParsedAnswerBoardQuestion,
+  ParsedCreateBoardMessage,
+  ParsedCreateBoardTopic,
+  ParsedListBoardTopicsQuery,
+  ParsedPatchBoardTopic,
+  ParsedReorderBoardTopics
+} from "./schema";
 
 export interface BoardTopicRow {
   id: string;
@@ -101,6 +96,31 @@ export interface BoardEventRow {
   created_at: string;
 }
 
+export interface BoardSystemHandoffRun {
+  id: string;
+  thread_id: string;
+  plan_id?: string | null;
+  plan_key?: string | null;
+  status: string;
+  node_id: string;
+  workdir: string;
+  agent: string;
+  summary: string;
+  output_md: string;
+  duration_ms: number;
+  error_code: string;
+  error_message: string;
+  actor_profile?: string;
+  board_topic_id?: string | null;
+}
+
+export interface SystemRunHandoffResult {
+  topic: BoardTopic;
+  message: BoardMessage;
+  cursor: number;
+  openBoardQuestionCount: number;
+}
+
 const SAFE_EXTERNAL_REF_RE = /^[A-Za-z0-9._:#/-]{1,200}$/;
 
 function parseBoardLabelsJson(raw: string): Record<string, string> {
@@ -129,7 +149,10 @@ function buildSafeReadChannelNext(channel: string, externalRef?: string): string
 function buildSafeReadTopicNext(channel: string, topicId: string): string[] {
   if (!BOARD_CHANNEL_RE.test(channel)) return [];
   if (BOARD_TOPIC_ID_RE.test(topicId)) {
-    return sanitizeNextHints([`ahub board read --topic ${topicId} --json`, `ahub board read ${channel} --json`]);
+    return sanitizeNextHints([
+      `ahub board read --topic ${topicId} --json`,
+      `ahub board read ${channel} --json`
+    ]);
   }
   return sanitizeNextHints([`ahub board read ${channel} --json`]);
 }
@@ -770,104 +793,6 @@ export async function listBoardTopicMessages(
   };
 }
 
-async function enqueueBoardQuestionNotification(
-  db: D1Database,
-  env: Env,
-  message: BoardMessage,
-  topic: BoardTopic
-): Promise<boolean> {
-  const candidates: DeliveryCandidate[] = [];
-
-  if (message.source_node !== "") {
-    const node = await getNodeById(db, message.source_node);
-    if (node?.default_notify_key_id && node.default_notify_valid) {
-      const botEvents = node.default_notify_events ?? DEFAULT_NODE_NOTIFY_EVENTS;
-      if (botEvents.includes("board_question_opened")) {
-        candidates.push({
-          channelKind: "bot_webhook",
-          channelId: node.default_notify_key_id,
-          channelLabel: node.default_notify_key_name || node.default_notify_key_id,
-          targetHost: node.default_notify_webhook_host || "",
-          routeMode: "node_default"
-        });
-      }
-    }
-  }
-
-  // Pass null when source_node is empty so ONLY subscriptions with node_filter_json === [] match
-  // (never pass fallback "board" into listMatchingWebPushSubscriptions).
-  const pushSubs = await listMatchingWebPushSubscriptions(
-    db,
-    message.source_node !== "" ? message.source_node : null,
-    "board_question_opened"
-  );
-  for (const sub of pushSubs) {
-    candidates.push({
-      channelKind: "web_push",
-      channelId: sub.id,
-      channelLabel: sub.label,
-      targetHost: sub.endpoint_host,
-      routeMode: "web_push"
-    });
-  }
-
-  const routeCandidates = await listMatchingRouteDeliveryCandidates(db, {
-    nodeId: message.source_node !== "" ? message.source_node : null,
-    boardChannel: topic.channel,
-    filterKey: "board_question_opened"
-  });
-  const seen = new Set(candidates.map((c) => `${c.channelKind}:${c.channelId}`));
-  for (const rc of routeCandidates) {
-    const key = `${rc.channelKind}:${rc.channelId}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      candidates.push(rc);
-    }
-  }
-
-  if (candidates.length === 0) {
-    return false;
-  }
-
-  const now = nowIso();
-  const deliveryNodeId = message.source_node || "board";
-  let enqueuedAny = false;
-  for (const cand of candidates) {
-    const dlvId = newId("dlv");
-    const res = await db
-      .prepare(
-        `INSERT OR IGNORE INTO notification_deliveries (
-           id, source_kind, source_id, trigger_event, node_id,
-           channel_kind, channel_id, channel_label, target_host, route_mode,
-           status, attempts, http_status, error_code, error_message, sent_at, created_at, updated_at
-         ) VALUES (
-           ?1, 'board_message', ?2, 'question_opened', ?3,
-           ?4, ?5, ?6, ?7, ?8,
-           'queued', 0, NULL, '', '', NULL, ?9, ?9
-         )`
-      )
-      .bind(
-        dlvId,
-        message.id,
-        deliveryNodeId,
-        cand.channelKind,
-        cand.channelId,
-        cand.channelLabel,
-        cand.targetHost,
-        cand.routeMode,
-        now
-      )
-      .run();
-    if ((res.meta.changes ?? 0) === 1) {
-      await env.NOTIFY_QUEUE.send({ kind: "delivery", delivery_id: dlvId });
-      enqueuedAny = true;
-    }
-  }
-
-  await recomputeSourceNotifyStatus(db, "board_message", message.id);
-  return enqueuedAny;
-}
-
 export async function postBoardMessage(
   db: D1Database,
   env: Env,
@@ -1088,12 +1013,16 @@ export async function postBoardMessage(
     db.prepare(`SELECT * FROM board_messages WHERE id = ?1 LIMIT 1`).bind(messageId).first<BoardMessageRow>()
   ]);
 
-  let hydratedTopic = await hydrateBoardTopic(db, freshTopicRow!);
+  const hydratedTopic = await hydrateBoardTopic(db, freshTopicRow!);
   let message = mapBoardMessageRow(freshMsgRow!);
 
   // Push Boundary: ONLY kind = 'question' triggers notification_deliveries & NOTIFY_QUEUE
   if (isQuestion) {
-    await enqueueBoardQuestionNotification(db, env, message, hydratedTopic);
+    await enqueueBoardQuestionNotification(db, env, {
+      messageId: message.id,
+      sourceNode: message.source_node,
+      boardChannel: hydratedTopic.channel
+    });
     const summaryMap = await getDeliveriesSummaryMap(db, "board_message", [message.id]);
     const summary = summaryMap.get(message.id);
     if (summary) {
@@ -1116,7 +1045,8 @@ export async function answerBoardQuestion(
   db: D1Database,
   principal: AuthPrincipal,
   questionId: string,
-  input: ParsedAnswerBoardQuestion
+  input: ParsedAnswerBoardQuestion,
+  env?: Env
 ): Promise<{
   topic: BoardTopic;
   question: BoardMessage;
@@ -1187,32 +1117,8 @@ export async function answerBoardQuestion(
   );
   const now = nowIso();
 
-  // CRITICAL FK ORDERING:
-  // Single-statement CAS FIRST with answered_message_id = NULL (because answerMsgId does not exist yet
-  // and board_messages.answered_message_id REFERENCES board_messages(id) ON DELETE SET NULL under PRAGMA foreign_keys = ON).
-  const casRes = await db
-    .prepare(
-      `UPDATE board_messages
-       SET question_state = 'answered',
-           answered_message_id = NULL,
-           answered_at = ?1
-       WHERE id = ?2 AND kind = 'question' AND question_state = 'open'`
-    )
-    .bind(now, questionId)
-    .run();
-
-  if ((casRes.meta.changes ?? 0) === 0) {
-    throw new HubError(
-      409,
-      "INVALID_STATE_TRANSITION",
-      `Question '${questionId}' is no longer open.`,
-      undefined,
-      buildSafeReadTopicNext(existing.channel, existing.topic_id)
-    );
-  }
-
   const answerMsgId = newId("msg");
-  await db.batch([
+  const batchResults = await db.batch([
     db
       .prepare(
         `INSERT INTO board_messages (
@@ -1221,12 +1127,18 @@ export async function answerBoardQuestion(
            text_md, data_json, idempotency_key,
            question_state, question_options_json, question_expires_at,
            answered_message_id, answered_at, created_at
-         ) VALUES (
-           ?1, ?2, ?3, COALESCE((SELECT MAX(seq) FROM board_messages WHERE topic_id = ?2), 0) + 1, 'answer', ?4,
+         )
+         SELECT
+           ?1, ?2, ?3,
+           COALESCE((SELECT MAX(seq) FROM board_messages WHERE topic_id = ?2), 0) + 1,
+           'answer', ?4,
            'admin', ?5, ?6, '',
            ?7, ?8, NULL,
            '', '[]', NULL,
            NULL, NULL, ?9
+         WHERE EXISTS (
+           SELECT 1 FROM board_messages
+           WHERE id = ?4 AND kind = 'question' AND question_state = 'open'
          )`
       )
       .bind(
@@ -1243,21 +1155,36 @@ export async function answerBoardQuestion(
     db
       .prepare(
         `UPDATE board_messages
-         SET answered_message_id = ?1
-         WHERE id = ?2`
+         SET question_state = 'answered',
+             answered_message_id = ?1,
+             answered_at = ?2
+         WHERE id = ?3
+           AND kind = 'question'
+           AND question_state = 'open'
+           AND EXISTS (SELECT 1 FROM board_messages WHERE id = ?1)`
       )
-      .bind(answerMsgId, questionId),
+      .bind(answerMsgId, now, questionId),
     db
       .prepare(
         `INSERT INTO board_events (channel, topic_id, message_id, event_type, actor_profile, created_at)
-         VALUES (?1, ?2, ?3, 'question.answered', ?4, ?5)`
+         SELECT ?1, ?2, ?3, 'question.answered', ?4, ?5
+         WHERE EXISTS (
+           SELECT 1 FROM board_messages
+           WHERE id = ?3 AND answered_message_id = ?6
+         )`
       )
-      .bind(existing.channel, existing.topic_id, questionId, input.actorProfile, now),
+      .bind(existing.channel, existing.topic_id, questionId, input.actorProfile, now, answerMsgId),
     db
       .prepare(
         `UPDATE board_topics
          SET last_message_id = ?1,
-             last_event_cursor = last_insert_rowid(),
+             last_event_cursor = COALESCE(
+               (
+                 SELECT MAX(cursor) FROM board_events
+                 WHERE topic_id = ?3 AND message_id = ?4 AND event_type = 'question.answered'
+               ),
+               last_event_cursor
+             ),
              updated_at = ?2,
              status = CASE
                WHEN status = 'blocked'
@@ -1277,10 +1204,28 @@ export async function answerBoardQuestion(
                THEN ''
                ELSE previous_status
              END
-         WHERE id = ?3`
+         WHERE id = ?3
+           AND EXISTS (
+             SELECT 1 FROM board_messages
+             WHERE id = ?4 AND answered_message_id = ?1
+           )`
       )
-      .bind(answerMsgId, now, existing.topic_id)
+      .bind(answerMsgId, now, existing.topic_id, questionId)
   ]);
+
+  if ((batchResults[1]?.meta.changes ?? 0) === 0) {
+    throw new HubError(
+      409,
+      "INVALID_STATE_TRANSITION",
+      `Question '${questionId}' is no longer open.`,
+      undefined,
+      buildSafeReadTopicNext(existing.channel, existing.topic_id)
+    );
+  }
+
+  if (env) {
+    await enqueueDiscordCardSync(env, "board_message", questionId);
+  }
 
   const [freshTopicRow, freshQuestionRow, freshAnswerRow, openBoardQuestionCount] = await Promise.all([
     db
@@ -1320,7 +1265,6 @@ export async function listBoardEvents(
   }
 ): Promise<{ events: BoardEvent[]; nextCursor: number }> {
   if (query.topicId) {
-    // Validates 404 + channel prefix 403
     await getBoardTopicById(db, principal, query.topicId);
   }
   if (query.channel) {
@@ -1355,8 +1299,7 @@ export async function listBoardEvents(
   const events = (res.results ?? [])
     .filter((r) => isBoardChannelAllowed(principal, r.channel))
     .map(mapBoardEventRow);
-  const nextCursor =
-    events.length > 0 ? events[events.length - 1]!.cursor : query.afterCursor;
+  const nextCursor = events.length > 0 ? events[events.length - 1]!.cursor : query.afterCursor;
   return { events, nextCursor };
 }
 
@@ -1511,7 +1454,8 @@ export async function listMissedTopicStreamFrames(
 
 export async function expireOpenBoardQuestions(
   db: D1Database,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  env?: Env
 ): Promise<Array<{ topic: BoardTopic; message: BoardMessage; cursor: number }>> {
   const now = new Date(nowMs).toISOString();
   const expiredRes = await db
@@ -1579,6 +1523,10 @@ export async function expireOpenBoardQuestions(
         .bind(now, row.topic_id)
     ]);
 
+    if (env) {
+      await enqueueDiscordCardSync(env, "board_message", row.id);
+    }
+
     const [freshTopicRow, freshMsgRow] = await Promise.all([
       db.prepare(`SELECT * FROM board_topics WHERE id = ?1 LIMIT 1`).bind(row.topic_id).first<BoardTopicRow>(),
       db.prepare(`SELECT * FROM board_messages WHERE id = ?1 LIMIT 1`).bind(row.id).first<BoardMessageRow>()
@@ -1611,7 +1559,6 @@ export async function pruneExpiredBoardEvents(
       : 500;
   const cutoffIso = new Date(nowMs - days * 86_400_000).toISOString();
 
-  // Never delete board_topics or board_messages entities — only old board_events and expired board_message deliveries.
   const results = await db.batch([
     db
       .prepare(
@@ -1653,31 +1600,6 @@ export function buildForbiddenBoardScopeError(principal: AuthPrincipal, channel:
     undefined,
     hints.length > 0 ? hints : undefined
   );
-}
-
-export interface BoardSystemHandoffRun {
-  id: string;
-  thread_id: string;
-  plan_id?: string | null;
-  plan_key?: string | null;
-  status: string;
-  node_id: string;
-  workdir: string;
-  agent: string;
-  summary: string;
-  output_md: string;
-  duration_ms: number;
-  error_code: string;
-  error_message: string;
-  actor_profile?: string;
-  board_topic_id?: string | null;
-}
-
-export interface SystemRunHandoffResult {
-  topic: BoardTopic;
-  message: BoardMessage;
-  cursor: number;
-  openBoardQuestionCount: number;
 }
 
 function truncateCodePoints(text: string, maxCodePoints: number): string {

@@ -1,143 +1,50 @@
 import { requireScope } from "./auth";
-import { answerBoardQuestion } from "./board";
+import { answerBoardQuestion } from "./domains/board/repo";
+import type { ParsedAnswerBoardQuestion } from "./domains/board/schema";
+import { ackNativeEvent } from "./domains/native-activity/repo";
+import { retryRun } from "./domains/plans/repo";
+import type { ParsedRetryRun } from "./domains/plans/schema";
 import {
-  ackNativeEvent,
   cancelRun,
   createRun,
   hydrateRunRecord,
   hydrateRunRecords,
-  resolveRunApproval,
-  type RunRow
-} from "./db";
-import { retryRun } from "./plans";
-import type {
-  AuthPrincipal,
-  BoardMessage,
-  BoardTopic,
-  Env,
-  NativeEventRecord,
-  NodeRecord,
-  NotificationDeliveryRecord,
-  RunRecord,
-  RunStatus
-} from "./types";
-import type {
-  ParsedAnswerBoardQuestion,
-  ParsedCreateRun,
-  ParsedRetryRun,
-  ResolveRunInput
-} from "./validation";
+  resolveRunApproval
+} from "./domains/runs/repo";
+import type { ParsedCreateRun, ResolveRunInput } from "./domains/runs/schema";
+import type { RunRow } from "./shared/db-helpers";
+import {
+  abortRunsInDo,
+  broadcastBoardAnswer,
+  broadcastBoardMessage,
+  broadcastBoardTopic,
+  broadcastDelivery,
+  broadcastNativeEvent,
+  broadcastNode,
+  broadcastRun,
+  doPost,
+  getNodeHubStub,
+  wakeNodeInDo,
+  wakeNodesCoalesced
+} from "./shared/do-client";
+import type { AuthPrincipal, Env, RunRecord } from "./types";
 
-// Domain actions that every entry point (REST routes and the Discord interactions endpoint) must run with the
-// same side effects: node wake-ups, process-group aborts and NodeHub broadcasts. Keeping them here is what
-// guarantees a Discord click and a Web click converge on identical D1 + stream state.
+export {
+  broadcastBoardAnswer,
+  broadcastBoardMessage,
+  broadcastBoardTopic,
+  broadcastDelivery,
+  broadcastNativeEvent,
+  broadcastNode,
+  broadcastRun,
+  doPost,
+  getNodeHubStub,
+  wakeNodesCoalesced
+};
 
-export function getNodeHubStub(env: Env): DurableObjectStub {
-  const id = env.NODE_HUB.idFromName("global");
-  return env.NODE_HUB.get(id);
-}
-
-export async function doPost(env: Env, path: string, body: unknown): Promise<void> {
-  const stub = getNodeHubStub(env);
-  await stub.fetch(`https://node-hub${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
-}
-
-export async function broadcastRun(env: Env, run: RunRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-run", { run }).catch(() => undefined);
-}
-
-export async function wakeNodesCoalesced(
-  env: Env,
-  runs: ReadonlyArray<{ id: string; node_id: string; status: RunStatus }>
-): Promise<void> {
-  const firstRunByNode = new Map<string, string>();
-  for (const r of runs) {
-    if (r.status === "queued" && !firstRunByNode.has(r.node_id)) {
-      firstRunByNode.set(r.node_id, r.id);
-    }
-  }
-  for (const [nodeId, runId] of firstRunByNode) {
-    await doPost(env, "/internal/wake", {
-      node_id: nodeId,
-      reason: "run_queued",
-      run_id: runId
-    }).catch(() => undefined);
-  }
-}
-
-export async function broadcastNode(env: Env, node: NodeRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-node", { node }).catch(() => undefined);
-}
-
-export async function broadcastNativeEvent(
-  env: Env,
-  event: NativeEventRecord,
-  openInteractionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-native-event", {
-    event,
-    ...(openInteractionCount !== undefined ? { open_interaction_count: openInteractionCount } : {})
-  }).catch(() => undefined);
-}
-
-export async function broadcastDelivery(env: Env, delivery: NotificationDeliveryRecord): Promise<void> {
-  await doPost(env, "/internal/broadcast-delivery", { delivery }).catch(() => undefined);
-}
-
-export async function broadcastBoardTopic(
-  env: Env,
-  topic: BoardTopic,
-  cursor?: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-topic", {
-    topic,
-    ...(cursor !== undefined ? { cursor } : {}),
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
-}
-
-export async function broadcastBoardMessage(
-  env: Env,
-  message: BoardMessage,
-  topic: BoardTopic | undefined,
-  cursor: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-message", {
-    message,
-    ...(topic ? { topic } : {}),
-    cursor,
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
-}
-
-export async function broadcastBoardAnswer(
-  env: Env,
-  question: BoardMessage,
-  answer: BoardMessage,
-  topic: BoardTopic | undefined,
-  cursor: number,
-  openBoardQuestionCount?: number
-): Promise<void> {
-  await doPost(env, "/internal/broadcast-board-answer", {
-    question,
-    answer,
-    ...(topic ? { topic } : {}),
-    cursor,
-    ...(openBoardQuestionCount !== undefined
-      ? { open_board_question_count: openBoardQuestionCount }
-      : {})
-  }).catch(() => undefined);
-}
+// Domain actions shared by REST routes and the Discord interactions endpoint.
+// All post-D1-commit DO calls use bestEffortDoPost so transient DO failures never convert
+// committed D1 writes into HTTP 500.
 
 export async function performCreateRun(
   env: Env,
@@ -153,11 +60,7 @@ export async function performCreateRun(
   });
   if (!deduplicated) {
     if (run.status !== "waiting") {
-      await doPost(env, "/internal/wake", {
-        node_id: run.node_id,
-        reason: "run_queued",
-        run_id: run.id
-      });
+      await wakeNodeInDo(env, run.node_id, "run_queued", run.id);
     }
     await broadcastRun(env, record);
   }
@@ -172,10 +75,11 @@ export async function performResolveRun(
 ): Promise<{ record: RunRecord; alreadyTerminal: boolean }> {
   const resolveRes = await resolveRunApproval(env.DB, env, principal, runId, body);
   if (!resolveRes.alreadyTerminal) {
-    await doPost(env, "/internal/abort", {
-      targets: [{ nodeId: resolveRes.run.node_id, runId: resolveRes.run.id }],
-      reason: "approval_resolved"
-    }).catch(() => undefined);
+    await abortRunsInDo(
+      env,
+      [{ nodeId: resolveRes.run.node_id, runId: resolveRes.run.id }],
+      "approval_resolved"
+    );
   }
   const [record, wokenRecords, waitingDepRecords] = await Promise.all([
     hydrateRunRecord(env.DB, resolveRes.run, {
@@ -221,8 +125,8 @@ export async function performCancelRun(
   principal: AuthPrincipal,
   runId: string,
   body: { cascade: boolean; reason: string }
-): Promise<RunRecord[]> {
-  const { cancelledRuns, abortTargets, waitingDependents, boardHandoffs } = await cancelRun(
+): Promise<{ cancelledRuns: RunRecord[]; targetRun: RunRecord }> {
+  const { cancelledRuns, targetRun, abortTargets, waitingDependents, boardHandoffs } = await cancelRun(
     env.DB,
     env,
     principal,
@@ -230,22 +134,31 @@ export async function performCancelRun(
     body
   );
   if (abortTargets.length > 0) {
-    await doPost(env, "/internal/abort", { targets: abortTargets, reason: body.reason });
+    await abortRunsInDo(env, abortTargets, body.reason);
   }
   const [mapped, waitingDepRecords] = await Promise.all([
     hydrateRunRecords(env.DB, cancelledRuns, { view: "summary", includeDeliveries: true }),
     hydrateRunRecords(env.DB, waitingDependents, { view: "summary", includeDeliveries: true })
   ]);
+  const targetRecord =
+    mapped.find((r) => r.id === targetRun.id) ??
+    (await hydrateRunRecord(env.DB, targetRun, { view: "summary", includeDeliveries: true }));
   for (const r of mapped) {
     await broadcastRun(env, r);
   }
   for (const handoff of boardHandoffs) {
-    await broadcastBoardMessage(env, handoff.message, handoff.topic, handoff.cursor, handoff.openBoardQuestionCount);
+    await broadcastBoardMessage(
+      env,
+      handoff.message,
+      handoff.topic,
+      handoff.cursor,
+      handoff.openBoardQuestionCount
+    );
   }
   for (const depRec of waitingDepRecords) {
     await broadcastRun(env, depRec);
   }
-  return mapped;
+  return { cancelledRuns: mapped, targetRun: targetRecord };
 }
 
 export async function performRetryRun(
@@ -258,11 +171,7 @@ export async function performRetryRun(
   const res = await retryRun(env.DB, env, principal, runId, body, headerIdempotencyKey);
   if (!res.deduplicated) {
     if (res.newRunRow.status === "queued") {
-      await doPost(env, "/internal/wake", {
-        node_id: res.newRunRow.node_id,
-        reason: "run_queued",
-        run_id: res.newRunRow.id
-      });
+      await wakeNodeInDo(env, res.newRunRow.node_id, "run_queued", res.newRunRow.id);
     }
     await broadcastRun(env, res.run);
     for (const depRec of res.reboundRuns) {
@@ -279,7 +188,7 @@ export async function performAnswerBoardQuestion(
   messageId: string,
   body: ParsedAnswerBoardQuestion
 ): Promise<Awaited<ReturnType<typeof answerBoardQuestion>>> {
-  const res = await answerBoardQuestion(env.DB, principal, messageId, body);
+  const res = await answerBoardQuestion(env.DB, principal, messageId, body, env);
   ctx.waitUntil(
     broadcastBoardAnswer(env, res.question, res.answer, res.topic, res.cursor, res.openBoardQuestionCount)
   );
@@ -294,7 +203,7 @@ export async function performAckNativeEvent(
   scope: "single" | "session"
 ): Promise<Awaited<ReturnType<typeof ackNativeEvent>>> {
   requireScope(principal, ["admin"]);
-  const res = await ackNativeEvent(env.DB, eventId, scope);
+  const res = await ackNativeEvent(env.DB, eventId, scope, env);
   ctx.waitUntil(broadcastNativeEvent(env, res.event, res.openInteractionCount));
   return res;
 }

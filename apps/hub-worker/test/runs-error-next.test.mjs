@@ -226,7 +226,7 @@ async function seedAdminAndNode(harness) {
   await harness.db
     .prepare(
       `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at)
-       VALUES ('macmini', 'macmini', 'darwin', 'arm64', '0.1.8', '{}', ?1, 'online', 2, 0, ?2, ?2, ?2)`
+       VALUES ('macmini', 'macmini', 'darwin', 'arm64', '0.1.8', '{"agents":{"agy":{"enabled":true,"available":true},"codex":{"enabled":true,"available":true}}}', ?1, 'online', 2, 0, ?2, ?2, ?2)`
     )
     .bind(workspaces, now)
     .run();

@@ -1,12 +1,26 @@
-import { normalizeHubPublicUrl, truncateChars } from "./notify-channels";
-import { redactSecrets } from "./redact";
-import type { ApiScope, Env } from "./types";
+import { SNOWFLAKE_RE } from "@ahub/contracts";
+import { redactSecrets } from "../../redact";
+import { normalizeHubPublicUrl, truncateChars } from "../../shared/ids";
+import type {
+  DiscordActionRow,
+  DiscordButton,
+  DiscordCardSubject,
+  DiscordEmbed,
+  DiscordEmbedField,
+  DiscordMessage
+} from "../../shared/notify-formatting";
+import type { ApiScope, Env } from "../../types";
 
-// Shared Discord primitives for RFC-0002: request signature verification, `custom_id` v1 encoding,
-// the registered command tree, message/component shapes and the outbound REST call. Everything here is
-// either pure or a thin fetch wrapper so the apps, interactions and queue modules agree on one encoding.
+export { SNOWFLAKE_RE };
+export type {
+  DiscordActionRow,
+  DiscordButton,
+  DiscordCardSubject,
+  DiscordEmbed,
+  DiscordEmbedField,
+  DiscordMessage
+};
 
-export const SNOWFLAKE_RE = /^[0-9]{17,20}$/;
 export const DISCORD_DEFAULT_API_BASE = "https://discord.com/api/v10";
 export const DISCORD_TIMESTAMP_WINDOW_SEC = 300;
 export const DISCORD_MAX_BODY_BYTES = 65536;
@@ -24,7 +38,6 @@ export function getDiscordApiHost(env: Pick<Env, "DISCORD_API_BASE">): string {
   return new URL(getDiscordApiBase(env)).host;
 }
 
-/** Discord Link Buttons (`style: 5`) require an http(s) URL <= 512 chars without whitespace or unencoded brackets. */
 export function validDiscordLinkUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (
@@ -40,7 +53,11 @@ export function validDiscordLinkUrl(raw: string): string | null {
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
       return null;
     }
-    if (BRACKETS_RE.test(`${parsed.username}${parsed.password}${parsed.pathname}${parsed.search}${parsed.hash}`)) {
+    if (
+      BRACKETS_RE.test(
+        `${parsed.username}${parsed.password}${parsed.pathname}${parsed.search}${parsed.hash}`
+      )
+    ) {
       return null;
     }
     return trimmed;
@@ -48,10 +65,6 @@ export function validDiscordLinkUrl(raw: string): string | null {
     return null;
   }
 }
-
-// ---------------------------------------------------------------------------
-// Signature verification
-// ---------------------------------------------------------------------------
 
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
   if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) return null;
@@ -67,7 +80,6 @@ export function isFreshDiscordTimestamp(raw: string | null, nowSec: number): boo
   return Math.abs(nowSec - Number.parseInt(raw, 10)) <= DISCORD_TIMESTAMP_WINDOW_SEC;
 }
 
-/** Ed25519 check of `timestamp + rawBody` against the application's public key (Discord request signing). */
 export async function verifyDiscordSignature(
   publicKeyHex: string,
   signatureHex: string | null,
@@ -79,7 +91,9 @@ export async function verifyDiscordSignature(
   const sigBytes = hexToBytes(signatureHex);
   if (!keyBytes || keyBytes.length !== 32 || !sigBytes) return false;
   try {
-    const key = await crypto.subtle.importKey("raw", keyBytes, { name: "Ed25519" }, false, ["verify"]);
+    const key = await crypto.subtle.importKey("raw", keyBytes, { name: "Ed25519" }, false, [
+      "verify"
+    ]);
     return await crypto.subtle.verify(
       { name: "Ed25519" },
       key,
@@ -90,10 +104,6 @@ export async function verifyDiscordSignature(
     return false;
   }
 }
-
-// ---------------------------------------------------------------------------
-// custom_id v1
-// ---------------------------------------------------------------------------
 
 export type DiscordCustomId =
   | { action: "ans"; messageId: string; optionIndex: number }
@@ -129,7 +139,6 @@ export function encodeCustomId(id: DiscordCustomId): string {
 const CUSTOM_ID_V1_RE =
   /^ahub:v1:(?:(ans):(msg_[A-Za-z0-9]+):([0-7])|(ansm):(msg_[A-Za-z0-9]+)|(res):(run_[A-Za-z0-9]+)|(can):(run_[A-Za-z0-9]+)(:confirm)?|(rty):(run_[A-Za-z0-9]+)|(ack):(evt_[A-Za-z0-9]+)|(run):([0-9]{17,20}):confirm|(runp):([0-9]{17,20}))$/;
 
-/** Returns null for anything that is not exactly a v1 custom_id; callers answer that with the stale-card text. */
 export function parseCustomId(raw: unknown): DiscordCustomId | null {
   if (typeof raw !== "string" || raw.length > 100) return null;
   const m = CUSTOM_ID_V1_RE.exec(raw);
@@ -144,48 +153,15 @@ export function parseCustomId(raw: unknown): DiscordCustomId | null {
   return { action: "runp", draftId: m[18]! };
 }
 
-// ---------------------------------------------------------------------------
-// Message shapes
-// ---------------------------------------------------------------------------
-
-export interface DiscordEmbedField {
-  name: string;
-  value: string;
-  inline?: boolean;
-}
-
-export interface DiscordEmbed {
-  title?: string;
-  description?: string;
-  url?: string;
-  color?: number;
-  fields?: DiscordEmbedField[];
-  footer?: { text: string };
-  timestamp?: string;
-}
-
-export type DiscordButton =
-  | { type: 2; style: 1 | 2 | 3 | 4; label: string; custom_id: string }
-  | { type: 2; style: 5; label: string; url: string };
-
-export interface DiscordActionRow {
-  type: 1;
-  components: DiscordButton[];
-}
-
-export interface DiscordMessage {
-  content?: string;
-  embeds?: DiscordEmbed[];
-  components?: DiscordActionRow[];
-  flags?: number;
-}
-
-/** Every string that leaves for Discord goes through redaction and the field's length cap. */
 export function discordText(input: string, maxChars: number): string {
   return truncateChars(redactSecrets(input).trim(), maxChars);
 }
 
-export function actionButton(label: string, id: DiscordCustomId, style: 1 | 2 | 3 | 4): DiscordButton {
+export function actionButton(
+  label: string,
+  id: DiscordCustomId,
+  style: 1 | 2 | 3 | 4
+): DiscordButton {
   return { type: 2, style, label: discordText(label, 80) || "-", custom_id: encodeCustomId(id) };
 }
 
@@ -193,7 +169,6 @@ export function linkButton(label: string, url: string): DiscordButton {
   return { type: 2, style: 5, label: discordText(label, 80) || "-", url };
 }
 
-/** Packs buttons into action rows of at most 5, capped at Discord's 5 rows per message. */
 export function toActionRows(buttons: readonly DiscordButton[]): DiscordActionRow[] {
   const rows: DiscordActionRow[] = [];
   for (let i = 0; i < buttons.length && rows.length < 5; i += 5) {
@@ -202,16 +177,6 @@ export function toActionRows(buttons: readonly DiscordButton[]): DiscordActionRo
   return rows;
 }
 
-// ---------------------------------------------------------------------------
-// Outbound interactive cards (03 §4.5 event-to-button mapping)
-// ---------------------------------------------------------------------------
-
-export type DiscordCardSubject =
-  | { kind: "board_question"; messageId: string; options: readonly string[] }
-  | { kind: "run"; runId: string; trigger: string; remoteControlUrl: string }
-  | { kind: "native_event"; eventId: string; eventKind: string }
-  | { kind: "test" };
-
 export function buildCardButtons(
   subject: DiscordCardSubject,
   keyScope: ApiScope,
@@ -219,14 +184,17 @@ export function buildCardButtons(
   fallbackUrl?: string
 ): DiscordButton[] {
   const canAdmin = keyScope === "admin";
-  const safeViewUrl = validDiscordLinkUrl(viewUrl) ?? (fallbackUrl ? validDiscordLinkUrl(fallbackUrl) : null) ?? viewUrl;
+  const safeViewUrl =
+    validDiscordLinkUrl(viewUrl) ?? (fallbackUrl ? validDiscordLinkUrl(fallbackUrl) : null) ?? viewUrl;
   switch (subject.kind) {
     case "board_question": {
       const actions = canAdmin
         ? [
             ...subject.options
               .slice(0, 8)
-              .map((opt, i) => actionButton(opt, { action: "ans", messageId: subject.messageId, optionIndex: i }, 1)),
+              .map((opt, i) =>
+                actionButton(opt, { action: "ans", messageId: subject.messageId, optionIndex: i }, 1)
+              ),
             actionButton("自定义回答", { action: "ansm", messageId: subject.messageId }, 2)
           ]
         : [];
@@ -242,7 +210,10 @@ export function buildCardButtons(
         ];
       }
       if (subject.trigger === "failed") {
-        return [actionButton("重试", { action: "rty", runId: subject.runId }, 1), linkButton("在 Web 查看", safeViewUrl)];
+        return [
+          actionButton("重试", { action: "rty", runId: subject.runId }, 1),
+          linkButton("在 Web 查看", safeViewUrl)
+        ];
       }
       return [linkButton("在 Web 查看", safeViewUrl)];
     case "native_event":
@@ -258,7 +229,6 @@ export function buildCardButtons(
   }
 }
 
-/** Keeps only Link Buttons, the shape a card takes once its action has been taken or went stale. */
 export function linkButtonsOnly(rows: unknown): DiscordButton[] {
   if (!Array.isArray(rows)) return [];
   const out: DiscordButton[] = [];
@@ -274,10 +244,6 @@ export function linkButtonsOnly(rows: unknown): DiscordButton[] {
   }
   return out;
 }
-
-// ---------------------------------------------------------------------------
-// Command tree (03 §2.8.4)
-// ---------------------------------------------------------------------------
 
 export function buildDiscordCommands(commandName: string): unknown[] {
   const runIdOption = (required: boolean) => ({
@@ -311,9 +277,10 @@ export function buildDiscordCommands(commandName: string): unknown[] {
             {
               type: 3,
               name: "agent",
-              description: "Agent",
+              description: "Agent（按目标节点 capabilities.agents 动态补全）",
               required: true,
-              choices: ["agy", "pi", "omp", "codex", "claude"].map((a) => ({ name: a, value: a }))
+              autocomplete: true,
+              max_length: 32
             },
             { type: 3, name: "prompt", description: "指令；省略时打开输入框", max_length: 4000 },
             { type: 3, name: "model", description: "模型", max_length: 128 },
@@ -330,17 +297,12 @@ export function buildDiscordCommands(commandName: string): unknown[] {
   ];
 }
 
-// ---------------------------------------------------------------------------
-// REST
-// ---------------------------------------------------------------------------
-
 export interface DiscordRestResult {
   status: number | null;
   json: unknown;
   text: string;
 }
 
-/** One Discord REST call. Network failures come back as `status: null`; the caller decides retry vs reject. */
 export async function discordRequest(
   env: Pick<Env, "DISCORD_API_BASE" | "HUB_PUBLIC_URL">,
   method: string,
@@ -356,7 +318,8 @@ export async function discordRequest(
     const resp = await fetch(`${getDiscordApiBase(env)}${path}`, {
       method,
       headers,
-      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {})
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      signal: AbortSignal.timeout(10_000)
     });
     const text = await resp.text().catch(() => "");
     let json: unknown = null;

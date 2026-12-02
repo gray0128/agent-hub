@@ -1,12 +1,23 @@
-import { isDiscordAppValid, principalFromKeyRow, requireScope } from "./auth";
-import { getRunById, parseStringArray } from "./db";
+import { isDiscordAppValid, principalFromKeyRow, requireScope } from "../../auth";
+import {
+  performAckNativeEvent,
+  performAnswerBoardQuestion,
+  performCancelRun,
+  performCreateRun,
+  performResolveRun,
+  performRetryRun
+} from "../../hub-actions";
+import { buildPromptPreview } from "../../redact";
+import { extractProjectBasename, nowIso, utf8ByteLength } from "../../shared/ids";
+import { parseStringArray } from "../../shared/json";
+import type { DiscordButton, DiscordEmbed, DiscordMessage } from "../../shared/notify-formatting";
+import { type AuthPrincipal, type Env, HubError } from "../../types";
+import { getRunById } from "../runs/repo";
+import { parseCreateRunRequest } from "../runs/schema";
 import {
   actionButton,
   DISCORD_MAX_BODY_BYTES,
-  type DiscordButton,
   type DiscordCustomId,
-  type DiscordEmbed,
-  type DiscordMessage,
   discordRequest,
   discordText,
   encodeCustomId,
@@ -18,8 +29,8 @@ import {
   SNOWFLAKE_RE,
   toActionRows,
   verifyDiscordSignature
-} from "./discord";
-import { type DiscordAppAuthRow, loadDiscordApp, touchDiscordAppLastUsed } from "./discord-apps";
+} from "./protocol";
+import { type DiscordAppAuthRow, loadDiscordApp, touchDiscordAppLastUsed } from "./repo";
 import {
   autocompleteChoices,
   type DiscordSubcommand,
@@ -29,24 +40,7 @@ import {
   renderStatus,
   runUrl,
   stringOption
-} from "./discord-views";
-import {
-  performAckNativeEvent,
-  performAnswerBoardQuestion,
-  performCancelRun,
-  performCreateRun,
-  performResolveRun,
-  performRetryRun
-} from "./hub-actions";
-import { extractProjectBasename } from "./notify-channels";
-import { buildPromptPreview } from "./redact";
-import { type AuthPrincipal, type Env, HubError } from "./types";
-import { nowIso } from "./ulid";
-import { parseCreateRunRequest, utf8ByteLength } from "./validation";
-
-// Inbound Discord interactions (03 §2.8.2–2.8.3). The pipeline order is the security boundary: path check,
-// one PK read, timestamp window, Ed25519 signature, payload app id, then whitelist + key validity. Nothing
-// is written to D1 before all of those pass.
+} from "./views";
 
 const TEXT_UNAUTHORIZED = "当前 Discord 账号未授权";
 const TEXT_STALE_CARD = "卡片已失效";
@@ -68,7 +62,6 @@ interface Interaction {
   message?: { embeds?: unknown; components?: unknown };
 }
 
-
 interface InteractionData {
   name?: unknown;
   options?: InteractionOption[];
@@ -85,7 +78,6 @@ interface Call {
   interaction: Interaction;
 }
 
-/** `update` edits the message the component lives on; `message` edits the deferred ephemeral reply. */
 type DeferredKind = "message" | "update";
 
 class StaleCardError extends Error {
@@ -121,10 +113,6 @@ function modalResponse(customId: DiscordCustomId, title: string, fieldId: string
     }
   });
 }
-
-// ---------------------------------------------------------------------------
-// Entry
-// ---------------------------------------------------------------------------
 
 export async function handleDiscordInteraction(
   request: Request,
@@ -213,10 +201,6 @@ function signatureInvalid(): HubError {
   return new HubError(401, "DISCORD_SIGNATURE_INVALID", "invalid request signature");
 }
 
-// ---------------------------------------------------------------------------
-// Deferred follow-up
-// ---------------------------------------------------------------------------
-
 async function editOriginal(call: Call, message: DiscordMessage): Promise<void> {
   const res = await discordRequest(
     call.env,
@@ -243,7 +227,6 @@ function originalEmbeds(call: Call): DiscordEmbed[] {
   return Array.isArray(embeds) ? (embeds as DiscordEmbed[]) : [];
 }
 
-/** The card after an action: original embeds, a status line, and only Link Buttons left. */
 function settledCard(call: Call, kind: DeferredKind, content: string, links: DiscordButton[] = []): DiscordMessage {
   if (kind === "message") {
     return { content, embeds: [], components: toActionRows(links) };
@@ -274,11 +257,13 @@ function deferred(
         await editOriginal(call, await work());
       } catch (err) {
         if (err instanceof StaleCardError || (options.staleOnConflict && isStaleError(err))) {
-          await editOriginal(call, settledCard(call, kind, TEXT_HANDLED_ELSEWHERE, err instanceof StaleCardError ? err.links : []));
+          await editOriginal(
+            call,
+            settledCard(call, kind, TEXT_HANDLED_ELSEWHERE, err instanceof StaleCardError ? err.links : [])
+          );
           return;
         }
         if (err instanceof ReplyError) {
-          // A rejected component click leaves its card alone and tells only the operator.
           if (kind === "message") {
             await editOriginal(call, { content: err.message, embeds: [], components: [] });
           } else {
@@ -304,10 +289,6 @@ function deferred(
   return interactionResponse(kind === "message" ? { type: 5, data: { flags: EPHEMERAL } } : { type: 6 });
 }
 
-// ---------------------------------------------------------------------------
-// Slash commands
-// ---------------------------------------------------------------------------
-
 function subcommand(call: Call): DiscordSubcommand | null {
   const data = call.interaction.data;
   if (data?.name !== call.app.command_name) return null;
@@ -319,7 +300,6 @@ function subcommand(call: Call): DiscordSubcommand | null {
   }
   return { name: sub.name, options };
 }
-
 
 function dispatchCommand(call: Call): Response | Promise<Response> {
   const sub = subcommand(call);
@@ -344,10 +324,6 @@ function dispatchCommand(call: Call): Response | Promise<Response> {
       return ephemeralReply(TEXT_COMMAND_STALE);
   }
 }
-
-// ---------------------------------------------------------------------------
-// run: draft -> (modal) -> confirm -> createRun
-// ---------------------------------------------------------------------------
 
 interface DraftRow {
   interaction_id: string;
@@ -419,7 +395,6 @@ async function startRunDraft(call: Call, options: Map<string, InteractionOption>
   );
 }
 
-/** A draft is usable only by the operator who started it, through the same Bot, within 15 minutes. */
 async function requireDraft(call: Call, draftId: string, needPrompt: boolean): Promise<DraftRow> {
   const draft = await call.env.DB
     .prepare(`SELECT * FROM discord_run_drafts WHERE interaction_id = ?1 LIMIT 1`)
@@ -487,10 +462,6 @@ async function confirmRunDraft(call: Call, draftId: string): Promise<DiscordMess
     components: toActionRows([linkButton("在 Web 查看", runUrl(call.env, record.id))])
   };
 }
-
-// ---------------------------------------------------------------------------
-// Card actions
-// ---------------------------------------------------------------------------
 
 async function renderCancelConfirm(call: Call, runId: string): Promise<DiscordMessage> {
   const run = await getRunById(call.env.DB, call.principal, runId, "summary", 1024);
@@ -582,11 +553,11 @@ function dispatchComponent(call: Call): Response {
         call,
         "update",
         async () => {
-          const cancelled = await performCancelRun(call.env, call.principal, id.runId, {
+          const { cancelledRuns } = await performCancelRun(call.env, call.principal, id.runId, {
             cascade: false,
             reason: "discord"
           });
-          if (cancelled.length === 0) throw new StaleCardError();
+          if (cancelledRuns.length === 0) throw new StaleCardError();
           return settledCard(call, "update", "已取消", [linkButton("在 Web 查看", runUrl(call.env, id.runId))]);
         },
         stale
@@ -598,7 +569,8 @@ function dispatchComponent(call: Call): Response {
         call,
         "update",
         async () => {
-          await performAckNativeEvent(call.env, call.exec, call.principal, id.eventId, "single");
+          const res = await performAckNativeEvent(call.env, call.exec, call.principal, id.eventId, "single");
+          if (res.ackedCount === 0) throw new StaleCardError();
           return settledCard(call, "update", "已标记处理");
         },
         stale
@@ -655,10 +627,6 @@ function dispatchModalSubmit(call: Call): Response {
   }
   return ephemeralReply(TEXT_STALE_CARD);
 }
-
-// ---------------------------------------------------------------------------
-// Cron
-// ---------------------------------------------------------------------------
 
 export async function pruneExpiredDiscordRunDrafts(db: D1Database, limit: number): Promise<number> {
   const res = await db

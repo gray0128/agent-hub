@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ahub.bobocai.win/schemas/discord.schema.json",
   "title": "DiscordContract",
-  "description": "Strict Draft 2020-12 contract schemas for the Discord Bot console (RFC-0002 Slice A-C): bot registration admin APIs, Discord notification channel requests, and custom_id v1 encoding.",
+  "description": "Strict Draft 2020-12 contract schemas for the Discord Bot console (RFC-0002 Slice A-D): bot registration admin APIs, Discord notification channel requests, and custom_id v1 encoding.",
   "$defs": {
     "Snowflake": {
       "type": "string",

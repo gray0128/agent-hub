@@ -55,7 +55,7 @@ const migrationsDir = path.resolve(hereDir, "../migrations");
 const workerModule = await import("../src/index.ts");
 const worker = workerModule.default;
 const { NodeHub, buildStreamSnapshotPayload } = await import("../src/node-hub.ts");
-const { claimRunsForNode } = await import("../src/db.ts");
+const { claimRunsForNode } = await import("../src/domains/runs/repo.ts");
 const { sha256Hex } = await import("../src/ulid.ts");
 
 const require = createRequire(import.meta.url);
@@ -322,18 +322,25 @@ function createTestHarness() {
 
     const nodeTok = "ahub_nod_macmini_0123456789abcdef";
     const nodeSha = await sha256Hex(nodeTok);
+    const defaultCaps = JSON.stringify({
+      agents: {
+        codex: { enabled: true, available: true, protocol: "cli" },
+        agy: { enabled: true, available: true, protocol: "cli" },
+        claude: { enabled: true, available: true, protocol: "cli" }
+      }
+    });
     db.sqlite
       .prepare(
         `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, created_at, updated_at)
-         VALUES ('macmini', 'MacMini', 'darwin', 'arm64', '0.2.0', '{}', ?, 'online', 4, 0, ?, ?)`
+         VALUES ('macmini', 'MacMini', 'darwin', 'arm64', '0.2.0', ?, ?, 'online', 4, 0, ?, ?)`
       )
-      .run(JSON.stringify([{ key: "demo", path: "/workspace/demo" }, { key: "other", path: "/workspace/other" }]), now, now);
+      .run(defaultCaps, JSON.stringify([{ key: "demo", path: "/workspace/demo" }, { key: "other", path: "/workspace/other" }]), now, now);
     db.sqlite
       .prepare(
         `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, created_at, updated_at)
-         VALUES ('mbp', 'MBP', 'darwin', 'arm64', '0.2.0', '{}', ?, 'online', 4, 0, ?, ?)`
+         VALUES ('mbp', 'MBP', 'darwin', 'arm64', '0.2.0', ?, ?, 'online', 4, 0, ?, ?)`
       )
-      .run(JSON.stringify([{ key: "demo", path: "/workspace/demo" }]), now, now);
+      .run(defaultCaps, JSON.stringify([{ key: "demo", path: "/workspace/demo" }]), now, now);
     db.sqlite
       .prepare(
         `INSERT INTO api_keys (id, name, scope, bound_node_id, key_prefix, key_sha256, allowed_nodes_json, allowed_board_prefixes_json, allow_unsandboxed, max_depth_limit, created_at)
@@ -870,7 +877,7 @@ test("POST /api/v1/runs Slice 2 fields, waiting immediate 202, zero-claim/zero-p
       os: "darwin",
       arch: "arm64",
       max_concurrency: 4,
-      capabilities: {},
+      capabilities: { agents: { codex: { enabled: true, available: true, protocol: "cli" } } },
       workspaces: [{ key: "demo", path: "/workspace/demo" }, { key: "other", path: "/workspace/other" }]
     })
   );
@@ -1257,7 +1264,18 @@ test("Terminal board_topic_id auto-handoff fires on complete, resolve, cancel, a
   assert.equal(boardRes.json.messages[3].data.run_id, rReap.id);
 
   assert.equal(h.db.sqlite.prepare("SELECT COUNT(*) AS cnt FROM notification_deliveries").get().cnt, 0);
-  assert.equal(h.queueMessages.length, 0);
+  const deliveryMsgs = h.queueMessages.filter((q) => q.msg?.kind === "delivery");
+  assert.equal(deliveryMsgs.length, 0);
+  const cardSyncMsgs = h.queueMessages.filter((q) => q.msg?.kind === "discord_card_sync");
+  assert.deepEqual(
+    cardSyncMsgs.map((q) => `${q.msg.source_kind}:${q.msg.source_id}`),
+    [
+      `run:${rComplete.id}`,
+      `run:${rResolve.id}`,
+      `run:${rCancel.id}`,
+      `run:${rReap.id}`
+    ]
+  );
 
   const boardCreatedFrames = adminWs.frames().filter((f) => f.type === "board.message_created");
   assert.equal(boardCreatedFrames.length, 4);

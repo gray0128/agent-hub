@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     CHECK (status IN ('online', 'offline', 'draining')),
   max_concurrency INTEGER NOT NULL DEFAULT 4 CHECK (max_concurrency >= 1 AND max_concurrency <= 16),
   active_runs_count INTEGER NOT NULL DEFAULT 0 CHECK (active_runs_count >= 0),
-  default_notify_key_id TEXT REFERENCES api_keys(id) ON DELETE SET NULL, -- 节点显式绑定的默认 Bot 通知 Key（migrations/0004）
+  default_notify_key_id TEXT REFERENCES api_keys(id) ON DELETE SET NULL, -- 历史列（migrations/0004 新增，已在 migrations/0013 重建表退役，见 §1.8）
   last_seen_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   allowed_nodes_json TEXT NOT NULL DEFAULT '[]',    -- 空数组表示允许全部在线节点
   allow_unsandboxed INTEGER NOT NULL DEFAULT 0 CHECK (allow_unsandboxed IN (0, 1)),
   max_depth_limit INTEGER NOT NULL DEFAULT 1 CHECK (max_depth_limit >= 0 AND max_depth_limit <= 3),
-  notify_webhook_ciphertext TEXT NOT NULL DEFAULT '', -- client Key 专属 Webhook URL/Key 密文（AES-256-GCM，`v1:<iv_b64url>:<ct_b64url>`，以 `WEBHOOK_ENCRYPTION_KEY` 加密）
+  notify_webhook_ciphertext TEXT NOT NULL DEFAULT '', -- client Key 专属 Webhook URL/Key 密文（AES-256-GCM，`v1`/`v2` 双版本密钥环，见 §1.8.1）
   notify_webhook_host TEXT NOT NULL DEFAULT '',       -- 脱敏 Webhook 目标主机名（如 hooks.x.ai），仅用于控制台展示
   revoked_at TEXT,
   last_used_at TEXT,
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS threads (
   node_id TEXT NOT NULL REFERENCES nodes(id),
   workdir TEXT NOT NULL,                            -- 节点本地规范化绝对路径
   project_key TEXT NOT NULL,                        -- 短名，如 dds / memctl
-  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')),
+  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')), -- 已在 migrations/0014 松绑为 SQLite GLOB 约束，见 §1.9
   native_session_id TEXT,                           -- 底层 Agent 会话 UUID，首轮成功后回填
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
   pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS runs (
   max_depth INTEGER NOT NULL DEFAULT 1 CHECK (max_depth >= 0 AND max_depth <= 3),
   node_id TEXT NOT NULL REFERENCES nodes(id),
   workdir TEXT NOT NULL,
-  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')),
+  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')), -- 已在 migrations/0014 松绑为 SQLite GLOB 约束，见 §1.9
   model TEXT NOT NULL DEFAULT '',                   -- 请求指定的模型简称或全名
   effort TEXT NOT NULL DEFAULT '',                  -- off / minimal / low / medium / high / xhigh / max / ultra / auto
   sandbox INTEGER NOT NULL DEFAULT 1 CHECK (sandbox IN (0, 1)),
@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS native_events (
   id TEXT PRIMARY KEY,                              -- evt_<ulid>
   node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
   event_id TEXT NOT NULL,                           -- 幂等去重键（由官方 Hook / 调用端生成）
-  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude', 'grok')),
+  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude', 'grok')), -- 已在 migrations/0014 松绑为 SQLite GLOB 约束，见 §1.9
   event_kind TEXT NOT NULL CHECK (event_kind IN ('interaction_needed', 'turn_summary')),
   native_session_id TEXT NOT NULL DEFAULT '',
   workdir TEXT NOT NULL DEFAULT '',
@@ -177,7 +177,7 @@ CREATE TABLE native_events_v2 (
   id TEXT PRIMARY KEY,                              -- evt_<ulid>
   node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
   event_id TEXT NOT NULL,                           -- (node_id, event_id) 幂等键
-  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude', 'grok')),
+  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude', 'grok')), -- 已在 migrations/0014 松绑为 SQLite GLOB 约束，见 §1.9
   event_kind TEXT NOT NULL CHECK (event_kind IN ('interaction_needed', 'turn_summary', 'progress')),
   native_session_id TEXT NOT NULL DEFAULT '',
   workdir TEXT NOT NULL DEFAULT '',
@@ -441,7 +441,7 @@ SET event_filter_json = '["run_needs_approval","run_failed","native_interaction_
 WHERE event_filter_json = '["run_needs_approval","run_failed","native_interaction_needed"]';
 ```
 
-> 注：SQLite 不支持通过 `ALTER TABLE` 原地修改既有列 `DEFAULT`；新注册浏览器订阅由应用层 `DEFAULT_PUSH_EVENT_FILTER` 统一注入上述 4 项默认值。全系统 `PushEventFilterKey` 共 `8` 项（含第 8 项 `board_question_opened`）；`0011` 迁移已进一步将 `nodes.default_notify_events_json` 的默认集合收敛为 4 项受控任务事件（详见 §1.6），原生活动与 `board_question_opened` 默认关闭并支持在控制台按需开启或通过路由规则精准投递。
+> 注：SQLite 不支持通过 `ALTER TABLE` 原地修改既有列 `DEFAULT`；新注册浏览器订阅由应用层 `DEFAULT_PUSH_EVENT_FILTER` 统一注入上述 4 项默认值。全系统 `PushEventFilterKey` 共 `8` 项（含第 8 项 `board_question_opened`）；历史 `nodes.default_notify_events_json` 已在 `0013` 迁移中转入 `notification_routes` 并随列退役（见 §1.8）。
 
 ### 1.4 增量迁移：`migrations/0009_waiting_dag_and_schedule.sql`（Slice 2）
 
@@ -477,7 +477,7 @@ CREATE TABLE runs_v2 (
   max_depth INTEGER NOT NULL DEFAULT 1 CHECK (max_depth >= 0 AND max_depth <= 3),
   node_id TEXT NOT NULL REFERENCES nodes(id),
   workdir TEXT NOT NULL,
-  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')),
+  agent TEXT NOT NULL CHECK (agent IN ('agy', 'pi', 'omp', 'codex', 'claude')), -- 已在 migrations/0014 松绑为 SQLite GLOB 约束，见 §1.9
   model TEXT NOT NULL DEFAULT '',
   effort TEXT NOT NULL DEFAULT '',
   sandbox INTEGER NOT NULL DEFAULT 1 CHECK (sandbox IN (0, 1)),
@@ -711,7 +711,7 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_channel_sent
   WHERE status = 'sent';
 ```
 
-> 注：由于 SQLite 不支持原地修改 `nodes.default_notify_events_json` 列默认表达式，新节点在 `upsertNodeHello` 与 `ensureNodePlaceholder` 插入时必须由应用层显式写入 `JSON.stringify(DEFAULT_NODE_NOTIFY_EVENTS)`（4 项受控任务事件 `["run_needs_approval","run_failed","run_done","run_cancelled"]`）。
+> 历史注：在 `0011`–`0012` 阶段，新节点插入时由应用层显式写入 4 项受控任务事件默认值；自 `0013_retire_node_default_notify.sql`（§1.8）起，`nodes.default_notify_key_id` 与 `nodes.default_notify_events_json` 已迁入 `notification_routes` 并从 `nodes` 表彻底移除。
 
 ### 1.7 增量迁移：`migrations/0012_discord_apps.sql`（RFC-0002 Discord Bot 指令台 Slice A–C）
 
@@ -800,7 +800,7 @@ discord_app_valid = discord_apps.enabled = 1
 - `notification_channels.discord_app_id`：`discord_transport = 'bot'` 时必填（创建与更新校验）并引用一条 `discord_apps`；`discord_transport = 'webhook'` 时恒为 `NULL`。运行期为 `NULL`（Bot 已删除）即判定渠道无效。
 - `config_ciphertext` 明文按 `discord_transport` 判别：`webhook` 为 `{ kind: "discord", webhook_url, username? }`（`0011` 存量行不含 `transport` 键，新行写入 `transport: "webhook"`）；`bot` 为 `{ kind: "discord", transport: "bot", channel_id }`，`channel_id` 为目标频道 Snowflake。解密后以列值而非密文中的 `transport` 键选择解析分支。
 - `bot` 渠道的 `target_host` 写入 `DISCORD_API_BASE` 的 `URL.host`（生产为 `discord.com`），`discord_username` 写入 `''`。
-- `notification_deliveries.external_message_id`：`bot` 渠道发送成功后写入 Discord 返回的 `message.id`；其余渠道与未成功的投递保持 `''`。该列仅供控制面内部使用（预留给 RFC-0002 Slice D 跨入口刷新卡片），**不进入 `NotificationDeliveryRecord` 对外结构**。
+- `notification_deliveries.external_message_id`：`bot` 渠道发送成功后写入 Discord 返回的 `message.id`；其余渠道与未成功的投递保持 `''`。该列仅供控制面内部使用（供 RFC-0002 Slice D 异步反向刷新 Discord 卡片，见 §5.3.1），**绝不进入 `NotificationDeliveryRecord` 对外结构或任何 REST / WebSocket 帧**。
 
 #### `discord_run_drafts` 语义
 
@@ -824,13 +824,515 @@ RFC-0002 Q3 裁决 `run` 必须先确认再派发。`custom_id` 最长 100 字�
 
 凡是按 `kind` 分支的现有逻辑，`discord_app` 必须与 `api_key` 走同一分支；`requireScope`、`ensureNodeAllowedForClient`、`ensureRunAccessible` 与协同板前缀校验原样生效。Discord 派发的 `Run` 固定 `depth = 0`、`created_by_key_id = discord_apps.key_id`，并由服务端在调用方 `labels` 校验之后注入保留键 `ahub.source=discord` 与 `ahub.discord_app=<application_id>`（`ahub.*` 对外部调用方仍禁止传入）。
 
+### 1.8 增量迁移：`migrations/0013_retire_node_default_notify.sql`（退役节点默认通知绑定）
+
+为落实 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.3.2（D3-B2），本迁移将节点级默认 Bot 绑定收敛进 `notification_routes` 并彻底移除 `nodes.default_notify_key_id` 与 `nodes.default_notify_events_json` 两列。因 `nodes.default_notify_key_id` 带有 `REFERENCES api_keys(id) ON DELETE SET NULL` 外键约束（`0004`），SQLite 不支持直接 `ALTER TABLE DROP COLUMN`，且 `api_keys`、`threads`、`runs`、`native_events` 均外键引用 `nodes(id)`，本迁移必须在 `PRAGMA foreign_keys = OFF` 下安全重建 `nodes` 表，并在末尾强制校验 `PRAGMA foreign_key_check` 返回 `0` 行：
+
+```sql
+PRAGMA foreign_keys = OFF;
+PRAGMA defer_foreign_keys = ON;
+
+-- 1. 幂等迁移存量节点默认 Bot 绑定至 notification_routes（channel_kind = 'bot_webhook', project_match = ''）
+INSERT INTO notification_routes (
+  id, name, node_id, project_match, channel_kind, channel_id,
+  event_filter_json, enabled, created_at, updated_at
+)
+SELECT
+  'nrt_mig' || lower(hex(randomblob(10))),
+  'Migrated node default (' || n.id || ')',
+  n.id,
+  '',
+  'bot_webhook',
+  n.default_notify_key_id,
+  CASE
+    WHEN trim(COALESCE(n.default_notify_events_json, '')) != '' THEN n.default_notify_events_json
+    ELSE '["run_needs_approval","run_failed","run_done","run_cancelled"]'
+  END,
+  1,
+  n.updated_at,
+  n.updated_at
+FROM nodes n
+WHERE n.default_notify_key_id IS NOT NULL
+  AND trim(n.default_notify_key_id) != ''
+  AND NOT EXISTS (
+    SELECT 1
+    FROM notification_routes r
+    WHERE r.node_id = n.id
+      AND r.project_match = ''
+      AND r.channel_kind = 'bot_webhook'
+      AND r.channel_id = n.default_notify_key_id
+      AND r.enabled = 1
+  );
+
+-- 2. 重建 nodes 表，移除 default_notify_key_id 与 default_notify_events_json
+CREATE TABLE nodes_v2 (
+  id TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL,
+  os TEXT NOT NULL DEFAULT '',
+  arch TEXT NOT NULL DEFAULT '',
+  version TEXT NOT NULL DEFAULT '',
+  capabilities_json TEXT NOT NULL DEFAULT '{}',
+  workspaces_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'offline'
+    CHECK (status IN ('online', 'offline', 'draining')),
+  max_concurrency INTEGER NOT NULL DEFAULT 4 CHECK (max_concurrency >= 1 AND max_concurrency <= 16),
+  active_runs_count INTEGER NOT NULL DEFAULT 0 CHECK (active_runs_count >= 0),
+  last_seen_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO nodes_v2 (
+  id, display_name, os, arch, version, capabilities_json, workspaces_json,
+  status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at
+)
+SELECT
+  id, display_name, os, arch, version, capabilities_json, workspaces_json,
+  status, max_concurrency, active_runs_count, last_seen_at, created_at, updated_at
+FROM nodes;
+
+DROP TABLE nodes;
+ALTER TABLE nodes_v2 RENAME TO nodes;
+
+PRAGMA foreign_keys = ON;
+PRAGMA foreign_key_check;
+```
+
+迁移不变量与历史账本边界：
+
+- **幂等等价迁移**：仅当某节点尚未存在同 `(node_id, project_match = '', channel_kind = 'bot_webhook', channel_id = default_notify_key_id, enabled = 1)` 启用规则时才插入等价路由；新生成 `id` 符合 `^nrt_[A-Za-z0-9]+$`，完整保留原 `default_notify_events_json`（为空时回退 4 项受控任务事件）。
+- **外键完整性门禁**：重建 `nodes` 后必须开启 `PRAGMA foreign_keys = ON` 并验证 `PRAGMA foreign_key_check` 返回 `0` 行，确保 `api_keys`、`threads`、`runs`、`native_events` 的外键引用完整无损。
+- **历史投递账本只读不可变**：`0013` 不改写 `notification_deliveries` 既有行；历史已落盘的 `route_mode IN ('node_default', 'global_legacy')` 与 `channel_kind = 'legacy_webhook'` 记录保持只读审计原貌，所有新增写入严格限定 `route_mode IN ('key', 'rule', 'web_push')` 与 `channel_kind IN ('bot_webhook', 'web_push', 'bark', 'discord')`。
+
+#### 1.8.1 密文双版本密钥环（`webhook-crypto` `v1`/`v2` 轮换契约）
+
+控制面全部 4 处加密列（`api_keys.notify_webhook_ciphertext`、`notification_channels.config_ciphertext`、`web_push_subscriptions.subscription_ciphertext`、`discord_apps.bot_token_ciphertext`）统一经 `webhook-crypto` 模块以 `AES-256-GCM`（12 字节随机 IV）加解密，支持无停机密钥轮换（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.2）：
+
+- **密钥环输入**：主密钥 `WEBHOOK_ENCRYPTION_KEY`（必填）+ 可选旧密钥 `WEBHOOK_ENCRYPTION_KEY_PREV`（轮换窗口期内配置，完成重加密后移除）。
+- **版本前缀与写入契约**：支持 `v1:<iv_b64url>:<ct_b64url>`（历史单密钥格式）与 `v2:<iv_b64url>:<ct_b64url>`（密钥环格式）。所有新写入统一使用主密钥 `WEBHOOK_ENCRYPTION_KEY` 加密并输出 `v2:` 前缀。
+- **解密回退契约**：读取时接受 `v1:` 与 `v2:` 两种前缀，先使用主密钥 `WEBHOOK_ENCRYPTION_KEY` 尝试解密；若验签失败且配置了非空 `WEBHOOK_ENCRYPTION_KEY_PREV`，自动回退至 `WEBHOOK_ENCRYPTION_KEY_PREV` 解密；两者均失败时抛出解密错误（Fail-Closed）。
+- **不可解旧密文覆盖修复**：`PATCH /api/v1/notify-channels/:id`（以及 `PATCH /api/v1/keys/:id`、`PATCH /api/v1/discord/apps/:application_id`）在传入完整新凭据时允许直接全量覆盖写入新密文，不要求先解密既有损坏或已轮换失效的旧密文。
+
+### 1.9 增量迁移：`migrations/0014_relax_agent_enum.sql`（D1 `agent` 静态枚举松绑）
+
+为落实 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.4.2（D4-A1），支持动态接入新 CLI 或 ACP Agent 而无需再次修改 D1 表结构，本迁移移除 `threads`、`runs` 与 `native_events` 三表的静态 `CHECK (agent IN (...))` 枚举，替换为与 `@ahub/contracts` `AGENT_NAME_RE`（`/^[a-z0-9][a-z0-9_-]{0,31}$/`）语义等价的 SQLite 原生 `GLOB` 格式约束（D1 SQLite 默认无内置 `REGEXP` 函数）：
+
+```sql
+CHECK (
+  length(agent) BETWEEN 1 AND 32
+  AND agent = lower(agent)
+  AND substr(agent, 1, 1) GLOB '[a-z0-9]'
+  AND agent NOT GLOB '*[^a-z0-9_-]*'
+)
+```
+
+由于 SQLite 不支持通过 `ALTER TABLE` 修改既有列的 `CHECK` 约束，且 Cloudflare D1 在事务内执行迁移时 `PRAGMA foreign_keys = OFF` 可能不生效，直接 `DROP TABLE runs` 或 `DROP TABLE threads` 会触发 `ON DELETE CASCADE` 级联清空或延迟外键校验失败。本迁移参照 `0009` 与 `0013` 范式，按拓扑叶到父顺序完整暂存并恢复受影响外键闭环（`run_dependencies` -> `run_events` -> `runs` -> `threads`，以及 `native_events`），并在末尾强制执行 `PRAGMA foreign_key_check` 断言返回 `0` 行：
+
+```sql
+PRAGMA foreign_keys = OFF;
+PRAGMA defer_foreign_keys = ON;
+
+-- 1. 按叶到父拓扑顺序暂存并卸除依赖 runs / threads 的子表，保护 run_events 与 run_dependencies 零数据丢失
+CREATE TABLE _m0014_run_dependencies_backup (
+  run_id TEXT NOT NULL,
+  depends_on_run_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, depends_on_run_id)
+);
+
+INSERT INTO _m0014_run_dependencies_backup (run_id, depends_on_run_id, created_at)
+SELECT run_id, depends_on_run_id, created_at
+FROM run_dependencies;
+
+DROP TABLE run_dependencies;
+
+CREATE TABLE _m0014_run_events_backup (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+INSERT INTO _m0014_run_events_backup (id, run_id, seq, kind, payload_json, created_at)
+SELECT id, run_id, seq, kind, payload_json, created_at
+FROM run_events;
+
+DROP TABLE run_events;
+
+CREATE TABLE _m0014_runs_backup (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  root_run_id TEXT NOT NULL,
+  parent_run_id TEXT,
+  depth INTEGER NOT NULL,
+  max_depth INTEGER NOT NULL,
+  node_id TEXT NOT NULL,
+  workdir TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  model TEXT NOT NULL,
+  effort TEXT NOT NULL,
+  sandbox INTEGER NOT NULL,
+  timeout_sec INTEGER NOT NULL,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL,
+  priority_order REAL NOT NULL,
+  idempotency_key TEXT,
+  created_by_key_id TEXT,
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  resolved_model TEXT NOT NULL,
+  resolved_effort TEXT NOT NULL,
+  native_session_id TEXT,
+  remote_control_url TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  output_md TEXT NOT NULL,
+  output_bytes INTEGER NOT NULL,
+  artifact_r2_key TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  notify_policy_json TEXT NOT NULL,
+  notify_status TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  duration_ms INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  plan_id TEXT,
+  plan_key TEXT,
+  scheduled_at TEXT,
+  retry_of_run_id TEXT,
+  actor_profile TEXT NOT NULL,
+  board_topic_id TEXT,
+  labels_json TEXT NOT NULL,
+  result_schema_json TEXT,
+  result_json TEXT
+);
+
+INSERT INTO _m0014_runs_backup (
+  id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+  model, effort, sandbox, timeout_sec, prompt, status, priority_order, idempotency_key,
+  created_by_key_id, lease_owner, lease_expires_at, resolved_model, resolved_effort,
+  native_session_id, remote_control_url, summary, output_md, output_bytes, artifact_r2_key,
+  error_code, error_message, notify_policy_json, notify_status, started_at, finished_at,
+  duration_ms, created_at, updated_at, plan_id, plan_key, scheduled_at, retry_of_run_id,
+  actor_profile, board_topic_id, labels_json, result_schema_json, result_json
+)
+SELECT
+  id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+  model, effort, sandbox, timeout_sec, prompt, status, priority_order, idempotency_key,
+  created_by_key_id, lease_owner, lease_expires_at, resolved_model, resolved_effort,
+  native_session_id, remote_control_url, summary, output_md, output_bytes, artifact_r2_key,
+  error_code, error_message, notify_policy_json, notify_status, started_at, finished_at,
+  duration_ms, created_at, updated_at, plan_id, plan_key, scheduled_at, retry_of_run_id,
+  actor_profile, board_topic_id, labels_json, result_schema_json, result_json
+FROM runs;
+
+DROP TABLE runs;
+
+CREATE TABLE _m0014_threads_backup (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  workdir TEXT NOT NULL,
+  project_key TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  native_session_id TEXT,
+  status TEXT NOT NULL,
+  pinned INTEGER NOT NULL,
+  sort_order REAL NOT NULL,
+  last_run_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO _m0014_threads_backup (
+  id, title, node_id, workdir, project_key, agent, native_session_id,
+  status, pinned, sort_order, last_run_id, created_at, updated_at
+)
+SELECT
+  id, title, node_id, workdir, project_key, agent, native_session_id,
+  status, pinned, sort_order, last_run_id, created_at, updated_at
+FROM threads;
+
+DROP TABLE threads;
+
+CREATE TABLE _m0014_native_events_backup (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  event_kind TEXT NOT NULL,
+  native_session_id TEXT NOT NULL,
+  workdir TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  source TEXT NOT NULL,
+  notify_key_id TEXT,
+  notify_status TEXT NOT NULL,
+  notify_error TEXT NOT NULL,
+  ack_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO _m0014_native_events_backup (
+  id, node_id, event_id, agent, event_kind, native_session_id, workdir,
+  title, summary, source, notify_key_id, notify_status, notify_error,
+  ack_at, created_at, updated_at
+)
+SELECT
+  id, node_id, event_id, agent, event_kind, native_session_id, workdir,
+  title, summary, source, notify_key_id, notify_status, notify_error,
+  ack_at, created_at, updated_at
+FROM native_events;
+
+DROP TABLE native_events;
+
+-- 2. 按父到叶顺序重建 threads、runs、run_events、run_dependencies 与 native_events，启用 SQLite GLOB 约束并完整重建索引
+CREATE TABLE threads (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  workdir TEXT NOT NULL,
+  project_key TEXT NOT NULL,
+  agent TEXT NOT NULL CHECK (
+    length(agent) BETWEEN 1 AND 32
+    AND agent = lower(agent)
+    AND substr(agent, 1, 1) GLOB '[a-z0-9]'
+    AND agent NOT GLOB '*[^a-z0-9_-]*'
+  ),
+  native_session_id TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  sort_order REAL NOT NULL DEFAULT 0,
+  last_run_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO threads (
+  id, title, node_id, workdir, project_key, agent, native_session_id,
+  status, pinned, sort_order, last_run_id, created_at, updated_at
+)
+SELECT
+  id, title, node_id, workdir, project_key, agent, native_session_id,
+  status, pinned, sort_order, last_run_id, created_at, updated_at
+FROM _m0014_threads_backup;
+
+DROP TABLE _m0014_threads_backup;
+
+CREATE INDEX IF NOT EXISTS idx_threads_node_updated
+  ON threads (node_id, pinned DESC, sort_order ASC, updated_at DESC);
+
+CREATE TABLE runs (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  root_run_id TEXT NOT NULL,
+  parent_run_id TEXT REFERENCES runs(id),
+  depth INTEGER NOT NULL DEFAULT 0 CHECK (depth >= 0),
+  max_depth INTEGER NOT NULL DEFAULT 1 CHECK (max_depth >= 0 AND max_depth <= 3),
+  node_id TEXT NOT NULL REFERENCES nodes(id),
+  workdir TEXT NOT NULL,
+  agent TEXT NOT NULL CHECK (
+    length(agent) BETWEEN 1 AND 32
+    AND agent = lower(agent)
+    AND substr(agent, 1, 1) GLOB '[a-z0-9]'
+    AND agent NOT GLOB '*[^a-z0-9_-]*'
+  ),
+  model TEXT NOT NULL DEFAULT '',
+  effort TEXT NOT NULL DEFAULT '',
+  sandbox INTEGER NOT NULL DEFAULT 1 CHECK (sandbox IN (0, 1)),
+  timeout_sec INTEGER NOT NULL DEFAULT 900 CHECK (timeout_sec >= 10 AND timeout_sec <= 7200),
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('waiting', 'queued', 'claimed', 'running', 'needs_approval', 'done', 'failed', 'cancelled')),
+  priority_order REAL NOT NULL DEFAULT 0,
+  idempotency_key TEXT UNIQUE,
+  created_by_key_id TEXT REFERENCES api_keys(id),
+  lease_owner TEXT,
+  lease_expires_at TEXT,
+  resolved_model TEXT NOT NULL DEFAULT '',
+  resolved_effort TEXT NOT NULL DEFAULT '',
+  native_session_id TEXT,
+  remote_control_url TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  output_md TEXT NOT NULL DEFAULT '',
+  output_bytes INTEGER NOT NULL DEFAULT 0 CHECK (output_bytes >= 0),
+  artifact_r2_key TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  notify_policy_json TEXT NOT NULL DEFAULT '{}',
+  notify_status TEXT NOT NULL DEFAULT 'none'
+    CHECK (notify_status IN ('none', 'queued', 'sent', 'failed')),
+  started_at TEXT,
+  finished_at TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0 CHECK (duration_ms >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  plan_id TEXT,
+  plan_key TEXT,
+  scheduled_at TEXT,
+  retry_of_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+  actor_profile TEXT NOT NULL DEFAULT '',
+  board_topic_id TEXT REFERENCES board_topics(id) ON DELETE SET NULL,
+  labels_json TEXT NOT NULL DEFAULT '{}',
+  result_schema_json TEXT,
+  result_json TEXT
+);
+
+INSERT INTO runs (
+  id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+  model, effort, sandbox, timeout_sec, prompt, status, priority_order, idempotency_key,
+  created_by_key_id, lease_owner, lease_expires_at, resolved_model, resolved_effort,
+  native_session_id, remote_control_url, summary, output_md, output_bytes, artifact_r2_key,
+  error_code, error_message, notify_policy_json, notify_status, started_at, finished_at,
+  duration_ms, created_at, updated_at, plan_id, plan_key, scheduled_at, retry_of_run_id,
+  actor_profile, board_topic_id, labels_json, result_schema_json, result_json
+)
+SELECT
+  id, thread_id, root_run_id, parent_run_id, depth, max_depth, node_id, workdir, agent,
+  model, effort, sandbox, timeout_sec, prompt, status, priority_order, idempotency_key,
+  created_by_key_id, lease_owner, lease_expires_at, resolved_model, resolved_effort,
+  native_session_id, remote_control_url, summary, output_md, output_bytes, artifact_r2_key,
+  error_code, error_message, notify_policy_json, notify_status, started_at, finished_at,
+  duration_ms, created_at, updated_at, plan_id, plan_key, scheduled_at, retry_of_run_id,
+  actor_profile, board_topic_id, labels_json, result_schema_json, result_json
+FROM _m0014_runs_backup
+ORDER BY depth ASC, created_at ASC, id ASC;
+
+DROP TABLE _m0014_runs_backup;
+
+CREATE INDEX IF NOT EXISTS idx_runs_node_status_priority
+  ON runs (node_id, status, priority_order ASC, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_runs_thread_created
+  ON runs (thread_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_runs_root
+  ON runs (root_run_id);
+
+CREATE INDEX IF NOT EXISTS idx_runs_active_lease
+  ON runs (status, lease_expires_at)
+  WHERE status IN ('claimed', 'running', 'needs_approval');
+
+CREATE INDEX IF NOT EXISTS idx_runs_waiting_schedule
+  ON runs (scheduled_at ASC)
+  WHERE status = 'waiting' AND scheduled_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_runs_plan
+  ON runs (plan_id)
+  WHERE plan_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_runs_board_topic
+  ON runs (board_topic_id)
+  WHERE board_topic_id IS NOT NULL;
+
+CREATE TABLE run_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  kind TEXT NOT NULL
+    CHECK (kind IN ('status', 'tool_use', 'turn_end', 'approval_needed', 'stderr_warn', 'system')),
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (run_id, seq)
+);
+
+INSERT INTO run_events (id, run_id, seq, kind, payload_json, created_at)
+SELECT id, run_id, seq, kind, payload_json, created_at
+FROM _m0014_run_events_backup;
+
+DROP TABLE _m0014_run_events_backup;
+
+CREATE TABLE run_dependencies (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  depends_on_run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, depends_on_run_id),
+  CHECK (run_id != depends_on_run_id)
+);
+
+INSERT INTO run_dependencies (run_id, depends_on_run_id, created_at)
+SELECT run_id, depends_on_run_id, created_at
+FROM _m0014_run_dependencies_backup;
+
+DROP TABLE _m0014_run_dependencies_backup;
+
+CREATE INDEX IF NOT EXISTS idx_run_dependencies_dep
+  ON run_dependencies (depends_on_run_id, run_id);
+
+CREATE TABLE native_events (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  event_id TEXT NOT NULL,
+  agent TEXT NOT NULL CHECK (
+    length(agent) BETWEEN 1 AND 32
+    AND agent = lower(agent)
+    AND substr(agent, 1, 1) GLOB '[a-z0-9]'
+    AND agent NOT GLOB '*[^a-z0-9_-]*'
+  ),
+  event_kind TEXT NOT NULL CHECK (event_kind IN ('interaction_needed', 'turn_summary', 'progress')),
+  native_session_id TEXT NOT NULL DEFAULT '',
+  workdir TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  notify_key_id TEXT REFERENCES api_keys(id) ON DELETE SET NULL,
+  notify_status TEXT NOT NULL DEFAULT 'none'
+    CHECK (notify_status IN ('none', 'queued', 'sent', 'partial', 'failed', 'skipped')),
+  notify_error TEXT NOT NULL DEFAULT '',
+  ack_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (node_id, event_id)
+);
+
+INSERT INTO native_events (
+  id, node_id, event_id, agent, event_kind, native_session_id, workdir,
+  title, summary, source, notify_key_id, notify_status, notify_error,
+  ack_at, created_at, updated_at
+)
+SELECT
+  id, node_id, event_id, agent, event_kind, native_session_id, workdir,
+  title, summary, source, notify_key_id, notify_status, notify_error,
+  ack_at, created_at, updated_at
+FROM _m0014_native_events_backup;
+
+DROP TABLE _m0014_native_events_backup;
+
+CREATE INDEX IF NOT EXISTS idx_native_events_created
+  ON native_events (created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_native_events_node_created
+  ON native_events (node_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_native_events_session
+  ON native_events (node_id, agent, native_session_id, created_at DESC)
+  WHERE native_session_id != '';
+
+PRAGMA foreign_keys = ON;
+PRAGMA foreign_key_check;
+```
+
+#### 1.9.1 应用层动态 `agent` 准入与 Fail-Closed 能力白名单
+
+`0014` 将数据库层约束收敛为纯粹的标识符格式守卫后，业务合法性由控制面应用层按「格式校验 -> 目标节点能力白名单」两阶段执行（单一契约源位于 `packages/contracts`）：
+
+1. **标识符格式校验（`AGENT_NAME_RE`）**：所有写路径与筛选参数中的 `agent` 必须匹配 `AGENT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/`（`1..32` 字符、全小写 ASCII、首字符须为字母或数字、其余仅允许 `[a-z0-9_-]`），否则在边界校验层直接返回 `400 BAD_REQUEST`。节点通过 `node.hello` 上报 `capabilities.agents` 时，其键名同样须匹配 `AGENT_NAME_RE`，条目内可选字段 `protocol` 限定为 `"cli" | "acp"`（省略时默认 `"cli"`）。
+2. **受控执行 Fail-Closed 白名单准入**：在 `POST /api/v1/runs`（新建线程或显式指定 `agent`）、`POST /api/v1/plans`、`POST /api/v1/threads/:id/fork` 及 Discord `/ahub run` 确认派单时，除格式校验外，控制面必须检查目标节点的 `capabilities.agents` 映射：
+   - 目标 `agent` 必须存在于目标节点 `capabilities.agents` 中，且未显式禁用（`enabled !== false`；当目标节点处于 `online` 状态且已完成能力探测时，`available === false` 亦判定不可用）。
+   - **离线节点持久化回退**：当目标节点当前处于 `offline` 状态时，直接回退读取 D1 `nodes.capabilities_json` 中最近一次持久化的 `capabilities.agents` 执行白名单核对，保证离线安全排队不被误拒；若该节点从未上报任何 `capabilities.agents`（映射缺失或为空）或目标 `agent` 不在其中，一律执行 **Fail-Closed 拒绝**并返回 `400 BAD_REQUEST`（绝不回退至硬编码内置枚举放行）。
+3. **原生事件旁路边界**：`POST /api/v1/nodes/:id/native-events` 与 `GET /api/v1/native-events?agent=` 仅校验 `AGENT_NAME_RE` 格式，不要求 `agent` 属于目标节点受控执行 `capabilities.agents` 白名单，允许 `grok` 等仅上报原生 Hook 活动的本地工具平滑写入。
+
 ### 字段语义与容量边界
 
 - 所有时间字段统一使用 RFC 3339 UTC 字符串（精度至毫秒，例如 `2026-11-13T04:15:30.123Z`），确保按字典序比较与索引扫描结果一致。
 - `runs.output_md` 在 D1 单行安全上限内截断保留前 900 KB（D1 单行限制为 1 MB）；超出部分在后续阶段可写入 `artifact_r2_key`，并在 `output_bytes` 记录原始字节总长。
 - `runs.notify_status` D1 列继续保持 `('none', 'queued', 'sent', 'failed')` 枚举以向后兼容调用端 CLI 与 Schema；对外 REST / WebSocket 返回的 `RunRecord` 额外附带可选 `deliveries_summary: { total, sent, queued, failed }` 精确暴露多通道投递计数。
 - `native_events.title` 与 `native_events.summary` 在节点端预脱敏与云端二次脱敏后，分别截断至 `<= 200` 字符与 `<= 4000` 字符。
-- `web_push_subscriptions.subscription_ciphertext` 采用与 `api_keys.notify_webhook_ciphertext` 相同的 `AES-256-GCM` 格式（`v1:<iv_b64url>:<ct_b64url>`，以 `WEBHOOK_ENCRYPTION_KEY` 加密），明文为 `{ endpoint, keys: { p256dh, auth } }`。
+- `web_push_subscriptions.subscription_ciphertext` 采用与 `api_keys.notify_webhook_ciphertext` 相同的 `AES-256-GCM` 双版本密钥环格式（`v1:` / `v2:`，写入采用 `WEBHOOK_ENCRYPTION_KEY`、读取支持回退 `WEBHOOK_ENCRYPTION_KEY_PREV`，见 §1.8.1），明文为 `{ endpoint, keys: { p256dh, auth } }`。
 - `threads.sort_order`、`runs.priority_order` 与 `board_topics.sort_order` 使用 IEEE 754 `REAL`（如中点插值法或批量整数重编号），以支持前端 `@dnd-kit` 单次拖拽调整顺序而不必重写全表（其中协同板 4 列看板拖拽 UI 延后至 Slice 1b，Slice 1a 仅提供 `sort_order` 字段与 `/reorder` 端点）。
 - 协同板标识与容量边界：`board_topics.channel` 匹配正则 `^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$`（`maxLength: 64`，`1..64` 字符，禁止空段 `//`、前导 `/` 与尾随 `/`）；`actor_profile` 匹配 `^[a-z0-9][a-z0-9._@-]{0,39}$`（未署名时存 `''`）；`board_messages.text_md <= 8192` 字符、`data_json <= 32768` UTF-8 字节（`32 KB`）、`question_options_json <= 8` 项（单选项 `1..200` 字符）、`question_expires_at` 默认创建后 `24h`（请求允许 `600..259200` 秒，即 `10m..72h`）；`text_md`、`data_json` 与 `question_options_json` 在入库前统一执行对称 `redactSecrets`。
 - 协同板投递记录的 `node_id` 兼容契约：`notification_deliveries.node_id` 为非空列（`minLength: 1`）。当 `source_kind = 'board_message'` 时，写入 `source_node || 'board'`，在保留既有非空约束的同时准确标示来源节点或无节点协同板来源。
@@ -947,8 +1449,8 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 针对任意 `(source_kind, source_id)`，控制面从 `notification_deliveries` 聚合 `deliveries_summary = { total, sent, queued, failed }`，并按以下确定性规则更新外层 `notify_status`：
 
 1. **零匹配投递记录（`total === 0`）**：
-   - `native_events`：若 `node.default_notify_key_id == null`，保留 `notify_status = 'skipped'`、`notify_error = 'NODE_DEFAULT_CHANNEL_UNBOUND'`；若节点已绑定 `default_notify_key_id` 但该 Key 已吊销/无权/无加密 Webhook，保留 `notify_status = 'failed'`、`notify_error = 'DEFAULT_CHANNEL_INVALID_OR_REVOKED'`。
-   - `runs`：当 `notify.target === 'none'` 时保持 `notify_status = 'none'`（仅人工 / `admin` 发起 `depth = 0` 任务且节点绑定了失效 `default_notify_key_id` 时保留 `'failed'`）；当显式 `--notify` 目标未能通过 Fail-Closed 校验时保留 `'failed'`。
+   - `native_events`：保留 `notify_status = 'skipped'`、`notify_error = 'NO_MATCHING_CHANNELS'`。
+   - `runs`：当 `notify.target === 'none'` 且无匹配路由规则或 Web Push 订阅时保持 `notify_status = 'none'`；当显式 `--notify`（`notify.target !== 'none'`）未通过 Fail-Closed 校验（例如发起方无有效 `client` Key Webhook）时，写入失败投递或保留 `'failed'`，**绝不静默吞错或回退至已退役的 `global_legacy` / `node_default`**。
 2. **存在至少一条投递记录（`total >= 1`）**：
    - 存在任意 `queued > 0` -> `'queued'`。
    - `sent > 0 && failed === 0` -> `'sent'`。
@@ -956,11 +1458,24 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
    - `sent === 0 && failed > 0` -> `'failed'`（`native_events.notify_error` 写入首条失败投递的 `error_code`）。
    - 全部记录为 `'skipped'` -> `native_events` 置为 `'skipped'`，`runs` 置为 `'none'`。
 
-### 5.3 订阅过滤键映射（`event_filter_json` 与 `trigger_event`）及路由矩阵
+> **历史账本只读兼容**：`0013` 迁移后，`notification_deliveries` 中历史留存的 `route_mode IN ('node_default', 'global_legacy')` 与 `channel_kind = 'legacy_webhook'` 记录保持只读审计原貌并照常参与聚合展示；所有新增投递写入严格仅产生三轨枚举 `ActiveNotificationRouteMode = 'key' | 'rule' | 'web_push'` 与 `ActiveDeliveryChannelKind = 'bot_webhook' | 'web_push' | 'bark' | 'discord'`。
 
-`web_push_subscriptions.event_filter_json` 使用带来源前缀的订阅键，投递账本 `notification_deliveries.trigger_event` 使用无前缀事件名，二者一一映射如下：
+### 5.3 三轨通知决策模型、订阅过滤键映射与路由矩阵
 
-| `event_filter_json` 订阅键 | `trigger_event` 值 | `source_kind` | 默认勾选（新订阅） |
+自 `0013` 迁移与 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.3.1 起，早期 `global_legacy` 环境变量回退与 `node_default` 节点级默认绑定已彻底退役，全系统通知扇出收口为**语义正交的三轨模型**与**单一纯决策函数 `planNotificationDeliveries(event, policy, ctx)`**：
+
+1. **Per-Key 回调轨（`route_mode = 'key'`）**：`client` API Key 发起受控任务且 `notify.target !== 'none'` 时，Fail-Closed 回调该发起方 Key 的加密 Webhook。
+2. **统一路由规则轨（`route_mode = 'rule'`）**：基于 `notification_channels`（Bark / Discord Webhook / Discord Bot）与 `notification_routes`（含 `channel_kind = 'bot_webhook'` 指向 `client` Bot Key 的规则），按 `(node_id, project_match, event_filter)` 匹配受控任务、原生活动与协同板提问。
+3. **浏览器推送轨（`route_mode = 'web_push'`）**：基于 `web_push_subscriptions` 独立维护浏览器设备订阅、节点/事件过滤与 `404`/`410` 自动吊销。
+
+单一决策引擎 `planNotificationDeliveries` 强制执行以下不变量：
+- **去重优先级**：同一 `(source_kind, source_id, trigger_event, channel_kind, channel_id)` 按 `key` > `rule` 优先级去重，与 `notification_deliveries` 唯一键严格对齐。
+- **Fail-Closed 显影**：当匹配某条规则或显式 `--notify` 的目标通道已失效、已吊销或无权访问目标节点时，必须显式产出失败诊断（`failed` + `CHANNEL_UNBOUND_OR_REVOKED`），**即使同时存在其他健康渠道也绝不静默吞掉该失效告警**。
+- **`notify.target = 'none'` 语义**：仅关闭 Per-Key 回调轨（`route_mode = 'key'`），不影响管理员显式配置的 `rule` 与 `web_push` 轨。
+
+`web_push_subscriptions.event_filter_json` 与 `notification_routes.event_filter_json` 共用 8 项带来源前缀的 `PushEventFilterKey`，与投递账本 `notification_deliveries.trigger_event` 一一映射如下：
+
+| `event_filter_json` 订阅键 | `trigger_event` 值 | `source_kind` | 默认勾选（新订阅/新路由） |
 | --- | --- | --- | --- |
 | `run_needs_approval` | `needs_approval` | `run` | 是 |
 | `run_failed` | `failed` | `run` | 是 |
@@ -971,22 +1486,40 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 | `native_progress` | `progress` | `native_event` | 否 |
 | `board_question_opened` | `question_opened` | `board_message` | 是 |
 
-全系统共有 `8` 项 `PushEventFilterKey`（`7` 项受控/原生事件键 + 第 `8` 项 `board_question_opened`）：新注册浏览器 Web Push 订阅默认启用 `["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`（`0008` 迁移同步升级仍持有 `0006` 默认 3 项的存量订阅，保留用户自定义过滤不变）；`nodes.default_notify_events_json` 自 `0011` 起默认仅开启 4 项受控任务事件 `["run_needs_approval", "run_failed", "run_done", "run_cancelled"]`（3 项原生事件 `native_*` 与第 8 项 `board_question_opened` 默认关闭，原生事件默认仅汇入任务中心，可按节点勾选开启或通过 `notification_routes` 按「设备 + 项目」定向路由至 Bark、Discord 或 Bot Webhook）。三类通道路由边界如下：
+新注册浏览器 Web Push 订阅与新建路由规则省略 `event_filter` 时，均默认使用 `DEFAULT_PUSH_EVENT_FILTER`（`["run_needs_approval", "run_failed", "native_interaction_needed", "board_question_opened"]`）。三轨路由边界如下：
 
-| 事件来源 | Bot Webhook 路由规则 | 浏览器 Web Push 路由规则 | 外部渠道与路由规则（`notification_routes`，`route_mode = 'rule'`） |
+| 事件来源 | Per-Key 回调轨（`route_mode = 'key'`） | 统一路由规则轨（`route_mode = 'rule'`） | 浏览器推送轨（`route_mode = 'web_push'`） |
 | --- | --- | --- | --- |
-| `native_events` | 按 `nodes.default_notify_key_id` Fail-Closed，并过滤 `nodes.default_notify_events`（非 `admin` 作用域剥离，全集 `8` 项，`0011` 默认仅开启 4 项受控事件，3 项原生事件默认关闭、按需开启）；未绑定或未命中事件时仅跳过 Bot 通道，**不阻断 Web Push 与路由规则通道** | 匹配 `enabled = 1 AND revoked_at IS NULL`、`node_filter_json`（空数组为全部节点）及 `native_<event_kind>` | 匹配 `enabled = 1`、目标渠道有效（`notification_channels.enabled = 1` 或有效且允许该节点的 `client` Bot Key）、`node_id`（空为任意节点）、`project_match`（匹配工作区 `projectKey`、目录基名或路径边界前缀）与 `native_<event_kind>`；同一 `(channel_kind, channel_id)` 按投递账本唯一键自动去重，并受静默防抖窗与冷却窗统一约束 |
-| `board_message`（**仅限 `kind = 'question'`**） | 若 `source_node` 非空且该节点已绑定有效 `default_notify_key_id` 且管理员已在 `nodes.default_notify_events` 中勾选开启第 `8` 项 `board_question_opened`（默认不勾选），可路由至 `node_default` Bot 通道；`note` / `handoff` / `artifact`（含受控 `Run` 终态自动回写的系统 `handoff`）不开放 `--notify`，绝不写入 `notification_deliveries` | 仅 `kind = 'question'` 匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`（新订阅及 `0008` 升级默认开启），且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）；`note` / `handoff` / `artifact`（含系统自动回写 `handoff`）零投递行 | 仅 `kind = 'question'` 匹配 `enabled = 1`、目标渠道有效、`event_filter_json` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel`（精确、前缀或末段名称）；`note` / `handoff` / `artifact` 零投递行 |
-| 人工 / `admin` 发起的 `runs`（`depth = 0`） | 按 `--notify` 或 `nodes.default_notify_key_id`（走 `node_default` 时同步受 `nodes.default_notify_events` 过滤，否则回退 `global_legacy`）路由 | 匹配 `node_filter_json` 与 `run_<status>` | 匹配 `enabled = 1`、目标渠道有效、`node_id`、`project_match`（工作区 `projectKey` 或 `run.workdir`）与 `run_<status>` |
-| `client` Key 发起的 `runs`（`depth = 0`） | 仅当显式传 `--notify` 时锁定发起方 `client` Key 自身 Webhook（`target = 'none'` 时不发 Bot 回调） | 仅向匹配 `node_filter_json` 的管理员订阅推送 `needs_approval` 与 `failed`（`done` / `cancelled` 绝不触发） | 匹配 `enabled = 1`、目标渠道有效、`node_id`、`project_match` 与 `run_<status>`（仅由管理员在控制面显式配置的规则触发，同一 `(channel_kind, channel_id)` 与发起方 Key Webhook 自动去重） |
-| 衍生子任务 `runs`（`depth >= 1`） | 禁止落入 `node_default` | 静默（不向管理员推送 Web Push，防止子任务通知风暴） | 静默（`depth >= 1` 子任务不触发 `notification_routes`，防止子任务通知风暴） |
+| `native_events` | 不适用（原生活动由 `node` 凭证上报，无 `client` 回调方） | 匹配 `enabled = 1`、`node_id`（空为任意节点）、`project_match`（匹配工作区 `projectKey`、目录基名或路径边界前缀）与 `native_<event_kind>`；目标可为 `bark`、`discord` 或 `bot_webhook`（校验 `client` Key 未吊销、已配 Webhook 且统一复用 `auth.ts` 节点可见性 `bound_node_id` + `allowed_nodes_json`）；非紧急事件受静默防抖窗与冷却窗统一约束 | 匹配 `enabled = 1 AND revoked_at IS NULL`、`node_filter_json`（空数组为全部节点）及 `native_<event_kind>` |
+| `board_message`（**仅限 `kind = 'question'`**） | 不适用（协同板不开放 `--notify`） | 仅 `kind = 'question'` 匹配 `enabled = 1`、`event_filter_json` 包含 `board_question_opened`、`node_id` 为空或命中 `source_node`，且 `project_match` 为空或命中 `topic.channel`（精确、前缀或末段名称）；`note` / `handoff` / `artifact`（含受控 `Run` 终态自动回写 `handoff`）零投递行 | 仅 `kind = 'question'` 匹配 `enabled = 1 AND revoked_at IS NULL`、`event_filter_json` 包含 `board_question_opened`，且 `node_filter_json` 为空 `[]` 或（`source_node` 非空且命中 `node_filter_json`）；`note` / `handoff` / `artifact` 零投递行 |
+| 人工 / `admin` 发起的 `runs`（`depth = 0`） | 不适用（无 `client` Per-Key Webhook；`global_legacy` 与 `node_default` 已退役，不回退环境变量） | 匹配 `enabled = 1`、`node_id`、`project_match`（工作区 `projectKey` 或 `run.workdir`）与 `run_<status>`（`0013` 已将存量节点默认 Bot 迁入本轨） | 匹配 `node_filter_json` 与 `run_<status>` |
+| `client` Key 发起的 `runs`（`depth = 0`） | 仅当显式传 `--notify`（`notify.target !== 'none'` 且命中 `notify.events`）时锁定发起方 `client` Key 自身加密 Webhook（Fail-Closed，绝不回退其他通道）；`target = 'none'` 时跳过本轨 | 匹配 `enabled = 1`、`node_id`、`project_match` 与 `run_<status>`（仅由管理员在控制面显式配置的规则触发；与本任务 `key` 轨命中同一 `(channel_kind, channel_id)` 时由 `key` 轨优先去重） | 仅向匹配 `node_filter_json` 的管理员订阅推送 `needs_approval` 与 `failed`（`done` / `cancelled` 绝不触发） |
+| 衍生子任务 `runs`（`depth >= 1`） | 仅当 `client` 显式传 `--notify` 且有效时按发起方 Key 回调；无默认回退 | 静默（`depth >= 1` 子任务不触发 `notification_routes`，防止子任务通知风暴） | 静默（不向管理员推送 Web Push，防止子任务通知风暴） |
 
-**Discord Bot 发送方式（`0012`）在路由矩阵中的位置**：`discord_transport = 'bot'` 的渠道仍是 `channel_kind = 'discord'` 的外部渠道，只出现在上表第 4 列，匹配规则、账本唯一键去重、静默防抖与冷却窗、`depth >= 1` 静默规则全部不变。差异只有两处：
+**Discord Bot 发送方式（`0012`）在路由矩阵中的位置**：`discord_transport = 'bot'` 的渠道仍是 `channel_kind = 'discord'` 的外部渠道，位于上表「统一路由规则轨（`route_mode = 'rule'`）」，匹配规则、账本唯一键去重、静默防抖与冷却窗、`depth >= 1` 静默规则全部不变。差异只有两处：
 
-1. **渠道有效性**：除 `notification_channels.enabled = 1` 外，还要求 `discord_app_id IS NOT NULL` 且所引用 Bot 满足 §1.7 的 `discord_app_valid`；不校验绑定 Key 的 `allowed_nodes`（Key 权限约束卡片按钮的执行，不约束卡片的送达）。路由列表的 `channel_valid` 与投递消费端复核使用同一谓词；无效时入库期不生成投递行，消费期复核失败标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
+1. **渠道有效性**：除 `notification_channels.enabled = 1` 外，还要求 `discord_app_id IS NOT NULL` 且所引用 Bot 满足 §1.7 的 `discord_app_valid`；不校验绑定 Key 的 `allowed_nodes`（Key 权限约束卡片按钮的执行，不约束卡片的送达）。路由列表的 `channel_valid`、决策引擎与投递消费端共用同一谓词；无效通道触发 Fail-Closed 显影标 `failed`（`CHANNEL_UNBOUND_OR_REVOKED`）并 `ack()`。
 2. **发送载荷**：消费端以所引用 Bot 的 Token 调用 `POST {DISCORD_API_BASE}/channels/{channel_id}/messages` 发送带按钮的交互卡片（载荷见 [03-api-and-ws-protocol.md](03-api-and-ws-protocol.md) §4.5），成功后写入 `external_message_id`。
 
 卡片按钮的点击回到发送该卡片的 Bot 入站地址，并以该 Bot 的绑定 Key 鉴权。因此把只限 `admin` 的卡片（`board_question_opened`、`native_interaction_needed`）路由到绑定 `client` Key 的 Bot 时，卡片照常送达，但不渲染该 Key 无权执行的按钮。
+
+#### 5.3.1 `NOTIFY_QUEUE` 消息契约与跨入口 Discord 卡片反向刷新（RFC-0002 Slice D）
+
+`NOTIFY_QUEUE`（队列名 `ahub-outbound-notify`）承载两类判别联合消息：
+
+1. **单渠道投递消息**：`{ kind: "delivery", delivery_id: string, bypass_coalesce?: boolean }`，按投递明细行逐通道执行外发与重试。
+2. **Discord 卡片异步刷新消息（RFC-0002 Slice D）**：`{ kind: "discord_card_sync", source_kind: "run" | "native_event" | "board_message", source_id: string }`，零新增 D1 迁移。
+
+跨入口卡片刷新契约：
+
+- **触发点**：当 Web、CLI、Cron 或取消确认流程完成以下状态迁移且 D1 落库后，异步向 `NOTIFY_QUEUE` 入队 `{ kind: "discord_card_sync", source_kind, source_id }`（接口与 Cron **绝不同步等待 Discord REST**）：
+  - `cancelRun`（受控任务取消）
+  - `resolveRunApproval`（人工审批放行）
+  - `completeRun`（受控任务离开 `needs_approval` 或进入终态）
+  - `ackNativeEvent`（原生活动 `interaction_needed` 确认已处理）
+  - `answerBoardQuestion` / `expireOpenBoardQuestions`（协同板提问答复或超时过期）
+- **消费端执行**：查询 `notification_deliveries WHERE source_kind = ? AND source_id = ? AND channel_kind = 'discord' AND status = 'sent' AND external_message_id != ''`，联表复核对应 `notification_channels`（`discord_transport = 'bot'`、`enabled = 1`）与 `discord_apps`（满足 `discord_app_valid`）后，解密 Bot Token 与 `channel_id`，调用 `PATCH {DISCORD_API_BASE}/channels/{discord_channel_id}/messages/{external_message_id}` 更新卡片摘要为最新终态、移除交互操作按钮并仅保留深链 Link Button。
+- **状态码处置与隐私不变量**：`200` -> `ack()`；`403` / `404` -> 视为收敛直接 `ack()` 不重试；`429` -> 按 `retry_after` 限幅退避重试；`5xx` / `10 秒` 超时 -> 指数退避最多 `5` 次；严格保持 `external_message_id` 永不出现在任何 REST 响应或 WebSocket 帧中（详见 [03-api-and-ws-protocol.md](03-api-and-ws-protocol.md) §4.6）。
 
 #### 非紧急原生通知的静默防抖与同会话冷却规则
 
@@ -1000,14 +1533,17 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
    - 当 `native_session_id != ''` 且同一 `(node_id, agent, native_session_id, channel_kind, channel_id)` 在 `[now - cooldownSec, now]` 内已存在 `status = 'sent'` 的非紧急（`turn_summary` / `progress`）投递时，入库期直接落盘 `status = 'skipped'`（`SESSION_COOLDOWN_ACTIVE`）且不再入队，消费端在发送前亦二次复核。
    - 若所有候选通道均被跳过，外层 `native_events.notify_status` 按规则收敛为 `'skipped'` 并写入对应诊断码（`NO_MATCHING_CHANNELS` / `SUPERSEDED_BY_NEWER_TURN` / `SESSION_COOLDOWN_ACTIVE`）。
 
-### 5.4 原生活动、协同事件留存清理、等待唤醒与提问过期巡检契约（Cron）
+### 5.4 D1-First 恢复闭环与 Cron 周期治理契约
 
-每分钟执行的 Cron Trigger（`scheduled`）除调用 `reapExpiredLeases` 外，执行以下周期治理（单项清理失败仅记录日志而绝不阻塞租约巡检与唤醒）：
+`agent-hub` 坚持「D1 唯一事实源 + 单全局 `NodeHub` DO 纯瞬态信令」拓扑。所有已提交 D1 事务后的 `doPost`（DO 唤醒与广播推送）必须捕获瞬态异常并记录诊断日志，**绝不将已落盘的业务变更翻成 HTTP `500`**（避免调用方在无幂等键时重复提交）；任何瞬态丢失的唤醒、断连或入队均由每分钟执行的 Cron Trigger（`scheduled`）按 D1 状态对账闭环（单项治理失败仅记日志，绝不阻塞其余周期任务）：
 
-1. **到期等待任务唤醒（`wakeDueWaitingRuns`）**：利用 `idx_runs_waiting_schedule` 扫描满足 `status = 'waiting' AND scheduled_at IS NOT NULL AND scheduled_at <= now` 的任务，验证其全部 `run_dependencies` 前置记录均已 `done` 后，以 CAS `WHERE id = ? AND status = 'waiting'` 推进为 `queued`，写入事件并按 `node_id` 合并调用 DO `hub.wake` 及广播 `run.updated`（定时精度为 `1 分钟` 级）。
-2. **留存清理**：按 `NATIVE_EVENTS_RETENTION_DAYS`（默认 `30` 天）分批（单次上限 `500` 条）滚动删除 `created_at < now - retentionDays` 的过期 `native_events` 与对应 `notification_deliveries`；按 `BOARD_EVENTS_RETENTION_DAYS`（默认 `90` 天）分批清理过期的 `board_events` 事件游标与关联已过期 `board_message` 投递行，**永久保留 `board_topics` 与 `board_messages` 实体**（`threads` / `runs` 保持现有留存策略不变）。
-3. **提问过期与状态自动恢复**：扫描 `board_messages` 中满足 `kind = 'question' AND question_state = 'open' AND question_expires_at IS NOT NULL AND question_expires_at < now` 的记录，CAS 置为 `question_state = 'expired'`、写入 `board_events`（`event_type = 'question.expired'`），并在该主题已无其余 `open` 提问且当前 `status = 'blocked'`、`previous_status != ''` 时恢复 `status = previous_status`（清空 `previous_status = ''`）并经 DO 广播 `board.topic_updated`。
-4. **Discord 派单草稿清理（`0012`）**：利用 `idx_discord_run_drafts_expires` 分批（单次上限 `500` 条）删除 `expires_at < now` 的 `discord_run_drafts` 行。
+1. **僵尸租约回收（`reapExpiredLeases`）**：扫描 `status IN ('claimed', 'running', 'needs_approval') AND lease_expires_at < now` 的任务，CAS 迁至 `failed`（`NODE_LEASE_EXPIRED`）、重算节点 `active_runs_count`、触发通知入队与 `board_topic_id` 系统 `handoff` 回写，并在原状态涉及可操作卡片时入队 `discord_card_sync`。
+2. **兜底 ① — 定时到期与孤儿纯依赖 `waiting` 唤醒（`wakeDueWaitingRuns`）**：放宽扫描条件为 `status = 'waiting' AND (scheduled_at IS NULL OR scheduled_at <= now)` 且 D1 中不存在非 `done` 的 `run_dependencies` 前置记录（既覆盖定时到期任务，也兜底唤醒因瞬态异常滞留的纯依赖孤儿 `waiting` 任务），以 CAS `WHERE id = ? AND status = 'waiting'` 推进为 `queued`，写入系统事件并按 `node_id` 合并调用 DO `hub.wake` 及广播 `run.updated`。
+3. **兜底 ② — DO 驱逐孤儿 `online` 节点离线收割（`reapStaleOnlineNodes`）**：扫描 `nodes WHERE status = 'online' AND (last_seen_at IS NULL OR last_seen_at < now - threshold)`（默认阈值对齐 `LEASE_TTL_SECONDS`，即 `90 秒`，远大于 `25 秒` 的 `node.ping` 心跳周期），将因 DO 驱逐未收到 `webSocketClose` 而滞留为 `online` 的节点以 CAS 置为 `offline` 并广播 `node.status`。
+4. **兜底 ③ — 卡滞 `queued` 投递行重入队（`requeueStuckDeliveries`）**：利用 `idx_deliveries_status_updated` 扫描超过安全滞留阈值仍停留在 `status = 'queued'` 的孤儿 `notification_deliveries` 行（非紧急原生事件 `turn_summary` / `progress` 自动计入 `NATIVE_NOTIFY_QUIET_SEC` 延迟窗口后再判定卡滞，避免早于防抖窗抢跑；单次批量上限防洪峰），刷新 `updated_at` 并向 `NOTIFY_QUEUE` 重新投递 `{ kind: "delivery", delivery_id }`。
+5. **留存清理**：按 `NATIVE_EVENTS_RETENTION_DAYS`（默认 `30` 天）分批（单次上限 `500` 条）滚动删除 `created_at < now - retentionDays` 的过期 `native_events` 与对应 `notification_deliveries`；按 `BOARD_EVENTS_RETENTION_DAYS`（默认 `90` 天）分批清理过期的 `board_events` 事件游标与关联已过期 `board_message` 投递行，**永久保留 `board_topics` 与 `board_messages` 实体**（`threads` / `runs` 保持现有留存策略不变）。
+6. **提问过期与状态自动恢复（`expireOpenBoardQuestions`）**：扫描 `board_messages` 中满足 `kind = 'question' AND question_state = 'open' AND question_expires_at IS NOT NULL AND question_expires_at < now` 的记录，CAS 置为 `question_state = 'expired'`、写入 `board_events`（`event_type = 'question.expired'`），并在该主题已无其余 `open` 提问且当前 `status = 'blocked'`、`previous_status != ''` 时恢复 `status = previous_status`（清空 `previous_status = ''`）、经 DO 广播 `board.topic_updated` 与 `board.message_created`，并异步入队 `{ kind: "discord_card_sync", source_kind: "board_message", source_id }` 刷新对应 Discord 卡片。
+7. **Discord 派单草稿清理（`pruneExpiredDiscordRunDrafts`）**：利用 `idx_discord_run_drafts_expires` 分批（单次上限 `500` 条）删除 `expires_at < now` 的 `discord_run_drafts` 行。
 
 ## 6. 跨机协同板状态机、提问联锁与频道权限契约
 

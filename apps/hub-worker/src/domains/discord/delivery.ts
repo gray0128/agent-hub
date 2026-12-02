@@ -1,20 +1,19 @@
-import { isDiscordAppValid } from "./auth";
-import { buildCardButtons, discordRequest, toActionRows } from "./discord";
-import { decryptBotToken, loadDiscordApp } from "./discord-apps";
+import { isDiscordAppValid } from "../../auth";
+import { redactSecrets } from "../../redact";
+import { normalizeHubPublicUrl } from "../../shared/ids";
 import {
   buildDiscordEmbed,
   type ExternalChannelSendResult,
-  type ExternalNotifyEvent,
+  type ExternalNotifyEvent
+} from "../../shared/notify-formatting";
+import type { ApiScope, DiscordBotNotifyChannelRecord, Env } from "../../types";
+import {
   type ExternalNotifyTarget,
-  normalizeHubPublicUrl,
   sendBarkNotification,
   sendDiscordNotification
-} from "./notify-channels";
-import { redactSecrets } from "./redact";
-import type { ApiScope, DiscordBotNotifyChannelRecord, Env } from "./types";
-
-// External channel delivery (03 §4.4–4.5): single exhaustive dispatch for Bark, Discord Webhook and
-// Discord Bot interactive cards.
+} from "../notifications/repo";
+import { buildCardButtons, discordRequest, toActionRows } from "./protocol";
+import { decryptBotToken, loadDiscordApp } from "./repo";
 
 export interface DiscordBotSender {
   botToken: string;
@@ -31,10 +30,6 @@ export interface DiscordBotSendResult extends ExternalChannelSendResult {
   retryAfterSec: number | null;
 }
 
-/**
- * Re-checks the channel's Bot at send time. Null means the channel is unbound or revoked and the caller
- * must fail closed; it never falls back to another Bot or a Webhook.
- */
 export async function resolveDiscordBotSender(
   env: Env,
   channel: DiscordBotNotifyChannelRecord
@@ -62,7 +57,10 @@ export async function sendDiscordBotCard(
       allowed_mentions: { parse: [] }
     }
   });
-  const json = (res.json && typeof res.json === "object" ? res.json : {}) as { id?: unknown; retry_after?: unknown };
+  const json = (res.json && typeof res.json === "object" ? res.json : {}) as {
+    id?: unknown;
+    retry_after?: unknown;
+  };
   if (res.status !== null && res.status >= 200 && res.status < 300) {
     return {
       ok: true,

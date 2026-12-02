@@ -30,10 +30,11 @@ type discordHit struct {
 }
 
 type mockDiscord struct {
-	srv  *httptest.Server
-	mu   sync.Mutex
-	apps map[string]map[string]string
-	hits []discordHit
+	srv    *httptest.Server
+	mu     sync.Mutex
+	apps   map[string]map[string]string
+	hits   []discordHit
+	msgSeq int
 }
 
 func newMockDiscord() *mockDiscord {
@@ -56,6 +57,26 @@ func newMockDiscord() *mockDiscord {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(app)
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/channels/") && strings.HasSuffix(r.URL.Path, "/messages"):
+			if !known {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"401: Unauthorized"}`))
+				return
+			}
+			m.mu.Lock()
+			m.msgSeq++
+			msgID := fmt.Sprintf("7100000000000%05d", m.msgSeq)
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": msgID})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/channels/") && strings.Contains(r.URL.Path, "/messages/"):
+			if !known {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"401: Unauthorized"}`))
+				return
+			}
+			parts := strings.Split(r.URL.Path, "/")
+			msgID := parts[len(parts)-1]
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": msgID})
 		case strings.HasPrefix(r.URL.Path, "/webhooks/"):
 			_, _ = w.Write([]byte(`{"id":"700000000000000001"}`))
 		default:
@@ -286,6 +307,135 @@ func TestInvariant_DiscordInteractions(t *testing.T) {
 		st, raw := h.doJSON(http.MethodGet, "/api/v1/runs?label="+runIDLabel, h.adminToken, nil)
 		if st != http.StatusOK || !strings.Contains(string(raw), "ahub.discord_app") {
 			t.Fatalf("label filter %s did not return the Discord run (%d): %s", runIDLabel, st, string(raw))
+		}
+	})
+
+	t.Run("I20_CrossEntryDiscordCardSync", func(t *testing.T) {
+		const discordChannelID = "300000000000000301"
+		stCh, rawCh := h.doJSON(http.MethodPost, "/api/v1/notify-channels", h.adminToken, map[string]interface{}{
+			"kind":              "discord",
+			"discord_transport": "bot",
+			"name":              "Substrate M1 Bot Card",
+			"discord_app_id":    appID,
+			"channel_id":        discordChannelID,
+			"enabled":           true,
+		})
+		if stCh != http.StatusCreated {
+			t.Fatalf("create Discord bot channel failed (%d): %s", stCh, string(rawCh))
+		}
+		var chEnv struct {
+			Channel struct {
+				ID string `json:"id"`
+			} `json:"channel"`
+		}
+		_ = json.Unmarshal(rawCh, &chEnv)
+
+		stRt, rawRt := h.doJSON(http.MethodPost, "/api/v1/notify-routes", h.adminToken, map[string]interface{}{
+			"name":         "Substrate M1 native card rule",
+			"node_id":      "macmini",
+			"channel_kind": "discord",
+			"channel_id":   chEnv.Channel.ID,
+			"event_filter": []string{"native_interaction_needed"},
+			"enabled":      true,
+		})
+		if stRt != http.StatusCreated {
+			t.Fatalf("create Discord bot route failed (%d): %s", stRt, string(rawRt))
+		}
+
+		stEv, rawEv := h.doJSON(http.MethodPost, "/api/v1/nodes/macmini/native-events", macTok, map[string]interface{}{
+			"event_id":          "sub_m1_discord_sync_1",
+			"agent":             "claude",
+			"event_kind":        "interaction_needed",
+			"native_session_id": "sess_sub_m1_sync",
+			"workdir":           filepath.Join(wsRoot, "proj-discord"),
+			"title":             "Substrate M1 sync card",
+			"summary":           "Waiting for confirmation before settlement",
+			"source":            "claude-hook",
+		})
+		if stEv != http.StatusAccepted && stEv != http.StatusCreated && stEv != http.StatusOK {
+			t.Fatalf("emit native event failed (%d): %s", stEv, string(rawEv))
+		}
+		var evEnv struct {
+			Event struct {
+				ID string `json:"id"`
+			} `json:"event"`
+		}
+		_ = json.Unmarshal(rawEv, &evEnv)
+
+		// Wait for delivery to complete and external_message_id to be recorded in D1
+		var extMsgID string
+		deadlineSend := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadlineSend) {
+			out := strings.TrimSpace(h.execD1SQL(
+				"SELECT external_message_id FROM notification_deliveries WHERE source_id = '" + evEnv.Event.ID + "' AND channel_id = '" + chEnv.Channel.ID + "' AND status = 'sent'",
+			))
+			if out != "" {
+				extMsgID = out
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if extMsgID == "" {
+			t.Fatalf("M1 card delivery never recorded external_message_id in D1")
+		}
+		// Verify external_message_id is strictly hidden from REST
+		stGetEv, rawGetEv := h.doJSON(http.MethodGet, "/api/v1/native-events/"+evEnv.Event.ID, h.adminToken, nil)
+		if stGetEv != http.StatusOK || strings.Contains(string(rawGetEv), extMsgID) || strings.Contains(string(rawGetEv), "external_message_id") {
+			t.Fatalf("M1 privacy violation: REST exposed external_message_id (%d): %s", stGetEv, string(rawGetEv))
+		}
+
+		// Settle via Web/API ack -> must trigger NOTIFY_QUEUE discord_card_sync PATCH /channels/:id/messages/:extMsgID
+		stAck, rawAck := h.doJSON(http.MethodPost, "/api/v1/native-events/"+evEnv.Event.ID+"/ack", h.adminToken, map[string]string{
+			"scope": "single",
+		})
+		if stAck != http.StatusOK {
+			t.Fatalf("ack native event failed (%d): %s", stAck, string(rawAck))
+		}
+
+		wantPatchPath := "/channels/" + discordChannelID + "/messages/" + extMsgID
+		var patchHit *discordHit
+		deadlinePatch := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadlinePatch) {
+			h.discord.mu.Lock()
+			for i := range h.discord.hits {
+				hit := &h.discord.hits[i]
+				if hit.Method == http.MethodPatch && hit.Path == wantPatchPath {
+					copyHit := *hit
+					patchHit = &copyHit
+					break
+				}
+			}
+			h.discord.mu.Unlock()
+			if patchHit != nil {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if patchHit == nil {
+			t.Fatalf("M1: expected PATCH %s after API ack, never received", wantPatchPath)
+		}
+		if patchHit.Auth != "Bot "+botToken {
+			t.Fatalf("M1: unexpected auth header on PATCH: %q", patchHit.Auth)
+		}
+		if ids := discordCustomIDs(patchHit.Body); len(ids) != 0 {
+			t.Fatalf("M1: settled card must remove all action buttons, still had custom_ids=%v", ids)
+		}
+		// Assert Link button (style: 5) preserved
+		linkCount := 0
+		rows, _ := patchHit.Body["components"].([]interface{})
+		for _, row := range rows {
+			comps, _ := row.(map[string]interface{})["components"].([]interface{})
+			for _, comp := range comps {
+				cm, _ := comp.(map[string]interface{})
+				if cm["type"] == float64(2) && cm["style"] == float64(5) {
+					if u, ok := cm["url"].(string); ok && strings.Contains(u, evEnv.Event.ID) {
+						linkCount++
+					}
+				}
+			}
+		}
+		if linkCount != 1 {
+			t.Fatalf("M1: expected exactly 1 deep-link Link button (style: 5) on settled card, got %d in %+v", linkCount, patchHit.Body)
 		}
 	})
 }

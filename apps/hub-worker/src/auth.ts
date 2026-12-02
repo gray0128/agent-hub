@@ -1,5 +1,9 @@
+import { BOARD_CHANNEL_RE } from "@ahub/contracts";
+import { sanitizeNextHints } from "./shared/errors";
 import { type ApiScope, type AuthPrincipal, type Env, HubError } from "./types";
 import { constantTimeEqual, nowIso, sha256Hex } from "./ulid";
+
+export { sanitizeNextHints };
 
 interface JwkWithKid extends JsonWebKey {
   kid?: string;
@@ -339,6 +343,56 @@ export function isNodeVisibleToPrincipal(principal: AuthPrincipal, nodeId: strin
   return true;
 }
 
+/**
+ * Single source of truth for checking whether a `client` API key row (`bound_node_id` + `allowed_nodes_json`)
+ * is permitted to access or receive notifications for `nodeId`.
+ * - Corrupt `allowed_nodes_json` fails closed (`false`).
+ * - When `nodeId` is null/empty (node-less events such as board questions without `source_node`),
+ *   node-restricted keys (non-empty `bound_node_id` or non-empty `allowed_nodes_json`) are denied
+ *   unless `allowWildcardRouteDefinition: true` is explicitly passed for route-definition validity.
+ */
+export function isNodeAllowedForClientKey(
+  key: {
+    bound_node_id?: string | null;
+    allowed_nodes_json?: string | null;
+  },
+  nodeId: string | null | undefined,
+  options: { allowWildcardRouteDefinition?: boolean } = {}
+): boolean {
+  const boundNodeId = key.bound_node_id?.trim() || null;
+  let allowedNodes: string[] = [];
+  if (key.allowed_nodes_json) {
+    try {
+      const parsed = JSON.parse(key.allowed_nodes_json);
+      if (!Array.isArray(parsed)) return false;
+      allowedNodes = parsed.filter((x): x is string => typeof x === "string");
+    } catch {
+      return false;
+    }
+  }
+
+  if (!nodeId) {
+    if (options.allowWildcardRouteDefinition) {
+      return true;
+    }
+    return boundNodeId === null && allowedNodes.length === 0;
+  }
+
+  return isNodeVisibleToPrincipal(
+    {
+      kind: "api_key",
+      keyId: null,
+      scope: "client",
+      boundNodeId,
+      allowedNodes,
+      allowedBoardPrefixes: [],
+      allowUnsandboxed: false,
+      maxDepthLimit: 0
+    },
+    nodeId
+  );
+}
+
 export function ensureNodeAllowedForClient(principal: AuthPrincipal, nodeId: string): void {
   if (principal.scope === "admin") return;
   if (principal.scope !== "client") {
@@ -372,19 +426,6 @@ export function ensureRunAccessible(
   }
 }
 
-const SAFE_BOARD_CHANNEL_RE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
-
-export function sanitizeNextHints(hints: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const h of hints) {
-    if (typeof h === "string" && h.length >= 1 && h.length <= 512 && !/[\r\n]/.test(h)) {
-      out.push(h);
-      if (out.length >= 8) break;
-    }
-  }
-  return out;
-}
-
 export function buildBoardPrefixNextHints(principal: AuthPrincipal): string[] {
   const hints: string[] = [];
   for (const p of principal.allowedBoardPrefixes ?? []) {
@@ -392,7 +433,7 @@ export function buildBoardPrefixNextHints(principal: AuthPrincipal): string[] {
       hints.push("ahub board read --json");
       break;
     }
-    if (p.length <= 64 && SAFE_BOARD_CHANNEL_RE.test(p)) {
+    if (p.length <= 64 && BOARD_CHANNEL_RE.test(p)) {
       hints.push(`ahub board read ${p} --json`);
     }
     if (hints.length >= 4) break;

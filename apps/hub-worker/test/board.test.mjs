@@ -58,7 +58,7 @@ const { NodeHub, buildStreamSnapshotPayload } = await import("../src/node-hub.ts
 const {
   expireOpenBoardQuestions,
   pruneExpiredBoardEvents
-} = await import("../src/board.ts");
+} = await import("../src/domains/board/repo.ts");
 const { sha256Hex } = await import("../src/ulid.ts");
 const { encryptWebhookConfig, toBase64Url } = await import("../src/webhook-crypto.ts");
 
@@ -137,24 +137,31 @@ function createSqliteD1({ upToMigration } = {}) {
     };
   }
 
+  let batchTail = Promise.resolve();
+
   return {
     sqlite,
     prepare(sql) {
       return createStatement(sql);
     },
-    async batch(statements) {
-      sqlite.exec("BEGIN");
-      try {
-        const out = [];
-        for (const s of statements) {
-          out.push(await s.run());
+    batch(statements) {
+      const runBatch = async () => {
+        sqlite.exec("BEGIN");
+        try {
+          const out = [];
+          for (const s of statements) {
+            out.push(await s.run());
+          }
+          sqlite.exec("COMMIT");
+          return out;
+        } catch (err) {
+          sqlite.exec("ROLLBACK");
+          throw err;
         }
-        sqlite.exec("COMMIT");
-        return out;
-      } catch (err) {
-        sqlite.exec("ROLLBACK");
-        throw err;
-      }
+      };
+      const next = batchTail.then(runBatch, runBatch);
+      batchTail = next.catch(() => {});
+      return next;
     }
   };
 }
@@ -1138,7 +1145,7 @@ test("Push Boundary: ONLY kind=question enqueues NOTIFY_QUEUE, source_node='' av
   });
   assert.equal(subBoardTrap.status, 201);
 
-  // Bind a client Bot Webhook to macmini (default 7-item events WITHOUT board_question_opened)
+  // Bind a client Bot Webhook route to macmini (default 4 controlled-run events WITHOUT board_question_opened)
   const enc = await encryptWebhookConfig(harness.env.WEBHOOK_ENCRYPTION_KEY, {
     url: `http://127.0.0.1:${port}/bot-webhook`,
     key: "bot-secret-key"
@@ -1148,10 +1155,16 @@ test("Push Boundary: ONLY kind=question enqueues NOTIFY_QUEUE, source_node='' av
       `UPDATE api_keys SET notify_webhook_ciphertext = ?1, notify_webhook_host = '127.0.0.1' WHERE id = 'key_cliStar1'`
     )
     .run(enc.ciphertext);
-  const patchMac = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
-    default_notify_key_id: "key_cliStar1"
+  const createBotRoute = await harness.callApi("POST", "/api/v1/notify-routes", adminTok, {
+    name: "macmini bot route",
+    node_id: "macmini",
+    project_match: "",
+    channel_kind: "bot_webhook",
+    channel_id: "key_cliStar1",
+    event_filter: ["run_needs_approval", "run_failed", "run_done", "run_cancelled"]
   });
-  assert.equal(patchMac.status, 200);
+  assert.equal(createBotRoute.status, 201);
+  const botRouteId = createBotRoute.json.route.id;
 
   const topicRes = await harness.callApi("POST", "/api/v1/board/topics", adminTok, {
     channel: "proj/demo",
@@ -1217,9 +1230,9 @@ test("Push Boundary: ONLY kind=question enqueues NOTIFY_QUEUE, source_node='' av
   assert.equal(pushRequests.length, 2);
   assert.equal(webhookRequests.length, 0);
 
-  // 4. Enable board_question_opened on macmini -> triggers BOTH Web Push and Bot Webhook
-  const enableBotBoard = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
-    default_notify_events: ["native_interaction_needed", "board_question_opened"]
+  // 4. Enable board_question_opened on macmini route -> triggers BOTH Web Push and Bot Webhook
+  const enableBotBoard = await harness.callApi("PATCH", `/api/v1/notify-routes/${botRouteId}`, adminTok, {
+    event_filter: ["native_interaction_needed", "board_question_opened"]
   });
   assert.equal(enableBotBoard.status, 200);
 

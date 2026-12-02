@@ -1,47 +1,53 @@
+import { isNodeAllowedForClientKey } from "../../auth";
+import { buildPromptPreview, redactSecrets } from "../../redact";
+import { resolveWorkspaceProjectKey, type RunRow } from "../../shared/db-helpers";
 import {
-  getDeliveryById,
-  getNativeEventById,
-  getNativeNotifyCooldownSec,
-  hasRecentNonUrgentSessionDelivery,
-  hydrateRunRecord,
-  parseNotifyPolicy,
-  parseStringArray,
-  recomputeSourceNotifyStatus,
-  type RunRow
-} from "./db";
-import { sendExternalNotification } from "./discord-delivery";
+  broadcastDelivery,
+  broadcastNativeEvent,
+  broadcastRun
+} from "../../shared/do-client";
+import { extractProjectBasename, nowIso } from "../../shared/ids";
+import { parseStringArray, parseWorkspaces } from "../../shared/json";
 import {
-  decryptNotifyChannelTarget,
   type ExternalNotifyEvent,
-  type ExternalNotifyTarget,
-  extractLeadSummary,
-  extractProjectBasename,
-  getNotifyChannelWithSecret,
-  recordNotifyChannelSendResult,
-  resolveWorkspaceProjectKey
-} from "./notify-channels";
-import { buildPromptPreview, redactSecrets } from "./redact";
-import {
-  type ApiScope,
-  type DeliveryNotifyQueueMessage,
-  type DeliveriesSummary,
-  type DeliverySourceKind,
-  type Env,
-  type ExternalNotifyChannelKind,
-  type NativeEventNotifyQueueMessage,
-  type NotifyQueueMessage,
-  type RunNotifyQueueMessage,
-  type WebPushSubscriptionSecret,
-  type WorkspaceEntry
-} from "./types";
-import { nowIso } from "./ulid";
+  extractLeadSummary
+} from "../../shared/notify-formatting";
+import type {
+  ApiScope,
+  DeliveriesSummary,
+  DeliveryNotifyQueueMessage,
+  DeliverySourceKind,
+  DiscordCardSyncQueueMessage,
+  Env,
+  ExternalNotifyChannelKind,
+  NotifyQueueMessage,
+  WebPushSubscriptionSecret
+} from "../../types";
 import {
   getVapidConfig,
   isLoopbackPushAllowed,
   sendWebPushNotification,
   type WebPushNotificationPayload
-} from "./web-push";
-import { decryptJsonSecret, decryptWebhookConfig } from "./webhook-crypto";
+} from "../../web-push";
+import {
+  decryptJsonSecret,
+  decryptWebhookConfig,
+  getEnvKeyRing
+} from "../../webhook-crypto";
+import { processDiscordCardSyncMessage } from "../discord/card-sync";
+import { sendExternalNotification } from "../discord/delivery";
+import { getNativeEventById } from "../native-activity/repo";
+import { hydrateRunRecord } from "../runs/repo";
+import {
+  decryptNotifyChannelTarget,
+  type ExternalNotifyTarget,
+  getDeliveryById,
+  getNativeNotifyCooldownSec,
+  getNotifyChannelWithSecret,
+  hasRecentNonUrgentSessionDelivery,
+  recomputeSourceNotifyStatus,
+  recordNotifyChannelSendResult
+} from "./repo";
 
 interface RunWebhookRow {
   id: string;
@@ -60,16 +66,10 @@ interface RunWebhookRow {
   summary: string;
   error_message?: string;
   output_bytes: number;
-  notify_policy_json?: string;
   created_by_key_id: string | null;
   key_scope: ApiScope | null;
   key_revoked_at: string | null;
   key_webhook_ciphertext: string | null;
-  node_default_key_id: string | null;
-  node_key_scope: ApiScope | null;
-  node_key_revoked_at: string | null;
-  node_key_allowed_nodes_json: string | null;
-  node_key_webhook_ciphertext: string | null;
 }
 
 interface NativeEventWebhookRow {
@@ -83,13 +83,7 @@ interface NativeEventWebhookRow {
   title: string;
   summary: string;
   source: string;
-  notify_key_id: string | null;
   created_at: string;
-  node_default_key_id: string | null;
-  node_key_scope: ApiScope | null;
-  node_key_revoked_at: string | null;
-  node_key_allowed_nodes_json: string | null;
-  node_key_webhook_ciphertext: string | null;
 }
 
 interface BoardMessageWebhookRow {
@@ -103,11 +97,6 @@ interface BoardMessageWebhookRow {
   question_expires_at: string | null;
   created_at: string;
   topic_title: string;
-  node_default_key_id: string | null;
-  node_key_scope: ApiScope | null;
-  node_key_revoked_at: string | null;
-  node_key_allowed_nodes_json: string | null;
-  node_key_webhook_ciphertext: string | null;
 }
 
 interface WebPushSubscriptionDbRow {
@@ -124,63 +113,7 @@ interface ResolvedWebhookTarget {
   key?: string;
 }
 
-function keyAllowsNode(allowedNodesJson: string | null | undefined, nodeId: string): boolean {
-  if (!allowedNodesJson) return true;
-  try {
-    const parsed = JSON.parse(allowedNodesJson);
-    if (Array.isArray(parsed)) {
-      const list = parsed.filter((x): x is string => typeof x === "string");
-      return list.length === 0 || list.includes(nodeId);
-    }
-  } catch {
-    return false;
-  }
-  return true;
-}
-
-async function resolveNodeDefaultWebhook(
-  label: string,
-  nodeId: string,
-  expectedKeyId: string | null,
-  nodeDefaultKeyId: string | null,
-  keyScope: ApiScope | null,
-  keyRevokedAt: string | null,
-  keyAllowedNodesJson: string | null,
-  keyCiphertext: string | null,
-  env: Env
-): Promise<ResolvedWebhookTarget | null> {
-  if (!nodeDefaultKeyId) {
-    console.warn(`[notify] fail-closed for ${label}: node=${nodeId} default notify channel is unbound`);
-    return null;
-  }
-  if (expectedKeyId && expectedKeyId !== nodeDefaultKeyId) {
-    console.warn(`[notify] fail-closed for ${label}: node=${nodeId} bound channel changed`);
-    return null;
-  }
-  if (keyScope !== "client" || keyRevokedAt !== null) {
-    console.warn(`[notify] fail-closed for ${label}: bound channel key is revoked or non-client`);
-    return null;
-  }
-  if (!keyAllowsNode(keyAllowedNodesJson, nodeId)) {
-    console.warn(`[notify] fail-closed for ${label}: bound channel key no longer allows node=${nodeId}`);
-    return null;
-  }
-  const ciphertext = keyCiphertext?.trim() ?? "";
-  if (!ciphertext) {
-    console.warn(`[notify] fail-closed for ${label}: bound channel key has no webhook`);
-    return null;
-  }
-  try {
-    return await decryptWebhookConfig(env.WEBHOOK_ENCRYPTION_KEY ?? "", ciphertext);
-  } catch (err) {
-    console.warn(
-      `[notify] fail-closed decrypting node-bound webhook for ${label}: ${
-        err instanceof Error ? err.message : String(err)
-      }`
-    );
-    return null;
-  }
-}
+const VALID_CARD_SYNC_SOURCES = new Set<DeliverySourceKind>(["run", "native_event", "board_message"]);
 
 async function resolveRuleBotWebhook(
   db: D1Database,
@@ -191,7 +124,7 @@ async function resolveRuleBotWebhook(
 ): Promise<ResolvedWebhookTarget | null> {
   const keyRow = await db
     .prepare(
-      `SELECT scope, revoked_at, allowed_nodes_json, notify_webhook_ciphertext
+      `SELECT scope, revoked_at, bound_node_id, allowed_nodes_json, notify_webhook_ciphertext
        FROM api_keys
        WHERE id = ?1
        LIMIT 1`
@@ -200,6 +133,7 @@ async function resolveRuleBotWebhook(
     .first<{
       scope: ApiScope;
       revoked_at: string | null;
+      bound_node_id: string | null;
       allowed_nodes_json: string;
       notify_webhook_ciphertext: string;
     }>();
@@ -209,16 +143,11 @@ async function resolveRuleBotWebhook(
     );
     return null;
   }
-  if (nodeId) {
-    if (!keyAllowsNode(keyRow.allowed_nodes_json, nodeId)) {
-      console.warn(
-        `[notify] fail-closed rule bot_webhook for ${label}: key=${keyId} does not allow node=${nodeId}`
-      );
-      return null;
-    }
-  } else if (parseStringArray(keyRow.allowed_nodes_json).length > 0) {
+  if (!isNodeAllowedForClientKey(keyRow, nodeId)) {
     console.warn(
-      `[notify] fail-closed rule bot_webhook for ${label}: node-restricted key=${keyId} cannot receive node-less event`
+      nodeId
+        ? `[notify] fail-closed rule bot_webhook for ${label}: key=${keyId} does not allow node=${nodeId}`
+        : `[notify] fail-closed rule bot_webhook for ${label}: node-restricted key=${keyId} cannot receive node-less event`
     );
     return null;
   }
@@ -228,7 +157,7 @@ async function resolveRuleBotWebhook(
     return null;
   }
   try {
-    return await decryptWebhookConfig(env.WEBHOOK_ENCRYPTION_KEY ?? "", ciphertext);
+    return await decryptWebhookConfig(getEnvKeyRing(env), ciphertext);
   } catch (err) {
     console.warn(
       `[notify] fail-closed decrypting rule bot_webhook for ${label}: ${
@@ -237,75 +166,6 @@ async function resolveRuleBotWebhook(
     );
     return null;
   }
-}
-
-function resolveGlobalLegacyWebhook(target: "grok" | "webhook", env: Env): ResolvedWebhookTarget | null {
-  const fallbackUrl =
-    target === "grok"
-      ? env.GROK_WEBHOOK_URL?.trim()
-      : (env.WEBHOOK_URL?.trim() || env.GROK_WEBHOOK_URL?.trim());
-  if (!fallbackUrl) {
-    return null;
-  }
-  const fallbackKey =
-    target === "grok"
-      ? env.GROK_WEBHOOK_KEY?.trim()
-      : (env.WEBHOOK_KEY?.trim() || env.GROK_WEBHOOK_KEY?.trim());
-  return {
-    url: fallbackUrl,
-    ...(fallbackKey ? { key: fallbackKey } : {})
-  };
-}
-
-async function resolveRunWebhookTarget(
-  row: RunWebhookRow,
-  body: RunNotifyQueueMessage,
-  env: Env
-): Promise<ResolvedWebhookTarget | null> {
-  const isClientKey = Boolean(row.created_by_key_id) && row.key_scope !== "admin";
-  const routeMode =
-    body.route_mode ??
-    (isClientKey ? "key" : row.node_default_key_id ? "node_default" : "global_legacy");
-
-  if (routeMode === "node_default") {
-    return resolveNodeDefaultWebhook(
-      `run=${row.id}`,
-      row.node_id,
-      null,
-      row.node_default_key_id ?? null,
-      row.node_key_scope ?? null,
-      row.node_key_revoked_at ?? null,
-      row.node_key_allowed_nodes_json ?? null,
-      row.node_key_webhook_ciphertext ?? null,
-      env
-    );
-  }
-
-  if (row.created_by_key_id && row.key_revoked_at !== null) {
-    console.warn(`[notify] skipping webhook for run=${row.id}: issuing key is revoked`);
-    return null;
-  }
-
-  if (routeMode === "key") {
-    const ciphertext = row.key_webhook_ciphertext?.trim() ?? "";
-    if (ciphertext) {
-      try {
-        return await decryptWebhookConfig(env.WEBHOOK_ENCRYPTION_KEY ?? "", ciphertext);
-      } catch (err) {
-        console.warn(
-          `[notify] fail-closed decrypting per-key webhook for run=${row.id}: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-        return null;
-      }
-    }
-    if (row.created_by_key_id) {
-      return null;
-    }
-  }
-
-  return resolveGlobalLegacyWebhook(body.target === "grok" ? "grok" : "webhook", env);
 }
 
 async function deliverWebhookPost(
@@ -322,7 +182,8 @@ async function deliverWebhookPost(
     const resp = await fetch(resolved.url, {
       method: "POST",
       headers,
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10_000)
     });
     if (resp.ok) {
       await resp.body?.cancel().catch(() => undefined);
@@ -405,21 +266,6 @@ function buildBoardQuestionWebhookPayload(row: BoardMessageWebhookRow, env: Env)
   };
 }
 
-async function doBroadcast(env: Env, path: string, payload: unknown): Promise<void> {
-  if (!env.NODE_HUB) return;
-  try {
-    const id = env.NODE_HUB.idFromName("global");
-    const stub = env.NODE_HUB.get(id);
-    await stub.fetch(`https://node-hub${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-  } catch (err) {
-    console.warn(`[notify] DO broadcast ${path} failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
 async function broadcastDeliveryAndParent(
   env: Env,
   deliveryId: string,
@@ -430,7 +276,7 @@ async function broadcastDeliveryAndParent(
   if (!env.NODE_HUB) return;
   const freshDelivery = await getDeliveryById(env.DB, deliveryId);
   if (freshDelivery) {
-    await doBroadcast(env, "/internal/broadcast-delivery", { delivery: freshDelivery });
+    await broadcastDelivery(env, freshDelivery);
   }
   if (!deliveriesSummary) return;
 
@@ -439,14 +285,15 @@ async function broadcastDeliveryAndParent(
       .bind(sourceId)
       .first<RunRow>();
     if (freshRun) {
-      await doBroadcast(env, "/internal/broadcast-run", {
-        run: await hydrateRunRecord(env.DB, freshRun, {
+      await broadcastRun(
+        env,
+        await hydrateRunRecord(env.DB, freshRun, {
           view: "summary",
           tailBytes: 16384,
           promptMode: "preview",
           deliveriesSummary
         })
-      });
+      );
     }
     return;
   }
@@ -454,7 +301,7 @@ async function broadcastDeliveryAndParent(
   if (sourceKind === "native_event") {
     const freshEvent = await getNativeEventById(env.DB, sourceId);
     if (freshEvent) {
-      await doBroadcast(env, "/internal/broadcast-native-event", { event: freshEvent });
+      await broadcastNativeEvent(env, freshEvent);
     }
   }
 }
@@ -464,20 +311,13 @@ async function loadRunWebhookRow(db: D1Database, runId: string): Promise<RunWebh
     .prepare(
       `SELECT r.id, r.thread_id, r.root_run_id, r.node_id, r.workdir, r.agent, r.status,
               r.prompt, r.resolved_model, r.resolved_effort, r.native_session_id, r.duration_ms,
-              r.remote_control_url, r.summary, r.error_message, r.output_bytes, r.notify_policy_json,
+              r.remote_control_url, r.summary, r.error_message, r.output_bytes,
               r.created_by_key_id,
               k.scope AS key_scope,
               k.revoked_at AS key_revoked_at,
-              k.notify_webhook_ciphertext AS key_webhook_ciphertext,
-              n.default_notify_key_id AS node_default_key_id,
-              nk.scope AS node_key_scope,
-              nk.revoked_at AS node_key_revoked_at,
-              nk.allowed_nodes_json AS node_key_allowed_nodes_json,
-              nk.notify_webhook_ciphertext AS node_key_webhook_ciphertext
+              k.notify_webhook_ciphertext AS key_webhook_ciphertext
        FROM runs r
        LEFT JOIN api_keys k ON k.id = r.created_by_key_id
-       LEFT JOIN nodes n ON n.id = r.node_id
-       LEFT JOIN api_keys nk ON nk.id = n.default_notify_key_id
        WHERE r.id = ?1
        LIMIT 1`
     )
@@ -492,15 +332,8 @@ async function loadNativeEventWebhookRow(
   return db
     .prepare(
       `SELECT e.id, e.node_id, e.event_id, e.agent, e.event_kind, e.native_session_id,
-              e.workdir, e.title, e.summary, e.source, e.notify_key_id, e.created_at,
-              n.default_notify_key_id AS node_default_key_id,
-              nk.scope AS node_key_scope,
-              nk.revoked_at AS node_key_revoked_at,
-              nk.allowed_nodes_json AS node_key_allowed_nodes_json,
-              nk.notify_webhook_ciphertext AS node_key_webhook_ciphertext
+              e.workdir, e.title, e.summary, e.source, e.created_at
        FROM native_events e
-       LEFT JOIN nodes n ON n.id = e.node_id
-       LEFT JOIN api_keys nk ON nk.id = n.default_notify_key_id
        WHERE e.id = ?1
        LIMIT 1`
     )
@@ -516,16 +349,9 @@ async function loadBoardMessageWebhookRow(
     .prepare(
       `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md,
               m.question_options_json, m.question_expires_at, m.created_at,
-              t.title AS topic_title,
-              n.default_notify_key_id AS node_default_key_id,
-              nk.scope AS node_key_scope,
-              nk.revoked_at AS node_key_revoked_at,
-              nk.allowed_nodes_json AS node_key_allowed_nodes_json,
-              nk.notify_webhook_ciphertext AS node_key_webhook_ciphertext
+              t.title AS topic_title
        FROM board_messages m
        JOIN board_topics t ON t.id = m.topic_id
-       LEFT JOIN nodes n ON n.id = m.source_node
-       LEFT JOIN api_keys nk ON nk.id = n.default_notify_key_id
        WHERE m.id = ?1
        LIMIT 1`
     )
@@ -543,15 +369,24 @@ async function markDeliveryFailedAndAck(
   errorMessage: string
 ): Promise<void> {
   const now = nowIso();
-  await env.DB.prepare(
-    `UPDATE notification_deliveries
-     SET status = 'failed', attempts = ?1, http_status = ?2, error_code = ?3, error_message = ?4, updated_at = ?5
-     WHERE id = ?6`
-  )
+  const res = await env.DB
+    .prepare(
+      `UPDATE notification_deliveries
+       SET status = 'failed', attempts = ?1, http_status = ?2, error_code = ?3, error_message = ?4, updated_at = ?5
+       WHERE id = ?6 AND status = 'queued'`
+    )
     .bind(attempts, httpStatus, errorCode, errorMessage.slice(0, 300), now, delivery.id)
     .run();
-  const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
-  await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+  if ((res.meta.changes ?? 0) > 0) {
+    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+    await broadcastDeliveryAndParent(
+      env,
+      delivery.id,
+      delivery.source_kind,
+      delivery.source_id,
+      agg.deliveriesSummary
+    );
+  }
   message.ack();
 }
 
@@ -578,41 +413,24 @@ async function processDeliveryWebhook(
       return;
     }
     if (delivery.route_mode === "key") {
-      if (row.created_by_key_id === delivery.channel_id && row.key_revoked_at === null) {
+      if (
+        row.created_by_key_id === delivery.channel_id &&
+        row.key_scope === "client" &&
+        row.key_revoked_at === null
+      ) {
         const ciphertext = row.key_webhook_ciphertext?.trim() ?? "";
         if (ciphertext) {
           try {
-            resolved = await decryptWebhookConfig(env.WEBHOOK_ENCRYPTION_KEY ?? "", ciphertext);
+            resolved = await decryptWebhookConfig(getEnvKeyRing(env), ciphertext);
           } catch {
             resolved = null;
           }
         }
       }
-    } else if (delivery.route_mode === "node_default") {
-      resolved = await resolveNodeDefaultWebhook(
-        `run=${row.id}`,
-        row.node_id,
-        delivery.channel_id,
-        row.node_default_key_id ?? null,
-        row.node_key_scope ?? null,
-        row.node_key_revoked_at ?? null,
-        row.node_key_allowed_nodes_json ?? null,
-        row.node_key_webhook_ciphertext ?? null,
-        env
-      );
     } else if (delivery.route_mode === "rule") {
-      resolved = await resolveRuleBotWebhook(
-        env.DB,
-        `run=${row.id}`,
-        delivery.channel_id,
-        row.node_id,
-        env
-      );
-    } else if (delivery.route_mode === "global_legacy") {
-      const policy = parseNotifyPolicy(row.notify_policy_json ?? "{}");
-      const target = policy.target === "webhook" ? "webhook" : "grok";
-      resolved = resolveGlobalLegacyWebhook(target, env);
+      resolved = await resolveRuleBotWebhook(env.DB, `run=${row.id}`, delivery.channel_id, row.node_id, env);
     }
+    // Retired modes (`node_default`, `global_legacy`) intentionally leave `resolved = null` (Fail-Closed).
     payload = buildRunWebhookPayload(row, env);
   } else if (delivery.source_kind === "board_message") {
     const row = await loadBoardMessageWebhookRow(env.DB, delivery.source_id);
@@ -626,18 +444,6 @@ async function processDeliveryWebhook(
         `board_message=${row.id}`,
         delivery.channel_id,
         row.source_node || null,
-        env
-      );
-    } else if (row.source_node) {
-      resolved = await resolveNodeDefaultWebhook(
-        `board_message=${row.id}`,
-        row.source_node,
-        delivery.channel_id,
-        row.node_default_key_id ?? null,
-        row.node_key_scope ?? null,
-        row.node_key_revoked_at ?? null,
-        row.node_key_allowed_nodes_json ?? null,
-        row.node_key_webhook_ciphertext ?? null,
         env
       );
     }
@@ -656,18 +462,6 @@ async function processDeliveryWebhook(
         row.node_id,
         env
       );
-    } else {
-      resolved = await resolveNodeDefaultWebhook(
-        `native_event=${row.id}`,
-        row.node_id,
-        delivery.channel_id,
-        row.node_default_key_id ?? null,
-        row.node_key_scope ?? null,
-        row.node_key_revoked_at ?? null,
-        row.node_key_allowed_nodes_json ?? null,
-        row.node_key_webhook_ciphertext ?? null,
-        env
-      );
     }
     payload = buildNativeEventWebhookPayload(row, env);
   }
@@ -680,7 +474,7 @@ async function processDeliveryWebhook(
       nextAttempts,
       null,
       "CHANNEL_UNBOUND_OR_REVOKED",
-      "Webhook channel is unbound, revoked, or cannot be decrypted."
+      "Webhook channel is unbound, revoked, retired, or cannot be decrypted."
     );
     return;
   }
@@ -688,15 +482,24 @@ async function processDeliveryWebhook(
   const result = await deliverWebhookPost(resolved, payload);
   const now = nowIso();
   if (result.ok) {
-    await env.DB.prepare(
-      `UPDATE notification_deliveries
-       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
-       WHERE id = ?4`
-    )
+    const sentRes = await env.DB
+      .prepare(
+        `UPDATE notification_deliveries
+         SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
+         WHERE id = ?4 AND status = 'queued'`
+      )
       .bind(nextAttempts, result.httpStatus, now, delivery.id)
       .run();
-    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
-    await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+    if ((sentRes.meta.changes ?? 0) > 0) {
+      const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+      await broadcastDeliveryAndParent(
+        env,
+        delivery.id,
+        delivery.source_kind,
+        delivery.source_id,
+        agg.deliveriesSummary
+      );
+    }
     message.ack();
     return;
   }
@@ -714,13 +517,18 @@ async function processDeliveryWebhook(
     return;
   }
 
-  await env.DB.prepare(
-    `UPDATE notification_deliveries
-     SET attempts = ?1, http_status = ?2, error_code = 'WEBHOOK_DELIVERY_FAILED', error_message = ?3, updated_at = ?4
-     WHERE id = ?5`
-  )
+  const retryRes = await env.DB
+    .prepare(
+      `UPDATE notification_deliveries
+       SET attempts = ?1, http_status = ?2, error_code = 'WEBHOOK_DELIVERY_FAILED', error_message = ?3, updated_at = ?4
+       WHERE id = ?5 AND status = 'queued'`
+    )
     .bind(nextAttempts, result.httpStatus, result.errorMessage.slice(0, 300), now, delivery.id)
     .run();
+  if ((retryRes.meta.changes ?? 0) === 0) {
+    message.ack();
+    return;
+  }
   await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id);
   message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
 }
@@ -777,12 +585,13 @@ async function processDeliveryWebPush(
   env: Env
 ): Promise<void> {
   const nextAttempts = delivery.attempts + 1;
-  const sub = await env.DB.prepare(
-    `SELECT id, label, endpoint_host, subscription_ciphertext, enabled, revoked_at
-     FROM web_push_subscriptions
-     WHERE id = ?1
-     LIMIT 1`
-  )
+  const sub = await env.DB
+    .prepare(
+      `SELECT id, label, endpoint_host, subscription_ciphertext, enabled, revoked_at
+       FROM web_push_subscriptions
+       WHERE id = ?1
+       LIMIT 1`
+    )
     .bind(delivery.channel_id)
     .first<WebPushSubscriptionDbRow>();
 
@@ -817,7 +626,7 @@ async function processDeliveryWebPush(
   let secretSub: WebPushSubscriptionSecret;
   try {
     secretSub = await decryptJsonSecret<WebPushSubscriptionSecret>(
-      env.WEBHOOK_ENCRYPTION_KEY ?? "",
+      getEnvKeyRing(env),
       sub.subscription_ciphertext
     );
   } catch (err) {
@@ -836,12 +645,13 @@ async function processDeliveryWebPush(
   let pushPayload: WebPushNotificationPayload;
   const now = nowIso();
   if (delivery.source_kind === "native_event") {
-    const ev = await env.DB.prepare(
-      `SELECT id, node_id, agent, event_kind, native_session_id, workdir, title, summary, created_at
-       FROM native_events
-       WHERE id = ?1
-       LIMIT 1`
-    )
+    const ev = await env.DB
+      .prepare(
+        `SELECT id, node_id, agent, event_kind, native_session_id, workdir, title, summary, created_at
+         FROM native_events
+         WHERE id = ?1
+         LIMIT 1`
+      )
       .bind(delivery.source_id)
       .first<{
         id: string;
@@ -886,14 +696,15 @@ async function processDeliveryWebPush(
       ts: ev.created_at
     };
   } else if (delivery.source_kind === "board_message") {
-    const msg = await env.DB.prepare(
-      `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
-              t.title AS topic_title
-       FROM board_messages m
-       JOIN board_topics t ON t.id = m.topic_id
-       WHERE m.id = ?1
-       LIMIT 1`
-    )
+    const msg = await env.DB
+      .prepare(
+        `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
+                t.title AS topic_title
+         FROM board_messages m
+         JOIN board_topics t ON t.id = m.topic_id
+         WHERE m.id = ?1
+         LIMIT 1`
+      )
       .bind(delivery.source_id)
       .first<{
         id: string;
@@ -968,32 +779,43 @@ async function processDeliveryWebPush(
 
   const finishedNow = nowIso();
   if (pushResult.outcome === "sent") {
-    await env.DB.prepare(
-      `UPDATE web_push_subscriptions
-       SET failure_count = 0, last_sent_at = ?1, last_error_code = '', last_error_message = '', updated_at = ?1
-       WHERE id = ?2`
-    )
+    await env.DB
+      .prepare(
+        `UPDATE web_push_subscriptions
+         SET failure_count = 0, last_sent_at = ?1, last_error_code = '', last_error_message = '', updated_at = ?1
+         WHERE id = ?2`
+      )
       .bind(finishedNow, sub.id)
       .run();
-    await env.DB.prepare(
-      `UPDATE notification_deliveries
-       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
-       WHERE id = ?4`
-    )
+    const sentRes = await env.DB
+      .prepare(
+        `UPDATE notification_deliveries
+         SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3
+         WHERE id = ?4 AND status = 'queued'`
+      )
       .bind(nextAttempts, pushResult.httpStatus, finishedNow, delivery.id)
       .run();
-    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
-    await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+    if ((sentRes.meta.changes ?? 0) > 0) {
+      const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+      await broadcastDeliveryAndParent(
+        env,
+        delivery.id,
+        delivery.source_kind,
+        delivery.source_id,
+        agg.deliveriesSummary
+      );
+    }
     message.ack();
     return;
   }
 
   if (pushResult.outcome === "expired") {
-    await env.DB.prepare(
-      `UPDATE web_push_subscriptions
-       SET revoked_at = COALESCE(revoked_at, ?1), enabled = 0, last_error_code = 'SUBSCRIPTION_EXPIRED', last_error_message = ?2, updated_at = ?1
-       WHERE id = ?3`
-    )
+    await env.DB
+      .prepare(
+        `UPDATE web_push_subscriptions
+         SET revoked_at = COALESCE(revoked_at, ?1), enabled = 0, last_error_code = 'SUBSCRIPTION_EXPIRED', last_error_message = ?2, updated_at = ?1
+         WHERE id = ?3`
+      )
       .bind(finishedNow, pushResult.errorMessage.slice(0, 300), sub.id)
       .run();
     await markDeliveryFailedAndAck(
@@ -1009,11 +831,12 @@ async function processDeliveryWebPush(
   }
 
   if (pushResult.outcome === "rejected") {
-    await env.DB.prepare(
-      `UPDATE web_push_subscriptions
-       SET failure_count = failure_count + 1, last_error_code = ?1, last_error_message = ?2, updated_at = ?3
-       WHERE id = ?4`
-    )
+    await env.DB
+      .prepare(
+        `UPDATE web_push_subscriptions
+         SET failure_count = failure_count + 1, last_error_code = ?1, last_error_message = ?2, updated_at = ?3
+         WHERE id = ?4`
+      )
       .bind(pushResult.errorCode, pushResult.errorMessage.slice(0, 300), finishedNow, sub.id)
       .run();
     await markDeliveryFailedAndAck(
@@ -1028,13 +851,13 @@ async function processDeliveryWebPush(
     return;
   }
 
-  // outcome === "retry"
   if (message.attempts >= 5) {
-    await env.DB.prepare(
-      `UPDATE web_push_subscriptions
-       SET failure_count = failure_count + 1, last_error_code = 'PUSH_UPSTREAM_TIMEOUT', last_error_message = ?1, updated_at = ?2
-       WHERE id = ?3`
-    )
+    await env.DB
+      .prepare(
+        `UPDATE web_push_subscriptions
+         SET failure_count = failure_count + 1, last_error_code = 'PUSH_UPSTREAM_TIMEOUT', last_error_message = ?1, updated_at = ?2
+         WHERE id = ?3`
+      )
       .bind(pushResult.errorMessage.slice(0, 300), finishedNow, sub.id)
       .run();
     await markDeliveryFailedAndAck(
@@ -1049,32 +872,20 @@ async function processDeliveryWebPush(
     return;
   }
 
-  await env.DB.prepare(
-    `UPDATE notification_deliveries
-     SET attempts = ?1, http_status = ?2, error_code = 'PUSH_UPSTREAM_TIMEOUT', error_message = ?3, updated_at = ?4
-     WHERE id = ?5`
-  )
+  const retryRes = await env.DB
+    .prepare(
+      `UPDATE notification_deliveries
+       SET attempts = ?1, http_status = ?2, error_code = 'PUSH_UPSTREAM_TIMEOUT', error_message = ?3, updated_at = ?4
+       WHERE id = ?5 AND status = 'queued'`
+    )
     .bind(nextAttempts, pushResult.httpStatus, pushResult.errorMessage.slice(0, 300), finishedNow, delivery.id)
     .run();
+  if ((retryRes.meta.changes ?? 0) === 0) {
+    message.ack();
+    return;
+  }
   await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id);
   message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
-}
-
-function parseWorkspacesJson(raw: string | null | undefined): WorkspaceEntry[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is WorkspaceEntry =>
-        Boolean(item) &&
-        typeof item === "object" &&
-        typeof (item as { key?: unknown }).key === "string" &&
-        typeof (item as { path?: unknown }).path === "string"
-    );
-  } catch {
-    return [];
-  }
 }
 
 async function processDeliveryExternalChannel(
@@ -1107,7 +918,7 @@ async function processDeliveryExternalChannel(
 
   let target: ExternalNotifyTarget;
   try {
-    target = await decryptNotifyChannelTarget(env.WEBHOOK_ENCRYPTION_KEY ?? "", found.record, found.configCiphertext);
+    target = await decryptNotifyChannelTarget(getEnvKeyRing(env), found.record, found.configCiphertext);
   } catch (err) {
     await markDeliveryFailedAndAck(
       message,
@@ -1125,14 +936,15 @@ async function processDeliveryExternalChannel(
   let event: ExternalNotifyEvent;
 
   if (delivery.source_kind === "native_event") {
-    const ev = await env.DB.prepare(
-      `SELECT e.id, e.node_id, e.agent, e.event_kind, e.native_session_id, e.workdir,
-              e.title, e.summary, e.created_at, n.workspaces_json
-       FROM native_events e
-       LEFT JOIN nodes n ON n.id = e.node_id
-       WHERE e.id = ?1
-       LIMIT 1`
-    )
+    const ev = await env.DB
+      .prepare(
+        `SELECT e.id, e.node_id, e.agent, e.event_kind, e.native_session_id, e.workdir,
+                e.title, e.summary, e.created_at, n.workspaces_json
+         FROM native_events e
+         LEFT JOIN nodes n ON n.id = e.node_id
+         WHERE e.id = ?1
+         LIMIT 1`
+      )
       .bind(delivery.source_id)
       .first<{
         id: string;
@@ -1167,7 +979,7 @@ async function processDeliveryExternalChannel(
       ? `${ev.node_id}:${ev.agent}:${ev.native_session_id}`
       : `${ev.node_id}:${ev.agent}:${ev.workdir}`;
     const projectLabel =
-      resolveWorkspaceProjectKey(parseWorkspacesJson(ev.workspaces_json), ev.workdir) ||
+      resolveWorkspaceProjectKey(parseWorkspaces(ev.workspaces_json ?? "[]"), ev.workdir) ||
       extractProjectBasename(ev.workdir) ||
       ev.workdir;
     event = {
@@ -1186,14 +998,15 @@ async function processDeliveryExternalChannel(
       card: { kind: "native_event", eventId: ev.id, eventKind: ev.event_kind }
     };
   } else if (delivery.source_kind === "board_message") {
-    const msg = await env.DB.prepare(
-      `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
-              m.question_options_json, t.title AS topic_title
-       FROM board_messages m
-       JOIN board_topics t ON t.id = m.topic_id
-       WHERE m.id = ?1
-       LIMIT 1`
-    )
+    const msg = await env.DB
+      .prepare(
+        `SELECT m.id, m.topic_id, m.channel, m.actor_profile, m.source_node, m.text_md, m.created_at,
+                m.question_options_json, t.title AS topic_title
+         FROM board_messages m
+         JOIN board_topics t ON t.id = m.topic_id
+         WHERE m.id = ?1
+         LIMIT 1`
+      )
       .bind(delivery.source_id)
       .first<{
         id: string;
@@ -1229,13 +1042,14 @@ async function processDeliveryExternalChannel(
       card: { kind: "board_question", messageId: msg.id, options: parseStringArray(msg.question_options_json) }
     };
   } else {
-    const run = await env.DB.prepare(
-      `SELECT r.*, t.project_key AS thread_project_key
-       FROM runs r
-       LEFT JOIN threads t ON t.id = r.thread_id
-       WHERE r.id = ?1
-       LIMIT 1`
-    )
+    const run = await env.DB
+      .prepare(
+        `SELECT r.*, t.project_key AS thread_project_key
+         FROM runs r
+         LEFT JOIN threads t ON t.id = r.thread_id
+         WHERE r.id = ?1
+         LIMIT 1`
+      )
       .bind(delivery.source_id)
       .first<RunRow & { thread_project_key?: string | null }>();
     if (!run) {
@@ -1284,16 +1098,25 @@ async function processDeliveryExternalChannel(
   const finishedNow = nowIso();
   if (sendResult.outcome === "sent") {
     await recordNotifyChannelSendResult(env.DB, found.record.id, sendResult);
-    await env.DB.prepare(
-      `UPDATE notification_deliveries
-       SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3,
-           external_message_id = ?5
-       WHERE id = ?4`
-    )
+    const sentRes = await env.DB
+      .prepare(
+        `UPDATE notification_deliveries
+         SET status = 'sent', attempts = ?1, http_status = ?2, error_code = '', error_message = '', sent_at = ?3, updated_at = ?3,
+             external_message_id = ?5
+         WHERE id = ?4 AND status = 'queued'`
+      )
       .bind(nextAttempts, sendResult.httpStatus, finishedNow, delivery.id, sendResult.externalMessageId ?? "")
       .run();
-    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
-    await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+    if ((sentRes.meta.changes ?? 0) > 0) {
+      const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+      await broadcastDeliveryAndParent(
+        env,
+        delivery.id,
+        delivery.source_kind,
+        delivery.source_id,
+        agg.deliveriesSummary
+      );
+    }
     message.ack();
     return;
   }
@@ -1312,11 +1135,12 @@ async function processDeliveryExternalChannel(
     return;
   }
 
-  await env.DB.prepare(
-    `UPDATE notification_deliveries
-     SET attempts = ?1, http_status = ?2, error_code = ?3, error_message = ?4, updated_at = ?5
-     WHERE id = ?6`
-  )
+  const retryRes = await env.DB
+    .prepare(
+      `UPDATE notification_deliveries
+       SET attempts = ?1, http_status = ?2, error_code = ?3, error_message = ?4, updated_at = ?5
+       WHERE id = ?6 AND status = 'queued'`
+    )
     .bind(
       nextAttempts,
       sendResult.httpStatus,
@@ -1326,6 +1150,10 @@ async function processDeliveryExternalChannel(
       delivery.id
     )
     .run();
+  if ((retryRes.meta.changes ?? 0) === 0) {
+    message.ack();
+    return;
+  }
   await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id);
   const MAX_QUEUE_RETRY_DELAY_SEC = 43200;
   message.retry({
@@ -1344,15 +1172,24 @@ async function markDeliverySkippedAndAck(
   errorMessage: string
 ): Promise<void> {
   const now = nowIso();
-  await env.DB.prepare(
-    `UPDATE notification_deliveries
-     SET status = 'skipped', error_code = ?1, error_message = ?2, updated_at = ?3
-     WHERE id = ?4`
-  )
+  const res = await env.DB
+    .prepare(
+      `UPDATE notification_deliveries
+       SET status = 'skipped', error_code = ?1, error_message = ?2, updated_at = ?3
+       WHERE id = ?4 AND status = 'queued'`
+    )
     .bind(errorCode, errorMessage.slice(0, 300), now, delivery.id)
     .run();
-  const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
-  await broadcastDeliveryAndParent(env, delivery.id, delivery.source_kind, delivery.source_id, agg.deliveriesSummary);
+  if ((res.meta.changes ?? 0) > 0) {
+    const agg = await recomputeSourceNotifyStatus(env.DB, delivery.source_kind, delivery.source_id);
+    await broadcastDeliveryAndParent(
+      env,
+      delivery.id,
+      delivery.source_kind,
+      delivery.source_id,
+      agg.deliveriesSummary
+    );
+  }
   message.ack();
 }
 
@@ -1378,15 +1215,16 @@ async function processDeliveryMessage(
       return;
     }
     if (ev.native_session_id !== "") {
-      const newerEv = await env.DB.prepare(
-        `SELECT id AS newer_id
-         FROM native_events
-         WHERE node_id = ?1
-           AND agent = ?2
-           AND native_session_id = ?3
-           AND (created_at > ?4 OR (created_at = ?4 AND id > ?5))
-         LIMIT 1`
-      )
+      const newerEv = await env.DB
+        .prepare(
+          `SELECT id AS newer_id
+           FROM native_events
+           WHERE node_id = ?1
+             AND agent = ?2
+             AND native_session_id = ?3
+             AND (created_at > ?4 OR (created_at = ?4 AND id > ?5))
+           LIMIT 1`
+        )
         .bind(ev.node_id, ev.agent, ev.native_session_id, ev.created_at, ev.id)
         .first<{ newer_id: string }>();
       if (newerEv) {
@@ -1446,116 +1284,52 @@ async function processDeliveryMessage(
   await processDeliveryWebhook(message, delivery, env);
 }
 
-async function processRunNotifyMessage(
-  message: Message<NotifyQueueMessage>,
-  body: RunNotifyQueueMessage,
-  env: Env
-): Promise<void> {
-  const row = await loadRunWebhookRow(env.DB, body.run_id);
-  if (!row) {
-    message.ack();
-    return;
-  }
-
-  const resolved = await resolveRunWebhookTarget(row, body, env);
-  if (!resolved) {
-    await env.DB.prepare(`UPDATE runs SET notify_status = 'failed', updated_at = ?1 WHERE id = ?2`)
-      .bind(nowIso(), body.run_id)
-      .run();
-    message.ack();
-    return;
-  }
-
-  const payload = buildRunWebhookPayload(row, env);
-  const outcome = await deliverWebhookPost(resolved, payload);
-  if (outcome.ok) {
-    await env.DB.prepare(`UPDATE runs SET notify_status = 'sent', updated_at = ?1 WHERE id = ?2`)
-      .bind(nowIso(), body.run_id)
-      .run();
-    message.ack();
-    return;
-  }
-  if (message.attempts >= 5) {
-    await env.DB.prepare(`UPDATE runs SET notify_status = 'failed', updated_at = ?1 WHERE id = ?2`)
-      .bind(nowIso(), body.run_id)
-      .run();
-    message.ack();
-  } else {
-    message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
-  }
-}
-
-async function processNativeEventNotifyMessage(
-  message: Message<NotifyQueueMessage>,
-  body: NativeEventNotifyQueueMessage,
-  env: Env
-): Promise<void> {
-  const row = await loadNativeEventWebhookRow(env.DB, body.native_event_id);
-  if (!row) {
-    message.ack();
-    return;
-  }
-
-  const resolved = await resolveNodeDefaultWebhook(
-    `native_event=${row.id}`,
-    row.node_id,
-    row.notify_key_id ?? null,
-    row.node_default_key_id ?? null,
-    row.node_key_scope ?? null,
-    row.node_key_revoked_at ?? null,
-    row.node_key_allowed_nodes_json ?? null,
-    row.node_key_webhook_ciphertext ?? null,
-    env
-  );
-  if (!resolved) {
-    await env.DB.prepare(
-      `UPDATE native_events
-       SET notify_status = 'failed', notify_error = 'CHANNEL_UNBOUND_OR_REVOKED', updated_at = ?1
-       WHERE id = ?2`
-    )
-      .bind(nowIso(), body.native_event_id)
-      .run();
-    message.ack();
-    return;
-  }
-
-  const payload = buildNativeEventWebhookPayload(row, env);
-  const outcome = await deliverWebhookPost(resolved, payload);
-  if (outcome.ok) {
-    await env.DB.prepare(
-      `UPDATE native_events SET notify_status = 'sent', notify_error = '', updated_at = ?1 WHERE id = ?2`
-    )
-      .bind(nowIso(), body.native_event_id)
-      .run();
-    message.ack();
-    return;
-  }
-  if (message.attempts >= 5) {
-    await env.DB.prepare(
-      `UPDATE native_events
-       SET notify_status = 'failed', notify_error = 'WEBHOOK_DELIVERY_FAILED', updated_at = ?1
-       WHERE id = ?2`
-    )
-      .bind(nowIso(), body.native_event_id)
-      .run();
-    message.ack();
-  } else {
-    message.retry({ delaySeconds: Math.min(30, 2 ** message.attempts) });
-  }
-}
-
 export async function processNotifyBatch(
   batch: MessageBatch<NotifyQueueMessage>,
   env: Env
 ): Promise<void> {
   for (const message of batch.messages) {
-    const body = message.body;
-    if (body.kind === "delivery") {
-      await processDeliveryMessage(message, body, env);
-    } else if (body.kind === "native_event") {
-      await processNativeEventNotifyMessage(message, body, env);
+    const body: unknown = message.body;
+    if (
+      body !== null &&
+      typeof body === "object" &&
+      "kind" in body &&
+      body.kind === "delivery" &&
+      "delivery_id" in body &&
+      typeof body.delivery_id === "string"
+    ) {
+      await processDeliveryMessage(
+        message,
+        {
+          kind: "delivery",
+          delivery_id: body.delivery_id,
+          ...("bypass_coalesce" in body && body.bypass_coalesce === true ? { bypass_coalesce: true } : {})
+        },
+        env
+      );
+    } else if (
+      body !== null &&
+      typeof body === "object" &&
+      "kind" in body &&
+      body.kind === "discord_card_sync" &&
+      "source_kind" in body &&
+      typeof body.source_kind === "string" &&
+      VALID_CARD_SYNC_SOURCES.has(body.source_kind as DeliverySourceKind) &&
+      "source_id" in body &&
+      typeof body.source_id === "string" &&
+      body.source_id.length > 0
+    ) {
+      const syncMsg: DiscordCardSyncQueueMessage = {
+        kind: "discord_card_sync",
+        source_kind: body.source_kind as DeliverySourceKind,
+        source_id: body.source_id
+      };
+      await processDiscordCardSyncMessage(message, syncMsg, env);
     } else {
-      await processRunNotifyMessage(message, body, env);
+      const kind =
+        body !== null && typeof body === "object" && "kind" in body ? String(body.kind) : "unknown";
+      console.warn(`[notify] ignoring unsupported queue message kind=${kind}`);
+      message.ack();
     }
   }
 }

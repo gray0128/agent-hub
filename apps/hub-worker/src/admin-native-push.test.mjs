@@ -257,8 +257,8 @@ async function seedBaseFixtures(harness) {
 
   harness.db.sqlite
     .prepare(
-      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, default_notify_events_json, created_at, updated_at)
-       VALUES (?1, ?2, 'darwin', 'arm64', '0.1.6', '{}', '[]', 'online', 4, 0, '["run_needs_approval","run_failed","run_done","run_cancelled"]', ?3, ?3)`
+      `INSERT INTO nodes (id, display_name, os, arch, version, capabilities_json, workspaces_json, status, max_concurrency, active_runs_count, created_at, updated_at)
+       VALUES (?1, ?2, 'darwin', 'arm64', '0.1.6', '{"agents":{"agy":{"enabled":true,"available":true},"codex":{"enabled":true,"available":true},"claude":{"enabled":true,"available":true},"pi":{"enabled":true,"available":true},"omp":{"enabled":true,"available":true}}}', '[]', 'online', 4, 0, ?3, ?3)`
     )
     .run("macmini", "Mac mini", now);
 
@@ -698,7 +698,9 @@ test("Native activity query, ack (single & session), redeliver, and /ws/stream s
   assert.equal(neRedeliver.status, 200);
   assert.equal(neRedeliver.json.requeued_count, 1);
   assert.equal(neRedeliver.json.event.notify_status, "queued");
-  assert.deepEqual(harness.queuedMessages, [{ kind: "delivery", delivery_id: "dlv_01NE2" }]);
+  assert.deepEqual(harness.queuedMessages, [
+    { kind: "delivery", delivery_id: "dlv_01NE2", bypass_coalesce: true }
+  ]);
   assert.equal(
     adminGlobalFrames.some((f) => f.type === "delivery.updated" && f.delivery.id === "dlv_01NE2" && f.delivery.status === "queued"),
     true
@@ -803,7 +805,7 @@ test("scheduled Cron prunes expired native_events and notification_deliveries wh
   assert.equal(remainingAfter7d.length, 0);
 });
 
-test("node default_notify_events filters Bot webhook deliveries, redacts from client scope, and leaves Web Push independent", async (t) => {
+test("notification_routes event_filter filters Bot webhook deliveries, retires node default_notify_*, and leaves Web Push independent", async (t) => {
   const webhookBodies = [];
   const webhookServer = http.createServer((req, res) => {
     const chunks = [];
@@ -838,17 +840,23 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
   assert.equal(createdKey.status, 201);
   const botKeyId = createdKey.json.key.id;
 
-  // Bind node with default 4-item controlled-run events -> native_interaction_needed skips Bot (NO_MATCHING_CHANNELS)
-  const bindDefaultOnly = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
+  // Retired PATCH /api/v1/nodes/:id default_notify_* must be rejected with 400
+  const retiredPatch = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
     default_notify_key_id: botKeyId
   });
-  assert.equal(bindDefaultOnly.status, 200);
-  assert.deepEqual(bindDefaultOnly.json.node.default_notify_events, [
-    "run_needs_approval",
-    "run_failed",
-    "run_done",
-    "run_cancelled"
-  ]);
+  assert.equal(retiredPatch.status, 400);
+
+  // Create a bot_webhook route with 4 controlled-run events -> native_interaction_needed skips Bot (NO_MATCHING_CHANNELS)
+  const createRoute = await harness.callApi("POST", "/api/v1/notify-routes", adminTok, {
+    name: "macmini bot controlled-run route",
+    node_id: "macmini",
+    project_match: "",
+    channel_kind: "bot_webhook",
+    channel_id: botKeyId,
+    event_filter: ["run_needs_approval", "run_failed", "run_done", "run_cancelled"]
+  });
+  assert.equal(createRoute.status, 201);
+  const botRouteId = createRoute.json.route.id;
 
   const skippedDefaultNative = await harness.callApi("POST", "/api/v1/nodes/macmini/native-events", nodeTok, {
     event_id: "agy:sess_def:ask0",
@@ -865,19 +873,17 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
   assert.equal(skippedDefaultNative.json.event.notify_error, "NO_MATCHING_CHANNELS");
   assert.equal(harness.queuedSendRecords.length, 0);
 
-  const patchRes = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
-    default_notify_key_id: botKeyId,
-    default_notify_events: ["run_needs_approval", "run_failed", "native_interaction_needed"]
+  const patchRes = await harness.callApi("PATCH", `/api/v1/notify-routes/${botRouteId}`, adminTok, {
+    event_filter: ["run_needs_approval", "run_failed", "native_interaction_needed"]
   });
   assert.equal(patchRes.status, 200);
-  assert.equal(patchRes.json.node.default_notify_key_id, botKeyId);
-  assert.deepEqual(patchRes.json.node.default_notify_events, [
+  assert.deepEqual(patchRes.json.route.event_filter, [
     "run_needs_approval",
     "run_failed",
     "native_interaction_needed"
   ]);
 
-  // client scope GET /api/v1/nodes must redact default_notify_* including default_notify_events
+  // Neither admin nor client GET /api/v1/nodes exposes retired default_notify_*
   const clientNodes = await harness.callApi("GET", "/api/v1/nodes", clientTok);
   assert.equal(clientNodes.status, 200);
   const clientMacmini = clientNodes.json.nodes.find((n) => n.id === "macmini");
@@ -953,7 +959,7 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
   assert.equal(harness.queuedSendRecords.length, 1);
   assert.equal(harness.queuedSendRecords[0].options, undefined);
 
-  // Run done vs failed respects node default_notify_events
+  // Run done vs failed respects route event_filter (completeRun also enqueues non-blocking discord_card_sync)
   harness.queuedSendRecords.length = 0;
   const doneRunRes = await harness.callApi("POST", "/api/v1/runs", adminTok, {
     node_id: "macmini",
@@ -974,7 +980,7 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
     { lease_owner: "macmini:nonce_test_01", status: "done", summary: "ok", output_md: "ok" }
   );
   assert.equal(completeDone.status, 200);
-  assert.equal(harness.queuedSendRecords.length, 0);
+  assert.equal(harness.queuedSendRecords.filter((r) => r.msg.kind === "delivery").length, 0);
 
   const failRunRes = await harness.callApi("POST", "/api/v1/runs", adminTok, {
     node_id: "macmini",
@@ -995,7 +1001,7 @@ test("node default_notify_events filters Bot webhook deliveries, redacts from cl
     { lease_owner: "macmini:nonce_test_01", status: "failed", summary: "boom", output_md: "boom" }
   );
   assert.equal(completeFailed.status, 200);
-  assert.equal(harness.queuedSendRecords.length, 1);
+  assert.equal(harness.queuedSendRecords.filter((r) => r.msg.kind === "delivery").length, 1);
 });
 
 test("quiet window supersedes queued non-urgent turns, enforces 300s cooldown, keeps interaction_needed immediate, and supports single-delivery redeliver", async (t) => {
@@ -1033,9 +1039,13 @@ test("quiet window supersedes queued non-urgent turns, enforces 300s cooldown, k
   });
   assert.equal(createdKey.status, 201);
 
-  const patchRes = await harness.callApi("PATCH", "/api/v1/nodes/macmini", adminTok, {
-    default_notify_key_id: createdKey.json.key.id,
-    default_notify_events: [
+  const routeRes = await harness.callApi("POST", "/api/v1/notify-routes", adminTok, {
+    name: "macmini quiet bot route",
+    node_id: "macmini",
+    project_match: "",
+    channel_kind: "bot_webhook",
+    channel_id: createdKey.json.key.id,
+    event_filter: [
       "run_needs_approval",
       "run_failed",
       "run_done",
@@ -1045,7 +1055,7 @@ test("quiet window supersedes queued non-urgent turns, enforces 300s cooldown, k
       "native_progress"
     ]
   });
-  assert.equal(patchRes.status, 200);
+  assert.equal(routeRes.status, 201);
 
   // 1. First turn_summary queues with 60s delay
   const ev1 = await harness.callApi("POST", "/api/v1/nodes/macmini/native-events", nodeTok, {

@@ -1,6 +1,6 @@
 # RFC-0002：基于 Worker 原生 Discord Interactions 的移动指令台（v1.1）
 
-- **状态**：Accepted（第 11 节 Q1–Q4 已于 2026-11-30 按推荐项裁决，实施 Slice A–C，Slice D 暂缓）
+- **状态**：Implemented (Slice A–D)（Slice A–C @ `v0.3.0`；Slice D 随 [RFC-0003](RFC-0003-architecture-consolidation.md) Wave 2 M1 完成交付与端到端验证，契约已同步至 `docs/02` 与 `docs/03`）
 - **版本**：v1.1（身份模型由「Discord 用户 ID 绑定 Key」改为「Discord Bot 绑定 Key」）
 - **日期**：2026-11-30
 - **关联现行规格**：[01-architecture.md](../01-architecture.md)、[02-data-and-state-contracts.md](../02-data-and-state-contracts.md)、[03-api-and-ws-protocol.md](../03-api-and-ws-protocol.md)、[05-web-frontend-spec.md](../05-web-frontend-spec.md)、[07-eval-framework.md](../07-eval-framework.md)、[RFC-0001](RFC-0001-coordination-primitives.md)
@@ -445,7 +445,7 @@ CREATE INDEX IF NOT EXISTS idx_discord_run_drafts_expires
 | **Slice A：只读指令台** | Bot 登记 CRUD、按应用 ID 的入站地址、验签、`PING`、白名单、命令同步、`status` / `nodes` / `inbox`（只读） | `0012` 第 1 部分、`AuthPrincipal.kind` 扩展、6.2 节接口 | 单测覆盖验签正反例、路径与载荷应用 ID 不一致、白名单外用户与吊销 Key 的 Fail-Closed；变异门禁：跳过验签、跳过白名单校验、空白名单放行三项必须被检出；`make eval-fast` |
 | **Slice B：派单与任务操作** | `run`（Modal + 自动补全 + 确认）、`cancel`（确认）/ `retry`、延迟响应回写 | `0012` 第 4 部分（`discord_run_drafts`） | Substrate 不变量：Discord 派单生成 `depth = 0`、`ahub.source=discord` 标签与幂等去重；`client` Key Bot 越权节点返回拒绝；两个 Bot 分别绑定不同 Key 时权限互不串用 |
 | **Slice C：交互卡片** | `discord_transport = 'bot'`、5.4 节全部按钮、过期卡片处理 | `0012` 第 2、3 部分、渠道请求字段扩展 | 本地 Mock Discord REST 验证卡片组件结构、`429 retry_after` 重试与按钮动作的 UI==D1 一致性；删除 Bot 后渠道失效且零投递；`make eval-ui` |
-| **Slice D：跨入口卡片刷新（可选）** | 在 Web / CLI 处理事项后，按 `external_message_id` 更新对应 Discord 卡片为终态 | 无新增迁移 | 同一提问在 Web 答复后，Discord 卡片在一次队列周期内变为终态 |
+| **Slice D：跨入口卡片刷新（Wave 2 M1）** | 在 Web / CLI / Cron 处理事项（`cancelRun` / `resolveRunApproval` / `completeRun` / `ackNativeEvent` / `answerBoardQuestion` / `expireOpenBoardQuestions`）后，经 `NOTIFY_QUEUE` `{ kind: "discord_card_sync", source_kind, source_id }` 按 `external_message_id` 异步刷新对应 Discord 卡片为终态并移除动作按钮 | 无新增迁移（契约见 `docs/02` §5.3.1 与 `docs/03` §4.6） | 同一提问/审批/原生活动在 Web / CLI / Cron 终结后，Discord 卡片在一次队列周期内变为终态；覆盖 `200`/`403`/`404`/`429`/`5xx` 处置、保持 `external_message_id` 零对外暴露并通过变异门禁 |
 
 每个切片的评测要求：
 
@@ -492,7 +492,7 @@ CREATE INDEX IF NOT EXISTS idx_discord_run_drafts_expires
 | Q1 | 首个 Bot 绑定哪类 Key | A：专用 `admin` Key（如 `discord-owner`）；B：专用 `client` Key | **A**。回答协同板提问与确认原生活动是本方案的核心价值，现行接口仅限 `admin`；风险通过私有服务器、用户白名单、Discord 两步验证与二次确认收敛。按机器限定的 `client` Bot 可后续按需增加 |
 | Q2 | 卡片投递位置 | A：私有服务器频道；B：Bot 私信 | **A**（v1）。频道可按项目拆分，且无需处理私信可达性；私信待实测 Bot 与用户共享服务器时的送达行为后再评估 |
 | Q3 | `run` 是否强制二次确认 | A：强制；B：仅 Modal 提交即派发 | **A**。确认卡片展示节点、工作区、Agent 与 Prompt 摘要，误触成本高于一次点击 |
-| Q4 | 是否实施 Slice D | A：实施；B：仅依赖点击时的过期提示 | **B**（先行）。Slice C 的过期卡片处理已保证不会重复执行；视使用中卡片陈旧带来的困扰再决定 |
+| Q4 | 是否实施 Slice D | A：实施；B：仅依赖点击时的过期提示 | **B**（Slice C 先行），**2026-12-01 随 [RFC-0003](RFC-0003-architecture-consolidation.md) D3-M1 修订为 A**：在 Wave 2 中零迁移补齐 `NOTIFY_QUEUE` `{ kind: "discord_card_sync", source_kind, source_id }` 异步反向刷新，消除 Web / CLI / Cron 处置后 Discord 频道残留未决按钮的视觉陈旧 |
 
 ---
 

@@ -1,37 +1,35 @@
+import { RUN_ID_RE } from "@ahub/contracts";
 import {
   ensureBoardChannelAllowed,
   ensureNodeAllowedForClient,
   ensureRunAccessible
-} from "./auth";
+} from "../../auth";
+import { deepEqualJson } from "../../json-schema-subset";
 import {
-  assertNoDelegationCycle,
-  dependencySetsMatchWithRetryLineage,
+  assertNodeAllowsAgent,
   deriveThreadTitle,
-  ensureParentRunDelegatable,
-  getNodeById,
-  hydrateRunRecord,
-  hydrateRunRecords,
-  parseNullableJsonObject,
-  parseRunLabelsJson,
   resolveWorkspace,
   type RunRow
-} from "./db";
-import { deepEqualJson } from "./json-schema-subset";
+} from "../../shared/db-helpers";
+import { codePointLength, newId } from "../../shared/ids";
+import { parseNullableJsonObject, parseRunLabelsJson } from "../../shared/json";
 import {
   type AuthPrincipal,
   type Env,
   HubError,
   type RunRecord,
   type RunStatus
-} from "./types";
-import { newId } from "./ulid";
+} from "../../types";
+import { getNodeById } from "../nodes/repo";
 import {
-  codePointLength,
-  type ParsedCreatePlan,
-  type ParsedPlanNodeSpec,
-  type ParsedRetryRun,
-  RUN_ID_RE
-} from "./validation";
+  assertNoDelegationCycle,
+  dependencySetsMatchWithRetryLineage,
+  ensureParentRunDelegatable,
+  hydrateRunRecord,
+  hydrateRunRecords,
+  wakeWaitingRunsIfReady
+} from "../runs/repo";
+import type { ParsedCreatePlan, ParsedPlanNodeSpec, ParsedRetryRun } from "./schema";
 
 export interface TopologicalPlanResult {
   ordered: ParsedPlanNodeSpec[];
@@ -108,11 +106,7 @@ export function kahnTopologicalSort(nodes: readonly ParsedPlanNodeSpec[]): Topol
   }
 
   if (ordered.length !== nodes.length) {
-    throw new HubError(
-      400,
-      "DEPENDENCY_CYCLE_DETECTED",
-      "Plan dependency graph contains a cycle."
-    );
+    throw new HubError(400, "DEPENDENCY_CYCLE_DETECTED", "Plan dependency graph contains a cycle.");
   }
 
   return {
@@ -152,10 +146,8 @@ export async function createPlan(
     }
   }
 
-  // 1. Kahn O(V + E) topological sort & reference check (zero DB writes on cycle)
   const topo = kahnTopologicalSort(input.nodes);
 
-  // 2. Validate board_topic_id existence & channel prefix permission
   if (input.boardTopicId) {
     const topicRow = await db
       .prepare(`SELECT id, channel FROM board_topics WHERE id = ?1 LIMIT 1`)
@@ -167,7 +159,6 @@ export async function createPlan(
     ensureBoardChannelAllowed(principal, topicRow.channel);
   }
 
-  // 3. Validate external run_... dependencies existence & access
   const allExternalRunIds = Array.from(
     new Set(Array.from(topo.externalDepsByKey.values()).flat())
   );
@@ -195,7 +186,6 @@ export async function createPlan(
     ensureRunAccessible(principal, extRow);
   }
 
-  // 4. Validate parent_run_id & depth limits
   const defaultMaxDepth = Number.parseInt(env.DEFAULT_MAX_DEPTH || "1", 10);
   const baseMaxDepth = Number.isFinite(defaultMaxDepth) ? Math.min(Math.max(defaultMaxDepth, 0), 3) : 1;
   let parentRun: {
@@ -245,7 +235,6 @@ export async function createPlan(
     }
   }
 
-  // 5. Validate each node's scope, existence, draining, workspace, and delegation cycle
   const nodeCache = new Map<string, NonNullable<Awaited<ReturnType<typeof getNodeById>>>>();
   const resolvedByKey = new Map<string, { workdir: string; projectKey: string }>();
 
@@ -267,6 +256,7 @@ export async function createPlan(
     if (nodeRecord.status === "draining") {
       throw new HubError(409, "NODE_DRAINING", `Node '${spec.nodeId}' is draining.`);
     }
+    assertNodeAllowsAgent(nodeRecord, spec.agent);
     const resolved = resolveWorkspace(nodeRecord.workspaces, spec.workdir);
     resolvedByKey.set(spec.key, { workdir: resolved.path, projectKey: resolved.projectKey });
 
@@ -275,7 +265,6 @@ export async function createPlan(
     }
   }
 
-  // 6. Idempotency check
   const effectiveIdemKey = input.idempotencyKey ?? headerIdempotencyKey;
   const dbIdemKey = effectiveIdemKey ? `plan:${effectiveIdemKey}` : null;
 
@@ -289,11 +278,7 @@ export async function createPlan(
   }> => {
     ensureRunAccessible(principal, seedRun);
     if (!seedRun.plan_id) {
-      throw new HubError(
-        409,
-        "IDEMPOTENCY_CONFLICT",
-        "Idempotency-Key already used by a non-plan run."
-      );
+      throw new HubError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key already used by a non-plan run.");
     }
     const existingRes = await db
       .prepare(`SELECT * FROM runs WHERE plan_id = ?1 AND retry_of_run_id IS NULL`)
@@ -324,9 +309,7 @@ export async function createPlan(
       const chunk = existingIds.slice(i, i + chunkSize);
       const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
       const depRes = await db
-        .prepare(
-          `SELECT run_id, depends_on_run_id FROM run_dependencies WHERE run_id IN (${placeholders})`
-        )
+        .prepare(`SELECT run_id, depends_on_run_id FROM run_dependencies WHERE run_id IN (${placeholders})`)
         .bind(...chunk)
         .all<{ run_id: string; depends_on_run_id: string }>();
       for (const row of depRes.results ?? []) {
@@ -440,7 +423,6 @@ export async function createPlan(
     }
   }
 
-  // 7. Atomic batch creation
   const planId = newId("pln");
   const now = new Date(nowMs).toISOString();
   const runIdByKey = new Map<string, string>();
@@ -460,6 +442,7 @@ export async function createPlan(
   }
   const nodeQueueOffset = new Map<string, number>();
   const statements: D1PreparedStatement[] = [];
+  const waitingRunIdsWithDeps: string[] = [];
 
   for (let i = 0; i < topo.ordered.length; i++) {
     const spec = topo.ordered[i]!;
@@ -477,6 +460,9 @@ export async function createPlan(
     const scheduledAt = spec.scheduledAt ?? null;
     const isScheduledFuture = scheduledAt !== null && scheduledAt > now;
     const initialStatus: RunStatus = hasUnmetDeps || isScheduledFuture ? "waiting" : "queued";
+    if (initialStatus === "waiting" && hasUnmetDeps && !isScheduledFuture) {
+      waitingRunIdsWithDeps.push(runId);
+    }
 
     let priorityOrder = spec.priorityOrder;
     if (priorityOrder === undefined) {
@@ -589,6 +575,10 @@ export async function createPlan(
     throw err;
   }
 
+  if (waitingRunIdsWithDeps.length > 0) {
+    await wakeWaitingRunsIfReady(db, waitingRunIdsWithDeps, now);
+  }
+
   const createdRes = await db
     .prepare(`SELECT * FROM runs WHERE plan_id = ?1`)
     .bind(planId)
@@ -636,10 +626,7 @@ export async function retryRun(
     }
   }
 
-  const target = await db
-    .prepare(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`)
-    .bind(runId)
-    .first<RunRow>();
+  const target = await db.prepare(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`).bind(runId).first<RunRow>();
   if (!target) {
     throw new HubError(404, "NOT_FOUND", `Run '${runId}' not found.`);
   }
@@ -662,6 +649,7 @@ export async function retryRun(
   if (nodeRecord.status === "draining") {
     throw new HubError(409, "NODE_DRAINING", `Node '${target.node_id}' is draining.`);
   }
+  assertNodeAllowsAgent(nodeRecord, target.agent);
 
   const now = new Date(nowMs).toISOString();
   const nextModel = input.model !== undefined ? input.model : target.model;
@@ -734,8 +722,7 @@ export async function retryRun(
     .all<{ depends_on_run_id: string; upstream_status: RunStatus | null }>();
   const upstreamDeps = upstreamRes.results ?? [];
   const hasUnmetDeps = upstreamDeps.some((d) => d.upstream_status !== "done");
-  const initialStatus: RunStatus =
-    hasUnmetDeps || nextScheduledAt !== null ? "waiting" : "queued";
+  const initialStatus: RunStatus = hasUnmetDeps || nextScheduledAt !== null ? "waiting" : "queued";
 
   const newRunId = newId("run");
   const rootRunId = target.parent_run_id ? target.root_run_id : newRunId;
@@ -835,6 +822,10 @@ export async function retryRun(
       }
     }
     throw err;
+  }
+
+  if (initialStatus === "waiting" && hasUnmetDeps && nextScheduledAt === null) {
+    await wakeWaitingRunsIfReady(db, [newRunId], now);
   }
 
   const [newRunRow, reboundRowsRes] = await Promise.all([

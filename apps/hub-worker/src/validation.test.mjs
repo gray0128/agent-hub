@@ -24,25 +24,30 @@ registerHooks({
 });
 
 const {
-  DEFAULT_NODE_NOTIFY_EVENTS,
-  parseAckNativeEventRequest,
   parseApprovalCheckpointRequest,
+  parseCreateRunRequest,
+  parsePatchRunRequest,
+  parseResolveRunRequest
+} = await import("./domains/runs/schema.ts");
+const {
+  parseNodeWsFrame,
+  parsePatchNodeRequest
+} = await import("./domains/nodes/schema.ts");
+const {
+  parseAckNativeEventRequest,
+  parseListNativeEventsQuery,
+  parseNativeEventCreateRequest
+} = await import("./domains/native-activity/schema.ts");
+const {
   parseCreateNotifyChannelRequest,
   parseCreateNotifyRouteRequest,
   parseCreatePushSubscriptionRequest,
-  parseCreateRunRequest,
   parseIncludeRevokedQuery,
-  parseListNativeEventsQuery,
-  parseNativeEventCreateRequest,
-  parseNodeWsFrame,
-  parsePatchNodeRequest,
   parsePatchNotifyChannelRequest,
   parsePatchNotifyRouteRequest,
   parsePatchPushSubscriptionRequest,
-  parsePatchRunRequest,
-  parseRedeliverRequest,
-  parseResolveRunRequest
-} = await import("./validation.ts");
+  parseRedeliverRequest
+} = await import("./domains/notifications/schema.ts");
 
 test("parseCreateRunRequest and parsePatchRunRequest accept ultra and auto effort levels", () => {
   const created = parseCreateRunRequest({
@@ -177,20 +182,20 @@ test("parseApprovalCheckpointRequest and parseResolveRunRequest validate payload
   assert.throws(() => parseResolveRunRequest({ unknown: true }), /Unexpected field/);
 });
 
-test("parsePatchNodeRequest and parseNativeEventCreateRequest validate default_notify_key_id and native events", () => {
-  assert.deepEqual(parsePatchNodeRequest({ default_notify_key_id: "key_01ABCDEF1234" }), {
-    displayName: undefined,
+test("parsePatchNodeRequest rejects retired default_notify_key_id and parseNativeEventCreateRequest validates native events", () => {
+  assert.deepEqual(parsePatchNodeRequest({ display_name: "Mac Mini", max_concurrency: 4 }), {
+    displayName: "Mac Mini",
     status: undefined,
-    maxConcurrency: undefined,
-    defaultNotifyKeyId: "key_01ABCDEF1234"
+    maxConcurrency: 4
   });
-  assert.deepEqual(parsePatchNodeRequest({ default_notify_key_id: "" }), {
-    displayName: undefined,
-    status: undefined,
-    maxConcurrency: undefined,
-    defaultNotifyKeyId: null
-  });
-  assert.throws(() => parsePatchNodeRequest({ default_notify_key_id: "bad_id" }), /default_notify_key_id/);
+  assert.throws(
+    () => parsePatchNodeRequest({ default_notify_key_id: "key_01ABCDEF1234" }),
+    /Unexpected field 'default_notify_key_id'/
+  );
+  assert.throws(
+    () => parsePatchNodeRequest({ default_notify_events: ["run_failed"] }),
+    /Unexpected field 'default_notify_events'/
+  );
 
   const ev = parseNativeEventCreateRequest({
     event_id: "claude:sess_1:Stop:abcdef123456",
@@ -232,15 +237,84 @@ test("parsePatchNodeRequest and parseNativeEventCreateRequest validate default_n
   assert.equal(grokEv.agent, "grok");
   assert.equal(grokEv.source, "grok-hook");
 
+  const customRun = parseCreateRunRequest({
+    node_id: "macmini",
+    workdir: "demo",
+    agent: "opencode-acp_1",
+    prompt: "Dynamic agent format passes schema boundary; node allowlist enforces admission"
+  });
+  assert.equal(customRun.agent, "opencode-acp_1");
+
+  for (const badAgent of ["OpenCode", "-leading-dash", "_leading_under", "bad/agent", "a".repeat(33)]) {
+    assert.throws(
+      () =>
+        parseCreateRunRequest({
+          node_id: "macmini",
+          workdir: "demo",
+          agent: badAgent,
+          prompt: "Must fail syntax validation"
+        }),
+      /Invalid agent/
+    );
+    assert.throws(
+      () =>
+        parseNativeEventCreateRequest({
+          event_id: "evt_valid_1234",
+          agent: badAgent,
+          event_kind: "turn_summary",
+          summary: "Must fail syntax validation"
+        }),
+      /Invalid agent/
+    );
+  }
+
+  const acpHello = parseNodeWsFrame({
+    type: "node.hello",
+    conn_nonce: "nonce-acp-123456",
+    capabilities: {
+      agents: {
+        opencode: {
+          enabled: true,
+          available: true,
+          protocol: "acp",
+          default_model: "anthropic/claude-sonnet-4",
+          catalog_status: "ready"
+        }
+      }
+    },
+    workspaces: []
+  });
+  assert.equal(acpHello.type, "node.hello");
+  assert.equal(acpHello.capabilities.agents?.opencode?.protocol, "acp");
+
   assert.throws(
     () =>
-      parseCreateRunRequest({
-        node_id: "macmini",
-        workdir: "demo",
-        agent: "grok",
-        prompt: "Must fail for Run creation"
+      parseNodeWsFrame({
+        type: "node.hello",
+        conn_nonce: "nonce-acp-123456",
+        capabilities: {
+          agents: {
+            OpenCode: { enabled: true, available: true }
+          }
+        },
+        workspaces: []
       }),
-    /Unsupported agent/
+    /Invalid agent name/
+  );
+
+  assert.throws(
+    () =>
+      parseNodeWsFrame({
+        type: "node.hello",
+        conn_nonce: "nonce-acp-123456",
+        capabilities: {
+          agents: {
+            opencode: { enabled: true, available: true, protocol: "grpc" }
+          }
+        },
+        workspaces: []
+      }),
+    /Unsupported protocol 'grpc'/
   );
 
   const progressEv = parseNativeEventCreateRequest({
@@ -354,35 +428,25 @@ test("M3 admin query, ack, redeliver, and push-subscription parsers enforce cont
   assert.deepEqual(patchedSub.eventFilter, ["native_interaction_needed", "native_progress"]);
 });
 
-test("parsePatchNodeRequest validates default_notify_events", () => {
-  const emptyEvents = parsePatchNodeRequest({ default_notify_events: [] });
-  assert.deepEqual(emptyEvents.defaultNotifyEvents, []);
-
-  const subset = parsePatchNodeRequest({
-    default_notify_events: ["native_interaction_needed", "run_failed", "native_interaction_needed"]
+test("parsePatchNodeRequest rejects retired default_notify_events and accepts valid node patch fields", () => {
+  const validPatch = parsePatchNodeRequest({ display_name: "Node A", status: "draining" });
+  assert.deepEqual(validPatch, {
+    displayName: "Node A",
+    status: "draining",
+    maxConcurrency: undefined
   });
-  assert.deepEqual(subset.defaultNotifyEvents, ["native_interaction_needed", "run_failed"]);
-
-  const withoutEvents = parsePatchNodeRequest({ display_name: "Node A" });
-  assert.equal("defaultNotifyEvents" in withoutEvents, false);
 
   assert.throws(
-    () => parsePatchNodeRequest({ default_notify_events: ["not_an_event"] }),
-    /Invalid event filter key/
+    () => parsePatchNodeRequest({ default_notify_events: [] }),
+    /Unexpected field 'default_notify_events'/
   );
   assert.throws(
     () => parsePatchNodeRequest({ default_notify_events: "native_turn_summary" }),
-    /must be an array/
+    /Unexpected field 'default_notify_events'/
   );
 });
 
-test("DEFAULT_NODE_NOTIFY_EVENTS is tightened to 4 controlled-run keys and channel/route parsers validate boundaries", () => {
-  assert.deepEqual(DEFAULT_NODE_NOTIFY_EVENTS, [
-    "run_needs_approval",
-    "run_failed",
-    "run_done",
-    "run_cancelled"
-  ]);
+test("channel and route parsers validate boundaries", () => {
 
   const barkAuto = parseCreateNotifyChannelRequest({
     kind: "bark",
