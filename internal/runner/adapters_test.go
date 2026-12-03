@@ -893,7 +893,13 @@ func TestBuildSummaryExtractsLeadParagraph(t *testing.T) {
 			name:     "cleans local file links and bullet prefixes",
 			outputMD: "- 已更新 [adapters.go](file:///Volumes/demo/internal/runner/adapters.go) 中的摘要提取。",
 			fallback: "Completed",
-			want:     "已更新 adapters.go 中的摘要提取。",
+			want:     "已更新 `adapters.go` 中的摘要提取。",
+		},
+		{
+			name:     "normalizes uppercase FILE:// and file://host links to inline code",
+			outputMD: "已生成 [report.md](FILE:///Users/demo/report.md) 与 [readme.txt](File://localhost/Users/demo/readme.txt)，参考 [线上文档](https://example.com/docs)。",
+			fallback: "Completed",
+			want:     "已生成 `report.md` 与 `readme.txt`，参考 [线上文档](https://example.com/docs)。",
 		},
 		{
 			name:     "heading only falls back to heading text",
@@ -1306,6 +1312,61 @@ func TestCLIDriverApprovalLifecycleAcrossAdapters(t *testing.T) {
 			}
 			if len(events2) != 1 || events2[0].Kind != "status" || events2[0].Payload["stage"] != "resumed" {
 				t.Fatalf("%s expected resumed status event, got %+v", agent, events2)
+			}
+		})
+	}
+}
+
+func TestTruncateStrLinkAndBacktickSafe(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		maxChars int
+		want     string
+	}{
+		{
+			name:     "mid_link_url_backtracks_before_open_bracket",
+			input:    "查看报告 [report.md](https://example.com/very/long/path) 获取详情",
+			maxChars: 20, // lands inside (https://...
+			want:     "查看报告...",
+		},
+		{
+			name:     "mid_link_label_backtracks_before_open_bracket",
+			input:    "查看报告 [very-long-report-name.md](https://example.com/path) 获取详情",
+			maxChars: 14, // lands inside [very-long-...
+			want:     "查看报告...",
+		},
+		{
+			name:     "closed_link_before_cut_is_preserved",
+			input:    "查看 [a.md](https://a.co) 以及后续很长的一段说明文本",
+			maxChars: 25,
+			want:     "查看 [a.md](https://a.co) 以...",
+		},
+		{
+			name:     "mid_backtick_backtracks_before_opening_tick",
+			input:    "已更新 `internal/runner/adapters.go` 中的摘要提取逻辑",
+			maxChars: 18, // lands inside `internal/runner/...`
+			want:     "已更新...",
+		},
+		{
+			name:     "closed_backtick_before_cut_is_preserved",
+			input:    "已更新 `a.go` 以及后续很长的一段说明文本",
+			maxChars: 15,
+			want:     "已更新 `a.go` 以及后续...",
+		},
+		{
+			name:     "non_link_brackets_are_not_treated_as_markdown_links",
+			input:    "[INFO] 任务执行完成，正在整理输出摘要信息",
+			maxChars: 12,
+			want:     "[INFO] 任务执行完...",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateStr(tc.input, tc.maxChars)
+			if got != tc.want {
+				t.Fatalf("truncateStr(%q, %d) = %q, want %q", tc.input, tc.maxChars, got, tc.want)
 			}
 		})
 	}

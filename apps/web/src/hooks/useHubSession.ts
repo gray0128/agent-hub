@@ -161,6 +161,68 @@ export function collectTopicsNeedingOpenQuestionHydration(
   });
 }
 
+export const VERSION_CHECK_THROTTLE_MS = 10 * 60 * 1000;
+
+export function normalizeReleaseVersion(v?: string | null): string {
+  if (typeof v !== "string") return "";
+  return v.trim().replace(/^v/i, "");
+}
+
+export function shouldPromptVersionDrift(
+  localVer?: string | null,
+  remoteVer?: string | null
+): boolean {
+  const local = normalizeReleaseVersion(localVer);
+  const remote = normalizeReleaseVersion(remoteVer);
+  if (!local || !remote || local === "dev" || remote === "dev") {
+    return false;
+  }
+  return local !== remote;
+}
+
+export function createVersionDriftChecker(options: {
+  localVersion: string;
+  fetchManifest: () => Promise<{ version: string; released_at?: string } | null>;
+  onDrift: (targetVersion: string | null) => void;
+  now?: () => number;
+  throttleMs?: number;
+}) {
+  const now = options.now ?? (() => Date.now());
+  const throttleMs = options.throttleMs ?? VERSION_CHECK_THROTTLE_MS;
+  let lastCheckedAt = -Infinity;
+  let inFlight = false;
+
+  return async function checkVersionDrift(): Promise<boolean> {
+    const localNormalized = normalizeReleaseVersion(options.localVersion);
+    if (!localNormalized || localNormalized === "dev") {
+      return false;
+    }
+    const currentNow = now();
+    if (currentNow - lastCheckedAt < throttleMs) {
+      return false;
+    }
+    if (inFlight) {
+      return false;
+    }
+    inFlight = true;
+    lastCheckedAt = currentNow;
+    try {
+      const manifest = await options.fetchManifest();
+      if (!manifest) {
+        return false;
+      }
+      if (shouldPromptVersionDrift(options.localVersion, manifest.version)) {
+        options.onDrift(normalizeReleaseVersion(manifest.version));
+      } else {
+        options.onDrift(null);
+      }
+      return true;
+    } finally {
+      inFlight = false;
+    }
+  };
+}
+
 export function useHubSession(): void {
   const token = useWorkbenchStore((s) => s.token);
   const authRevision = useWorkbenchStore((s) => s.authRevision);
@@ -785,6 +847,38 @@ export function useHubSession(): void {
       cancelled = true;
     };
   }, [hasSession, selectedRunId, token]);
+
+  // Check web release version drift once after authentication and on visible tab focus (>= 10 min throttle)
+  useEffect(() => {
+    if (!hasSession || authStatus !== "authenticated") return;
+    if (typeof document === "undefined") return;
+
+    let cancelled = false;
+    const localVersion =
+      typeof __AHUB_WEB_VERSION__ === "string" ? __AHUB_WEB_VERSION__ : "dev";
+    const checkVersionDrift = createVersionDriftChecker({
+      localVersion,
+      fetchManifest: () => apiClient.fetchVersionManifest(),
+      onDrift: (targetVersion) => {
+        if (!cancelled) {
+          useWorkbenchStore.getState().setVersionDriftTarget(targetVersion);
+        }
+      }
+    });
+
+    void checkVersionDrift();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkVersionDrift();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [authStatus, hasSession]);
 }
 
 /**

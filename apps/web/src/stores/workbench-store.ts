@@ -120,6 +120,8 @@ interface WorkbenchState {
   boardMobileShowDetail: boolean;
   errorBanner: string | null;
   composerNotice: string | null;
+  versionDriftTarget: string | null;
+  dismissedVersionDrift: string | null;
   composer: ComposerDraft;
   submittingRun: boolean;
   retryingRunIds: Record<string, boolean>;
@@ -160,6 +162,8 @@ interface WorkbenchState {
   setBoardMobileShowDetail: (show: boolean) => void;
   setErrorBanner: (msg: string | null) => void;
   setComposerNotice: (msg: string | null) => void;
+  setVersionDriftTarget: (version: string | null) => void;
+  dismissVersionDrift: (version?: string) => void;
   patchComposer: (patch: Partial<ComposerDraft>) => void;
   setSubmittingRun: (submitting: boolean) => void;
   setRetryingRun: (runId: string, busy: boolean) => void;
@@ -252,6 +256,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   boardMobileShowDetail: false,
   errorBanner: null,
   composerNotice: null,
+  versionDriftTarget: null,
+  dismissedVersionDrift: null,
   composer: {
     mode: "reply",
     nodeId: "",
@@ -383,6 +389,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   setBoardMobileShowDetail: (boardMobileShowDetail) => set({ boardMobileShowDetail }),
   setErrorBanner: (errorBanner) => set({ errorBanner }),
   setComposerNotice: (composerNotice) => set({ composerNotice }),
+  setVersionDriftTarget: (versionDriftTarget) => set({ versionDriftTarget }),
+  dismissVersionDrift: (version) =>
+    set((state) => ({
+      dismissedVersionDrift: version ?? state.versionDriftTarget
+    })),
   patchComposer: (patch) =>
     set((state) => ({
       composer: { ...state.composer, ...patch }

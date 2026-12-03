@@ -1,7 +1,8 @@
 import { memo, Suspense } from "react";
 import { DndContext, DragOverlay } from "@dnd-kit/core";
-import { AlertCircle, X } from "lucide-react";
+import { AlertCircle, RefreshCw, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { BoardWorkspace } from "@/components/workbench/BoardWorkspace";
 import { WorkbenchDialogs } from "@/components/workbench/WorkbenchDialogs";
@@ -19,6 +20,69 @@ import { useWorkbenchStore } from "@/stores/workbench-store";
 const WorkspaceSuspenseFallback = (
   <div className="h-full w-full bg-background" aria-busy="true" />
 );
+
+export const VersionDriftBanner = memo(function VersionDriftBanner() {
+  const { versionDriftTarget, dismissedVersionDrift, dismissVersionDrift } = useWorkbenchStore(
+    useShallow((s) => ({
+      versionDriftTarget: s.versionDriftTarget,
+      dismissedVersionDrift: s.dismissedVersionDrift,
+      dismissVersionDrift: s.dismissVersionDrift
+    }))
+  );
+
+  if (!versionDriftTarget || versionDriftTarget === dismissedVersionDrift) {
+    return null;
+  }
+
+  const versionLabel = versionDriftTarget.startsWith("v")
+    ? versionDriftTarget
+    : `v${versionDriftTarget}`;
+
+  return (
+    <div
+      role="status"
+      data-testid="version-drift-banner"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--status-running)]/30 bg-[var(--status-running)]/10 px-3 py-1.5 text-xs text-foreground"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <RefreshCw
+          className="h-3.5 w-3.5 shrink-0 text-[var(--status-running)]"
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+        <span className="truncate">控制台已发布新版本，刷新页面即可加载最新界面。</span>
+        <Badge
+          variant="running"
+          data-testid="version-drift-badge"
+          className="shrink-0 font-mono text-[10px] tabular-nums"
+        >
+          {versionLabel}
+        </Badge>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          data-testid="refresh-version-drift-btn"
+          onClick={() => window.location.reload()}
+          className="min-h-11 md:min-h-0 md:h-6 border-[var(--status-running)]/40 bg-background px-2.5 text-xs md:text-[11px] text-foreground hover:bg-accent"
+        >
+          刷新加载新版本
+        </Button>
+        <button
+          type="button"
+          data-testid="dismiss-version-drift-btn"
+          onClick={() => dismissVersionDrift(versionDriftTarget)}
+          aria-label="暂不更新"
+          className="inline-flex min-h-11 min-w-11 md:min-h-0 md:min-w-0 md:h-6 md:w-6 shrink-0 items-center justify-center rounded-[4px] text-muted-foreground transition-colors duration-150 hover:bg-black/10 hover:text-foreground cursor-pointer"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+});
 
 const WorkbenchErrorBanner = memo(function WorkbenchErrorBanner() {
   const { errorBanner, sessionExpired, setErrorBanner, setOnboardingOpen } = useWorkbenchStore(
@@ -107,6 +171,7 @@ export function App() {
 
       <div className="relative flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
         <WorkbenchHeader isDesktop={isDesktop} />
+        <VersionDriftBanner />
         <WorkbenchErrorBanner />
 
         {/* Single <main> landmark: Board / Pending Inbox / Runs */}

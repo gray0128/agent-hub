@@ -2,8 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../test/helpers/ts-loader.mjs";
 
-const { handleBinaryDownload, handleBootstrapMd, handleClientBootstrapMd, handleInstallSh, handleSkillMd } =
-  await import("./downloads.ts");
+const {
+  handleBinaryDownload,
+  handleBootstrapMd,
+  handleClientBootstrapMd,
+  handleInstallSh,
+  handleSkillMd,
+  handleVersionJson
+} = await import("./downloads.ts");
 
 test("handleBootstrapMd injects HUB_PUBLIC_URL across all placeholders", async () => {
   const req = new Request("https://ignored.example/dl/bootstrap.md");
@@ -73,4 +79,36 @@ test("handleBinaryDownload accepts ahub-<os>-<arch> and rejects short names", as
   await assert.rejects(() => handleBinaryDownload("darwin-arm64", {}), (err) => {
     return err?.status === 404 && err?.code === "NOT_FOUND";
   });
+});
+
+test("handleVersionJson sets Cache-Control: public, max-age=60 on both upstream proxy and fallback responses", async () => {
+  const fallbackReq = new Request("https://hub.custom.example/dl/version.json");
+  const fallbackResp = await handleVersionJson(fallbackReq, {});
+  assert.equal(fallbackResp.status, 200);
+  assert.equal(fallbackResp.headers.get("Content-Type"), "application/json; charset=utf-8");
+  assert.equal(fallbackResp.headers.get("Cache-Control"), "public, max-age=60");
+  const fallbackBody = await fallbackResp.json();
+  assert.equal(fallbackBody.version, "v0.1.0");
+  assert.equal(fallbackBody.assets.darwin_arm64.url, "https://hub.custom.example/dl/ahub-darwin-arm64");
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    assert.equal(url, "https://releases.example.com/v1/version.json");
+    return new Response(JSON.stringify({ version: "v9.9.9", assets: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+  try {
+    const proxyResp = await handleVersionJson(fallbackReq, {
+      RELEASE_BASE_URL: "https://releases.example.com/v1/"
+    });
+    assert.equal(proxyResp.status, 200);
+    assert.equal(proxyResp.headers.get("Content-Type"), "application/json; charset=utf-8");
+    assert.equal(proxyResp.headers.get("Cache-Control"), "public, max-age=60");
+    const proxyBody = await proxyResp.json();
+    assert.equal(proxyBody.version, "v9.9.9");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

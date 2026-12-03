@@ -1,7 +1,27 @@
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+
+export function resolveWebVersion(command: string): string {
+  if (process.env.VITE_AHUB_EVAL === "1" || command === "serve") {
+    return "dev";
+  }
+  const envVer = process.env.AHUB_WEB_VERSION?.trim();
+  if (envVer) {
+    return envVer;
+  }
+  try {
+    const tag = execFileSync("git", ["describe", "--tags", "--abbrev=0"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    return tag || "dev";
+  } catch {
+    return "dev";
+  }
+}
 
 function resolveVendorChunk(id: string): string | undefined {
   if (!id.includes("node_modules")) return undefined;
@@ -47,31 +67,37 @@ function resolveVendorChunk(id: string): string | undefined {
   return undefined;
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss()],
-  resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./src")
-    }
-  },
-  build: {
-    outDir: process.env.VITE_AHUB_EVAL === "1" ? "dist-eval" : "dist",
-    emptyOutDir: true,
-    rollupOptions: {
-      output: {
-        manualChunks: resolveVendorChunk
+export default defineConfig(({ command }) => {
+  const version = resolveWebVersion(command);
+  return {
+    plugins: [react(), tailwindcss()],
+    define: {
+      __AHUB_WEB_VERSION__: JSON.stringify(version)
+    },
+    resolve: {
+      alias: {
+        "@": path.resolve(__dirname, "./src")
+      }
+    },
+    build: {
+      outDir: process.env.VITE_AHUB_EVAL === "1" ? "dist-eval" : "dist",
+      emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          manualChunks: resolveVendorChunk
+        }
+      }
+    },
+    server: {
+      proxy: {
+        "/api": "http://127.0.0.1:8787",
+        "/dl": "http://127.0.0.1:8787",
+        "/skill": "http://127.0.0.1:8787",
+        "/ws": {
+          target: "ws://127.0.0.1:8787",
+          ws: true
+        }
       }
     }
-  },
-  server: {
-    proxy: {
-      "/api": "http://127.0.0.1:8787",
-      "/dl": "http://127.0.0.1:8787",
-      "/skill": "http://127.0.0.1:8787",
-      "/ws": {
-        target: "ws://127.0.0.1:8787",
-        ws: true
-      }
-    }
-  }
+  };
 });

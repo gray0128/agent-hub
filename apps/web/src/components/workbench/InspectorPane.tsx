@@ -1282,7 +1282,11 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                 </div>
               ) : deliveries.length === 0 ? (
                 <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-                  该记录暂无通知投递通道流水
+                  {deliveryTarget?.kind === "native_event" &&
+                  deliveryTarget.event.notify_status === "skipped" &&
+                  deliveryTarget.event.notify_error === "NO_MATCHING_CHANNELS"
+                    ? "未匹配外发路由（仅归档入库，不触发外部通知）。"
+                    : "该记录暂无通知投递通道流水"}
                 </div>
               ) : (
                 deliveries.map((d) => {

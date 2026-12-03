@@ -350,7 +350,8 @@ export function NativeActivityPane() {
                   </div>
                 </div>
 
-                {ev.notify_error ? (
+                {ev.notify_error &&
+                !(ev.notify_status === "skipped" && ev.notify_error === "NO_MATCHING_CHANNELS") ? (
                   <div
                     className={cn(
                       "mt-2 border-l-2 pl-2.5 font-mono text-[11px]",

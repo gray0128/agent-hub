@@ -649,7 +649,7 @@ func parseAgyHookEvent(raw string, allowTranscript bool, effectiveRoots []string
 		if tail.hasExitPlanMode {
 			return nil, "exit_plan_mode_handoff", nil
 		}
-		if strings.TrimSpace(payload.LastUserInput) == "" && !tail.hasAskQuestion && tail.hasSubagentEntry && !tail.hasUserInput {
+		if tail.hasSubagentEntry && !tail.hasUserInput && !tail.hasAskQuestion {
 			return nil, "subagent_session", nil
 		}
 		if tail.hasAskQuestion {

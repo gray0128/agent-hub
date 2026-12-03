@@ -12,7 +12,9 @@ const { upsertNodeHello } = await import("./domains/nodes/repo.ts");
 const {
   buildDiscordEmbed,
   extractLeadSummary,
-  formatMarkdownForDiscord
+  formatMarkdownForDiscord,
+  normalizeLocalFileMarkdownLinks,
+  truncateMarkdownSafe
 } = await import("./shared/notify-formatting.ts");
 const { extractProjectBasename } = await import("./shared/ids.ts");
 const { resolveWorkspaceProjectKey } = await import("./shared/db-helpers.ts");
@@ -976,4 +978,64 @@ test("extractLeadSummary and formatMarkdownForDiscord format tables, clean file:
   );
   assert.ok(embed.description.includes("完整输出"));
   assert.equal(embed.description.includes("sk-secret-value-1234567890"), false);
+});
+
+test("normalizeLocalFileMarkdownLinks and truncateMarkdownSafe handle FILE:// links, fences, and mid-span cuts", () => {
+  const input = [
+    "Outside [notes.md](FILE:///Users/demo/notes.md) and [host.txt](file://localhost/tmp/host.txt).",
+    "~~~md",
+    "Inside [keep.md](FILE:///tmp/keep.md)",
+    "~~~",
+    "After [`already.ts`](file:///Users/demo/already.ts)."
+  ].join("\n");
+
+  const normalized = normalizeLocalFileMarkdownLinks(input);
+  assert.equal(
+    normalized,
+    [
+      "Outside `notes.md` and `host.txt`.",
+      "~~~md",
+      "Inside [keep.md](FILE:///tmp/keep.md)",
+      "~~~",
+      "After `already.ts`."
+    ].join("\n")
+  );
+
+  // Mid-link truncation inside URL, right after ']', and inside label text
+  const withLink = "Check [very long docs](https://example.com/a/b/c/d) next";
+  assert.equal(truncateMarkdownSafe(withLink, 32), "Check…");
+  assert.equal(truncateMarkdownSafe(withLink, 23), "Check…"); // right after ']'
+  assert.equal(truncateMarkdownSafe(withLink, 15), "Check…"); // inside [very long...
+
+  // Mid-backtick truncation (single and double backticks)
+  assert.equal(truncateMarkdownSafe("Run `pnpm --filter @ahub/hub-worker test` now", 20), "Run…");
+  assert.equal(truncateMarkdownSafe("Done `ok` then `unclosed_span", 18), "Done `ok` then…");
+  assert.equal(truncateMarkdownSafe("Use ``code ` with tick`` ok", 16), "Use…");
+
+  // Complete link strictly before cut is preserved; array[0] is not mistaken for a link
+  assert.equal(truncateMarkdownSafe("See [ok](https://a.co) and more text", 27), "See [ok](https://a.co) and…");
+  assert.equal(truncateMarkdownSafe("Items arr[0] and more text", 16), "Items arr[0] an…");
+
+  // Code-point bounded with astral emoji
+  const withEmoji = "🚀🔥✅ hello [link](https://example.com/long)";
+  const emojiCut = truncateMarkdownSafe(withEmoji, 14);
+  assert.equal(Array.from(emojiCut).length <= 14, true);
+  assert.equal(emojiCut, "🚀🔥✅ hello…");
+
+  // Open fenced code block closes cleanly on its own line within maxCodePoints
+  const fenced = "Intro\n\n```ts\nconst alpha = 1;\nconst beta = 2;\nconst gamma = 3;\n```";
+  const fencedCut = truncateMarkdownSafe(fenced, 38);
+  assert.equal(Array.from(fencedCut).length <= 38, true);
+  assert.equal((fencedCut.match(/^```/gm) ?? []).length % 2, 0);
+  assert.equal(fencedCut.endsWith("\n```\n…"), true);
+
+  // extractLeadSummary normalizes FILE:// to inline code and truncates mid-link cleanly
+  assert.equal(
+    extractLeadSummary("- 详见 [report.md](FILE:///Users/demo/report.md) 与 [ext](https://example.com/very/long/path)。", 30),
+    "详见 `report.md` 与…"
+  );
+
+  // formatMarkdownForDiscord tiny maxChars fallback uses truncateMarkdownSafe
+  const tinyFallback = formatMarkdownForDiscord("Read [guide](https://example.com/very/long/path)", 15);
+  assert.equal(tinyFallback, "Read…");
 });

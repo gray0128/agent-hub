@@ -2188,3 +2188,81 @@ test("POST /api/v1/plans redacts prompt-derived and explicit secret titles and a
   assert.equal(conflict.status, 409);
   assert.equal(conflict.json.error.code, "IDEMPOTENCY_CONFLICT");
 });
+
+test("Run summary normalization and safe truncation apply on complete, approval, resolve, and board handoff", async () => {
+  const h = createTestHarness();
+  const { adminTok, nodeTok } = await h.seedAdminAndNodes();
+
+  const topicId = (
+    await h.callApi("POST", "/api/v1/board/topics", adminTok, {
+      channel: "proj/demo",
+      title: "Run Summary Normalization",
+      status: "in_progress"
+    })
+  ).json.topic.id;
+
+  // 1. /complete normalizes FILE:// outside fences, preserves inside fences, and truncates safely at 8192
+  const rComplete = (
+    await h.callApi("POST", "/api/v1/runs", adminTok, {
+      node_id: "macmini",
+      workdir: "demo",
+      agent: "codex",
+      prompt: "complete summary norm",
+      board_topic_id: topicId
+    })
+  ).json.run;
+  await h.callApi("POST", "/api/v1/nodes/macmini/claim", nodeTok, { conn_nonce: "nonce_norm_1" });
+  const completePrefix =
+    "Updated [main.ts](FILE:///Users/demo/main.ts)\n```md\n[kept.md](file:///tmp/kept.md)\n```\n";
+  const secretExpansion = "password=x ".repeat(10); // expands by +90 chars after redactSecrets
+  const completeSuffix = " [cutlink](https://example.com/overflow)";
+  const completeFillLen = 8190 - completePrefix.length - secretExpansion.length - completeSuffix.length;
+  const completeSummary = completePrefix + secretExpansion + "a".repeat(completeFillLen) + completeSuffix;
+  assert.equal(Array.from(completeSummary).length <= 8192, true);
+  const compRes = await h.callApi("POST", `/api/v1/runs/${rComplete.id}/complete`, nodeTok, {
+    lease_owner: "macmini:nonce_norm_1",
+    status: "done",
+    summary: completeSummary,
+    output_md: "done"
+  });
+  assert.equal(compRes.status, 200);
+  assert.equal(compRes.json.run.summary.includes("`main.ts`"), true);
+  assert.equal(compRes.json.run.summary.includes("FILE:///Users/demo/main.ts"), false);
+  assert.equal(compRes.json.run.summary.includes("[kept.md](file:///tmp/kept.md)"), true);
+  assert.equal(compRes.json.run.summary.includes("[cutlink]("), false);
+  assert.equal(compRes.json.run.summary.endsWith("…"), true);
+  assert.equal(Array.from(compRes.json.run.summary).length <= 8192, true);
+
+  // 2. /approval normalizes FILE:// (cap 16384) and /resolve normalizes & truncates safely at 4096
+  const rApproval = (
+    await h.callApi("POST", "/api/v1/runs", adminTok, {
+      node_id: "macmini",
+      workdir: "demo",
+      agent: "codex",
+      prompt: "approval summary norm",
+      board_topic_id: topicId
+    })
+  ).json.run;
+  await h.callApi("POST", "/api/v1/nodes/macmini/claim", nodeTok, { conn_nonce: "nonce_norm_2" });
+  const appRes = await h.callApi("POST", `/api/v1/runs/${rApproval.id}/approval`, nodeTok, {
+    lease_owner: "macmini:nonce_norm_2",
+    remote_control_url: "https://ahub.bobocai.win/rc/norm",
+    summary: "Check [approval.md](FILE:///Users/demo/approval.md) " + "b".repeat(4080) + " [broken](https://example.com/overflow)"
+  });
+  assert.equal(appRes.status, 200);
+  assert.equal(appRes.json.run.summary.startsWith("Check `approval.md` "), true);
+
+  const resResolve = await h.callApi("POST", `/api/v1/runs/${rApproval.id}/resolve`, adminTok, {});
+  assert.equal(resResolve.status, 200);
+  assert.equal(resResolve.json.run.summary.includes("`approval.md`"), true);
+  assert.equal(resResolve.json.run.summary.includes("[broken]("), false);
+  assert.equal(resResolve.json.run.summary.endsWith("…"), true);
+  assert.equal(Array.from(resResolve.json.run.summary).length <= 4096, true);
+
+  const boardRes = await h.callApi("GET", `/api/v1/board/topics/${topicId}/messages`, adminTok);
+  assert.equal(boardRes.status, 200);
+  assert.equal(boardRes.json.messages.length, 2);
+  for (const msg of boardRes.json.messages) {
+    assert.equal(msg.text_md.includes("FILE:///Users/demo"), false);
+  }
+});

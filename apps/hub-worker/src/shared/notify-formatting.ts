@@ -1,10 +1,10 @@
 import { redactSecrets } from "../redact";
 import type { DeliverySourceKind, Env } from "../types";
-import { normalizeHubPublicUrl, truncateChars } from "./ids";
+import { codePointLength, normalizeHubPublicUrl, truncateChars } from "./ids";
 
 export const DISCORD_EMBED_DESCRIPTION_MAX = 3500;
 const DISCORD_TRUNCATE_NOTICE = "\n\n…（输出过长，完整内容请点击下方「在 Web 查看」）";
-const LOCAL_FILE_LINK_RE = /\[([^\]]+)\]\(file:\/\/\/[^)]+\)/g;
+const LOCAL_FILE_LINK_RE = /\[([^\]]+)\]\(file:\/\/[^)\s]+\)/gi;
 const HR_LINE_RE = /^\s*([-*_]\s*){3,}$/;
 const FENCE_LINE_RE = /^\s*(`{3,}|~{3,})/;
 
@@ -75,13 +75,267 @@ export function runUrl(env: Pick<Env, "HUB_PUBLIC_URL">, runId: string): string 
   return `${normalizeHubPublicUrl(env.HUB_PUBLIC_URL)}/?run=${encodeURIComponent(runId)}`;
 }
 
-function stripLocalFileLinks(text: string, wrapCode: boolean): string {
+function replaceLocalFileLinks(text: string): string {
   return text.replace(LOCAL_FILE_LINK_RE, (_match, label: string) => {
     const clean = label.trim();
     if (!clean) return "";
-    if (!wrapCode || clean.includes("`")) return clean;
+    if (clean.includes("`")) return clean;
     return `\`${clean}\``;
   });
+}
+
+export function normalizeLocalFileMarkdownLinks(text: string): string {
+  if (!text) return "";
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let fence: { char: string; len: number } | null = null;
+
+  for (const line of lines) {
+    const fenceStep = updateFenceState(line, fence);
+    fence = fenceStep.next;
+    if (fenceStep.isFenceLine || fence) {
+      out.push(line);
+      continue;
+    }
+    out.push(replaceLocalFileLinks(line));
+  }
+
+  return out.join("\n");
+}
+
+function codePointOffset(text: string, codePoints: number): number {
+  if (codePoints <= 0) return 0;
+  let count = 0;
+  let i = 0;
+  while (i < text.length && count < codePoints) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 2;
+        count++;
+        continue;
+      }
+    }
+    i++;
+    count++;
+  }
+  return i;
+}
+
+function getOpenFenceAtEnd(text: string): { char: string; len: number } | null {
+  let fence: { char: string; len: number } | null = null;
+  for (const line of text.split("\n")) {
+    fence = updateFenceState(line, fence).next;
+  }
+  return fence;
+}
+
+function matchMarkdownLinkEnd(text: string, openIdx: number): number | null {
+  let i = openIdx + 1;
+  let inCodeSpanLen = 0;
+  let bracketDepth = 1;
+  let closeBracket = -1;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n") {
+      let j = i + 1;
+      while (j < text.length && (text[j] === " " || text[j] === "\t")) j++;
+      if (j >= text.length || text[j] === "\n" || FENCE_LINE_RE.test(text.slice(i + 1))) {
+        return null;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === "`") tickEnd++;
+      const tickCount = tickEnd - i;
+      if (inCodeSpanLen === 0) {
+        inCodeSpanLen = tickCount;
+      } else if (tickCount === inCodeSpanLen) {
+        inCodeSpanLen = 0;
+      }
+      i = tickEnd;
+      continue;
+    }
+    if (inCodeSpanLen > 0) {
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth++;
+    } else if (ch === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) {
+        closeBracket = i;
+        break;
+      }
+    }
+    i++;
+  }
+
+  if (closeBracket < 0 || text[closeBracket + 1] !== "(") {
+    return null;
+  }
+
+  let depth = 1;
+  i = closeBracket + 2;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n") {
+      return i;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+    i++;
+  }
+
+  return text.length;
+}
+
+function findSafeOutsideFenceCutOffset(text: string, rawCutOffset: number): number {
+  let i = 0;
+  let fence: { char: string; len: number } | null = null;
+  let inCodeSpan: { len: number; start: number } | null = null;
+  let lineStart = true;
+
+  while (i < rawCutOffset) {
+    if (lineStart) {
+      lineStart = false;
+      const nlIdx = text.indexOf("\n", i);
+      const lineEnd = nlIdx === -1 ? text.length : nlIdx;
+      const visibleLine = text.slice(i, Math.min(lineEnd, rawCutOffset));
+      const fenceStep = updateFenceState(visibleLine, fence);
+      fence = fenceStep.next;
+      if (fenceStep.isFenceLine || fence) {
+        inCodeSpan = null;
+        if (lineEnd >= rawCutOffset) {
+          return rawCutOffset;
+        }
+        i = lineEnd + 1;
+        lineStart = true;
+        continue;
+      }
+      if (visibleLine.trim() === "") {
+        inCodeSpan = null;
+        if (lineEnd >= rawCutOffset) {
+          return rawCutOffset;
+        }
+        i = lineEnd + 1;
+        lineStart = true;
+        continue;
+      }
+    }
+
+    const ch = text[i]!;
+    if (ch === "\n") {
+      i++;
+      lineStart = true;
+      continue;
+    }
+
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < rawCutOffset && text[tickEnd] === "`") {
+        tickEnd++;
+      }
+      const tickCount = tickEnd - i;
+      if (inCodeSpan === null) {
+        inCodeSpan = { len: tickCount, start: i };
+      } else if (tickCount === inCodeSpan.len) {
+        inCodeSpan = null;
+      }
+      i = tickEnd;
+      continue;
+    }
+
+    if (inCodeSpan !== null) {
+      i++;
+      continue;
+    }
+
+    if (ch === "\\" && i + 1 < rawCutOffset) {
+      i += 2;
+      continue;
+    }
+
+    if (ch === "[") {
+      const linkEnd = matchMarkdownLinkEnd(text, i);
+      if (linkEnd !== null) {
+        if (linkEnd > rawCutOffset) {
+          return i;
+        }
+        i = linkEnd;
+        continue;
+      }
+    }
+
+    i++;
+  }
+
+  return inCodeSpan !== null ? inCodeSpan.start : rawCutOffset;
+}
+
+export function truncateMarkdownSafe(
+  text: string,
+  maxCodePoints: number,
+  suffix = "…"
+): string {
+  if (maxCodePoints <= 0) return "";
+  if (codePointLength(text) <= maxCodePoints) return text;
+
+  const suffixLen = codePointLength(suffix);
+  if (suffixLen >= maxCodePoints) {
+    return text.slice(0, codePointOffset(text, maxCodePoints));
+  }
+
+  let contentBudget = maxCodePoints - suffixLen;
+  let cutOffset = codePointOffset(text, contentBudget);
+  const openFence = getOpenFenceAtEnd(text.slice(0, cutOffset));
+
+  if (openFence) {
+    const closingOverhead = 1 + openFence.len + (suffixLen > 0 ? 1 : 0);
+    const fencedBudget = contentBudget - closingOverhead;
+    if (fencedBudget <= 0) {
+      return `${text.slice(0, cutOffset)}${suffix}`;
+    }
+    const fencedCutOffset = codePointOffset(text, fencedBudget);
+    const fencedAfterAdjust = getOpenFenceAtEnd(text.slice(0, fencedCutOffset));
+    if (fencedAfterAdjust) {
+      const marker = fencedAfterAdjust.char.repeat(fencedAfterAdjust.len);
+      const neededOverhead = 1 + marker.length + (suffixLen > 0 ? 1 : 0);
+      const finalOffset =
+        neededOverhead > closingOverhead && contentBudget - neededOverhead > 0
+          ? codePointOffset(text, contentBudget - neededOverhead)
+          : fencedCutOffset;
+      const cutBody = text.slice(0, finalOffset).trimEnd();
+      return suffix
+        ? `${cutBody}\n${marker}\n${suffix}`
+        : `${cutBody}\n${marker}`;
+    }
+    contentBudget = fencedBudget;
+    cutOffset = fencedCutOffset;
+  }
+
+  const safeOffset = findSafeOutsideFenceCutOffset(text, cutOffset);
+  const cutBody = text.slice(0, safeOffset).trimEnd();
+  return `${cutBody}${suffix}`;
 }
 
 function splitMarkdownTableRow(line: string): string[] | null {
@@ -135,7 +389,7 @@ function updateFenceState(
 }
 
 export function extractLeadSummary(outputMd: string, maxChars = 280): string {
-  const normalized = outputMd.replace(/\r\n?/g, "\n").trim();
+  const normalized = normalizeLocalFileMarkdownLinks(outputMd.replace(/\r\n?/g, "\n").trim());
   if (!normalized) return "";
   const lines = normalized.split("\n");
   const prose: string[] = [];
@@ -166,30 +420,30 @@ export function extractLeadSummary(outputMd: string, maxChars = 280): string {
     const headingMatch = /^#{1,6}\s+(.*)$/.exec(line);
     if (headingMatch) {
       if (prose.length > 0) break;
-      const cleanHeading = stripLocalFileLinks(headingMatch[1]!.trim(), false);
+      const cleanHeading = headingMatch[1]!.trim();
       if (!headingFallback && cleanHeading) headingFallback = cleanHeading;
       continue;
     }
     const tableCells = splitMarkdownTableRow(line);
     if (tableCells) {
       if (prose.length > 0) break;
-      const joined = stripLocalFileLinks(tableCells.filter(Boolean).join(" · "), false);
+      const joined = tableCells.filter(Boolean).join(" · ");
       if (!firstFallback && joined) firstFallback = joined;
       continue;
     }
 
-    const cleaned = stripLocalFileLinks(
-      line.replace(/^(?:>\s*)+/, "").replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim(),
-      false
-    );
+    const cleaned = line
+      .replace(/^(?:>\s*)+/, "")
+      .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+      .trim();
     if (!cleaned) continue;
     if (!firstFallback) firstFallback = cleaned;
     prose.push(cleaned);
-    if (prose.join(" ").length >= maxChars) break;
+    if (codePointLength(prose.join(" ")) >= maxChars) break;
   }
 
   const chosen = prose.length > 0 ? prose.join(" ") : headingFallback || firstFallback;
-  return truncateChars(chosen, maxChars);
+  return truncateMarkdownSafe(chosen, maxChars);
 }
 
 export function formatMarkdownForDiscord(
@@ -214,7 +468,7 @@ export function formatMarkdownForDiscord(
 
     const headers = splitMarkdownTableRow(line);
     if (headers && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1]!, headers.length)) {
-      const cleanHeaders = headers.map((h) => stripLocalFileLinks(h, true));
+      const cleanHeaders = headers.map((h) => replaceLocalFileLinks(h));
       i += 2;
       let emittedRows = 0;
       while (i < lines.length) {
@@ -224,7 +478,7 @@ export function formatMarkdownForDiscord(
         }
         const cells = splitMarkdownTableRow(rowLine);
         if (!cells) break;
-        const cleanCells = cells.map((c) => stripLocalFileLinks(c, true));
+        const cleanCells = cells.map((c) => replaceLocalFileLinks(c));
         const leadRaw = cleanCells[0] ?? "";
         const lead = leadRaw.replace(/^\*\*(.+)\*\*$/, "$1").trim();
         const details: string[] = [];
@@ -245,13 +499,13 @@ export function formatMarkdownForDiscord(
         i++;
       }
       if (emittedRows === 0) {
-        out.push(stripLocalFileLinks(line, true));
+        out.push(replaceLocalFileLinks(line));
       }
       i--;
       continue;
     }
 
-    out.push(stripLocalFileLinks(line, true));
+    out.push(replaceLocalFileLinks(line));
   }
 
   const formatted = out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
@@ -273,14 +527,14 @@ export function formatMarkdownForDiscord(
   }
   cut = cut.trimEnd();
 
-  let cutFence: { char: string; len: number } | null = null;
-  for (const cutLine of cut.split("\n")) {
-    cutFence = updateFenceState(cutLine, cutFence).next;
+  const cutFence = getOpenFenceAtEnd(cut);
+  if (!cutFence) {
+    cut = cut.slice(0, findSafeOutsideFenceCutOffset(formatted, cut.length)).trimEnd();
   }
   const fenceClose = cutFence ? `\n${cutFence.char.repeat(cutFence.len)}` : "";
   const candidate = `${cut}${fenceClose}${notice}`;
   if (candidate.length <= maxChars) return candidate;
-  return truncateChars(formatted, maxChars);
+  return truncateMarkdownSafe(formatted, maxChars);
 }
 
 export function buildDiscordEmbed(event: ExternalNotifyEvent, hubPublicUrl?: string): DiscordEmbed {

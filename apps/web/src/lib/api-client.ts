@@ -201,7 +201,47 @@ async function requestJson<T>(path: string, token: string, init: RequestInit = {
   return (data ?? {}) as T;
 }
 
+export interface VersionManifest {
+  version: string;
+  released_at?: string;
+}
+
+export async function fetchVersionManifest(): Promise<VersionManifest | null> {
+  try {
+    const res = await fetch("/dl/version.json", {
+      cache: "no-store",
+      credentials: "same-origin"
+    });
+    if (!res.ok || isAccessRedirectResponse(res, "/dl/version.json")) {
+      return null;
+    }
+    const contentType = (res.headers?.get?.("content-type") ?? "").trim();
+    if (contentType !== "" && !isJsonContentType(contentType)) {
+      return null;
+    }
+    const data = (await res.json()) as unknown;
+    if (!data || typeof data !== "object") {
+      return null;
+    }
+    const version = (data as { version?: unknown }).version;
+    if (typeof version !== "string" || !version.trim()) {
+      return null;
+    }
+    const releasedAt = (data as { released_at?: unknown }).released_at;
+    return {
+      version: version.trim(),
+      ...(typeof releasedAt === "string" && releasedAt.trim()
+        ? { released_at: releasedAt.trim() }
+        : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const apiClient = {
+  fetchVersionManifest,
+
   fetchMe(token: string) {
     return requestJson<{ ok: true; principal: AuthPrincipal }>(
       "/api/v1/auth/me",

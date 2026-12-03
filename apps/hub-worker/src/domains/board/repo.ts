@@ -15,6 +15,10 @@ import {
 import { redactBoardData, redactSecrets } from "../../redact";
 import { sanitizeNextHints } from "../../shared/errors";
 import { codePointLength, newId, nowIso, utf8ByteLength } from "../../shared/ids";
+import {
+  normalizeLocalFileMarkdownLinks,
+  truncateMarkdownSafe
+} from "../../shared/notify-formatting";
 import { parseJsonObject, parseStringArray } from "../../shared/json";
 import {
   type AuthPrincipal,
@@ -1602,14 +1606,6 @@ export function buildForbiddenBoardScopeError(principal: AuthPrincipal, channel:
   );
 }
 
-function truncateCodePoints(text: string, maxCodePoints: number): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxCodePoints) {
-    return text;
-  }
-  return chars.slice(0, maxCodePoints).join("");
-}
-
 export async function postSystemRunHandoffToBoard(
   db: D1Database,
   run: BoardSystemHandoffRun
@@ -1643,15 +1639,17 @@ export async function postSystemRunHandoffToBoard(
     const planTag = run.plan_id
       ? ` (plan \`${run.plan_id}\`${run.plan_key ? ` / \`${run.plan_key}\`` : ""})`
       : "";
-    const excerpt =
+    const rawExcerpt =
       run.summary.trim() ||
       run.error_message.trim() ||
-      run.output_md.trim().slice(0, 1200) ||
+      run.output_md.trim() ||
       "(no summary)";
+    const excerpt =
+      truncateMarkdownSafe(normalizeLocalFileMarkdownLinks(rawExcerpt), 1200) || "(no summary)";
     const rawTextMd = run.error_code
       ? `Run \`${run.id}\`${planTag} on \`${run.node_id}\` (\`${run.agent}\`) finished with \`${run.status}\` (\`${run.error_code}\`).\n\n${excerpt}`
       : `Run \`${run.id}\`${planTag} on \`${run.node_id}\` (\`${run.agent}\`) finished with \`${run.status}\`.\n\n${excerpt}`;
-    const redactedTextMd = truncateCodePoints(redactSecrets(rawTextMd), 8192);
+    const redactedTextMd = truncateMarkdownSafe(redactSecrets(rawTextMd), 8192);
     const finalTextMd = redactedTextMd.length > 0 ? redactedTextMd : `Run ${run.id}: ${run.status}`;
 
     const redactedData = redactBoardData({

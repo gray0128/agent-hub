@@ -845,4 +845,33 @@ func TestNativeEmitFiltersSubagentsTaskCompleteEventsAndDisambiguatesAgyTurns(t 
 	if len(received) != 2 {
 		t.Fatalf("filtered turn_summary must not hit server, got len=%d", len(received))
 	}
+
+	// 8. Agy subagent transcript (hasSubagentEntry && !hasUserInput) WITH non-empty lastUserInput -> subagent_session (0 HTTP calls)
+	agySubWithLastUserInput := `{"conversationId":"conv_sub_nonempty_input","executionNum":1,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","lastUserInput":"delegated prompt from parent","cwd":` + jsonQuote(demoDir) + `,"transcriptPath":` + jsonQuote(subTranscript) + `,"hookEventName":"Stop"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, agySubWithLastUserInput)
+	if code != 0 || !strings.Contains(out, "subagent_session") {
+		t.Fatalf("expected subagent_session skip even with non-empty lastUserInput, got code=%d out=%s", code, out)
+	}
+	if len(received) != 2 {
+		t.Fatalf("subagent with non-empty lastUserInput must make 0 HTTP calls, got len=%d", len(received))
+	}
+
+	// 9. Same non-empty lastUserInput subagent transcript WITH final ask_question step -> still emits interaction_needed
+	subAskTranscript := filepath.Join(tmpDir, "subagent_ask.jsonl")
+	_ = os.WriteFile(subAskTranscript, []byte(
+		`{"step_index":0,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"init"}`+"\n"+
+			`{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"[Message] sender=856d6e29-14e4-430a-a4da-8f530099eed8 content=Verify M4b"}`+"\n"+
+			`{"step_index":10,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Need operator confirmation.","tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"Proceed with deployment?"}]}}]}`+"\n",
+	), 0o600)
+	agySubAsk := `{"conversationId":"conv_sub_nonempty_ask","executionNum":1,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","lastUserInput":"delegated prompt from parent","cwd":` + jsonQuote(demoDir) + `,"transcriptPath":` + jsonQuote(subAskTranscript) + `,"hookEventName":"Stop"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, agySubAsk)
+	if code != 0 {
+		t.Fatalf("expected subagent transcript with final ask_question to emit interaction_needed, got code=%d out=%s", code, out)
+	}
+	if len(received) != 3 {
+		t.Fatalf("expected interaction_needed event to hit server, got len=%d", len(received))
+	}
+	if received[2].EventKind != "interaction_needed" || !strings.Contains(received[2].Summary, "Proceed with deployment?") {
+		t.Fatalf("unexpected emitted interaction_needed event: %+v", received[2])
+	}
 }

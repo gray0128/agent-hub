@@ -27,6 +27,10 @@ import {
   utf8ByteLength
 } from "../../shared/ids";
 import {
+  normalizeLocalFileMarkdownLinks,
+  truncateMarkdownSafe
+} from "../../shared/notify-formatting";
+import {
   parseJsonObject,
   parseNullableJsonObject,
   parseNullableRedactedJsonValue,
@@ -1318,7 +1322,10 @@ export async function completeRun(
   }
 
   const now = nowIso();
-  const redactedSummary = redactSecrets(input.summary);
+  const redactedSummary = truncateMarkdownSafe(
+    normalizeLocalFileMarkdownLinks(redactSecrets(input.summary)),
+    8192
+  );
   const redactedOutputMd = redactSecrets(input.outputMd);
   const truncatedOut = truncateUtf8Bytes(redactedOutputMd, MAX_OUTPUT_MD_BYTES);
   const storedBytes = Math.max(input.outputBytes, truncatedOut.originalBytes);
@@ -1462,7 +1469,10 @@ export async function checkpointRunApproval(
   const now = nowIso();
   const nextExpiry = nowIso(leaseTtlSeconds * 1000);
   const redactedRemoteControlUrl = redactSecrets(input.remoteControlUrl);
-  const redactedSummary = redactSecrets(input.summary);
+  const redactedSummary = truncateMarkdownSafe(
+    normalizeLocalFileMarkdownLinks(redactSecrets(input.summary)),
+    16384
+  );
   const redactedOutputMd = redactSecrets(input.outputMd);
   const truncatedOut = truncateUtf8Bytes(redactedOutputMd, MAX_OUTPUT_MD_BYTES);
   const storedBytes = redactedOutputMd
@@ -1585,8 +1595,13 @@ export async function resolveRunApproval(
   }
 
   const now = nowIso();
-  const nextSummary = redactSecrets(
-    input.summary?.trim() ? input.summary.trim() : existing.summary || "远控审批已完成并放行"
+  const nextSummary = truncateMarkdownSafe(
+    normalizeLocalFileMarkdownLinks(
+      redactSecrets(
+        input.summary?.trim() ? input.summary.trim() : existing.summary || "远控审批已完成并放行"
+      )
+    ),
+    4096
   );
 
   const res = await db

@@ -68,7 +68,10 @@ export async function handleVersionJson(request: Request, env: Env): Promise<Res
         const body = await resp.text();
         return new Response(body, {
           status: 200,
-          headers: { "Content-Type": "application/json; charset=utf-8" }
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=60"
+          }
         });
       }
     } catch {
@@ -92,7 +95,10 @@ export async function handleVersionJson(request: Request, env: Env): Promise<Res
     }),
     {
       status: 200,
-      headers: { "Content-Type": "application/json; charset=utf-8" }
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=60"
+      }
     }
   );
 }

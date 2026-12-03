@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 var (
-	summaryLocalFileLinkRe = regexp.MustCompile(`\[([^\]]+)\]\(file:///[^)]+\)`)
+	summaryLocalFileLinkRe = regexp.MustCompile(`(?i)\[([^\]]+)\]\(file://[^)\s]+\)`)
 	summaryHRRe            = regexp.MustCompile(`^\s*([-*_]\s*){3,}$`)
 	summaryFenceRe         = regexp.MustCompile("^\\s*(`{3,}|~{3,})")
 	summaryHeadingRe       = regexp.MustCompile(`^#{1,6}\s+(.*)$`)
@@ -17,7 +18,7 @@ var (
 )
 
 func stripSummaryLocalLinks(s string) string {
-	return summaryLocalFileLinkRe.ReplaceAllString(s, "$1")
+	return summaryLocalFileLinkRe.ReplaceAllString(s, "`$1`")
 }
 
 func splitSummaryTableRow(line string) ([]string, bool) {
@@ -172,11 +173,124 @@ func buildSummary(outputMD, fallback string) string {
 }
 
 func truncateStr(s string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
 	r := []rune(s)
 	if len(r) <= maxChars {
 		return s
 	}
+
+	inCode := false
+	codeTicks := 0
+	codeStart := -1
+
+	for i := 0; i < maxChars; {
+		if !inCode && r[i] == '\\' && i+1 < maxChars {
+			i += 2
+			continue
+		}
+		if r[i] == '`' {
+			runLen := 1
+			for i+runLen < maxChars && r[i+runLen] == '`' {
+				runLen++
+			}
+			if !inCode {
+				inCode = true
+				codeTicks = runLen
+				codeStart = i
+			} else if runLen == codeTicks {
+				inCode = false
+				codeTicks = 0
+				codeStart = -1
+			}
+			i += runLen
+			continue
+		}
+		if !inCode && r[i] == '[' {
+			if isLink, endIdx := scanMarkdownLink(r, i, maxChars); isLink {
+				if endIdx >= maxChars {
+					prefix := strings.TrimRightFunc(string(r[:i]), unicode.IsSpace)
+					return prefix + "..."
+				}
+				i = endIdx + 1
+				continue
+			}
+		}
+		i++
+	}
+
+	if inCode && codeStart >= 0 {
+		prefix := strings.TrimRightFunc(string(r[:codeStart]), unicode.IsSpace)
+		return prefix + "..."
+	}
 	return string(r[:maxChars]) + "..."
+}
+
+func scanMarkdownLink(r []rune, start, maxChars int) (bool, int) {
+	limit := len(r)
+	if maxLookahead := maxChars + 4096; maxLookahead < limit {
+		limit = maxLookahead
+	}
+
+	depth := 1
+	inCode := false
+	codeTicks := 0
+	closeBracket := -1
+	for j := start + 1; j < limit; {
+		if !inCode && r[j] == '\\' && j+1 < limit {
+			j += 2
+			continue
+		}
+		if r[j] == '`' {
+			runLen := 1
+			for j+runLen < limit && r[j+runLen] == '`' {
+				runLen++
+			}
+			if !inCode {
+				inCode = true
+				codeTicks = runLen
+			} else if runLen == codeTicks {
+				inCode = false
+				codeTicks = 0
+			}
+			j += runLen
+			continue
+		}
+		if !inCode {
+			if r[j] == '[' {
+				depth++
+			} else if r[j] == ']' {
+				depth--
+				if depth == 0 {
+					closeBracket = j
+					break
+				}
+			}
+		}
+		j++
+	}
+	if closeBracket < 0 || closeBracket+1 >= len(r) || r[closeBracket+1] != '(' {
+		return false, -1
+	}
+
+	parenDepth := 1
+	for k := closeBracket + 2; k < limit; {
+		if r[k] == '\\' && k+1 < limit {
+			k += 2
+			continue
+		}
+		if r[k] == '(' {
+			parenDepth++
+		} else if r[k] == ')' {
+			parenDepth--
+			if parenDepth == 0 {
+				return true, k
+			}
+		}
+		k++
+	}
+	return true, limit
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

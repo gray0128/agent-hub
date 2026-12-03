@@ -16,6 +16,7 @@ const worker = workerModule.default;
 const { NodeHub, buildStreamSnapshotPayload } = await import("../src/node-hub.ts");
 const {
   expireOpenBoardQuestions,
+  postSystemRunHandoffToBoard,
   pruneExpiredBoardEvents
 } = await import("../src/domains/board/repo.ts");
 const { sha256Hex } = await import("../src/ulid.ts");
@@ -1594,4 +1595,50 @@ test("Malformed % URI path segments return 400 BAD_REQUEST instead of 500 URIErr
     assert.equal(res.json.ok, false);
     assert.equal(res.json.error.code, "BAD_REQUEST");
   }
+});
+
+test("postSystemRunHandoffToBoard normalizes FILE:// links, preserves fences, and truncates safely at 1200 excerpt cap", async () => {
+  const harness = createTestHarness();
+  const { adminTok } = await seedBaseFixtures(harness);
+
+  const topicRes = await harness.callApi("POST", "/api/v1/board/topics", adminTok, {
+    channel: "proj/alpha",
+    title: "Handoff Formatting Topic",
+    status: "in_progress"
+  });
+  assert.equal(topicRes.status, 201);
+  const topicId = topicRes.json.topic.id;
+
+  const longOutput =
+    "Check [local.ts](FILE:///Users/demo/local.ts) and\n" +
+    "```sh\necho [keep.sh](FILE:///tmp/keep.sh)\n```\n" +
+    "x".repeat(1120) +
+    " [trailing](https://example.com/very/long/path/that/crosses/the/1200/limit)";
+
+  const handoff = await postSystemRunHandoffToBoard(harness.db, {
+    id: "run_01HANDOFFFMT",
+    thread_id: "thr_01HANDOFFFMT",
+    plan_id: null,
+    plan_key: null,
+    board_topic_id: topicId,
+    status: "done",
+    node_id: "macmini",
+    workdir: "/Users/demo/alpha",
+    agent: "codex",
+    duration_ms: 42,
+    actor_profile: "worker-a0",
+    error_code: "",
+    error_message: "",
+    summary: "",
+    output_md: longOutput
+  });
+
+  assert.ok(handoff);
+  const textMd = handoff.message.text_md;
+  assert.equal(textMd.includes("`local.ts`"), true);
+  assert.equal(textMd.includes("FILE:///Users/demo/local.ts"), false);
+  assert.equal(textMd.includes("[keep.sh](FILE:///tmp/keep.sh)"), true);
+  assert.equal(textMd.includes("[trailing]("), false, "mid-link cut must backtrack before '['");
+  assert.equal(textMd.endsWith("…"), true);
+  assert.equal(Array.from(textMd).length <= 8192, true);
 });
