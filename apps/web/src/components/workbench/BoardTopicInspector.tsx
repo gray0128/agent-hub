@@ -17,6 +17,7 @@ import {
   resolveBoardTopicDispatchTarget
 } from "@/lib/capabilities";
 import { formatBlockedReason, formatTimestamp } from "@/lib/utils";
+import type { BoardViewMode } from "@/stores/board-store";
 import type {
   AgentName,
   BoardMessage,
@@ -38,6 +39,8 @@ export interface BoardTopicInspectorProps {
   linkedRunsLoading: boolean;
   nodes: NodeRecord[];
   dispatchingRun: boolean;
+  viewMode?: BoardViewMode;
+  isDesktop?: boolean;
   onUpdateStatus: (topicId: string, status: BoardTopicStatus) => void;
   onTogglePin: (topic: BoardTopic) => void;
   onOpenRunInWorkbench: (runId: string, threadId?: string | null) => void;
@@ -81,6 +84,8 @@ export function BoardTopicInspector({
   linkedRunsLoading,
   nodes,
   dispatchingRun,
+  viewMode,
+  isDesktop,
   onUpdateStatus,
   onTogglePin,
   onOpenRunInWorkbench,
@@ -450,7 +455,7 @@ export function BoardTopicInspector({
                   </div>
                 ) : null}
 
-                {handoff.text_md ? (
+                {handoff.text_md && !(viewMode === "timeline" && isDesktop) ? (
                   <div className="ahub-markdown border-t border-border pt-2">
                     <MarkdownContent content={handoff.text_md} />
                   </div>

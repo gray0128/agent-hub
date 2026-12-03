@@ -365,7 +365,7 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
     }
     return matched;
   }, [labelMatchedRunIds, runs]);
-  const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
+  const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
   const [statusFilter, setStatusFilter] = useState<ThreadFilterMode>("all");
   const [onlySelectedNode, setOnlySelectedNode] = useState(false);
   const [labelDraft, setLabelDraft] = useState("");
@@ -455,7 +455,7 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
     () => nodes.filter((n) => n.workspaces.length > 0),
     [nodes]
   );
-  const hasExpandedNode = nodesWithWorkspaces.some((n) => !collapsedNodes[n.id]);
+  const hasExpandedNode = nodesWithWorkspaces.some((n) => Boolean(expandedNodes[n.id]));
   const hasActiveFilter = Boolean(
     threadQuery.trim() || statusFilter !== "all" || onlySelectedNode || labelFilters.length > 0
   );
@@ -1068,11 +1068,13 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
                   type="button"
                   data-testid="toggle-all-node-ws"
                   onClick={() => {
-                    const nextCollapsed: Record<string, boolean> = {};
-                    for (const n of nodesWithWorkspaces) {
-                      nextCollapsed[n.id] = hasExpandedNode;
+                    const nextExpanded: Record<string, boolean> = {};
+                    if (!hasExpandedNode) {
+                      for (const n of nodesWithWorkspaces) {
+                        nextExpanded[n.id] = true;
+                      }
                     }
-                    setCollapsedNodes(nextCollapsed);
+                    setExpandedNodes(nextExpanded);
                   }}
                   className="inline-flex min-h-11 px-2.5 md:min-h-0 md:px-2 md:py-0.5 items-center gap-1 rounded-[4px] border border-border bg-background/60 text-[11px] md:text-[10px] font-medium text-foreground hover:bg-accent transition-colors duration-150 cursor-pointer"
                 >
@@ -1099,7 +1101,7 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
               nodes.map((node) => {
                 const isSelected = selectedNodeId === node.id;
                 const totalWs = node.workspaces.length;
-                const isWsCollapsed = Boolean(collapsedNodes[node.id]);
+                const isWsExpanded = Boolean(expandedNodes[node.id]);
                 const readyAgentEntries = getReadyAgentEntries(node);
 
                 return (
@@ -1140,21 +1142,21 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
                         <button
                           type="button"
                           data-testid={`toggle-ws-${node.id}`}
-                          aria-expanded={!isWsCollapsed}
-                          aria-label={isWsCollapsed ? `展开 ${node.id} 工作目录` : `收起 ${node.id} 工作目录`}
+                          aria-expanded={isWsExpanded}
+                          aria-label={isWsExpanded ? `收起 ${node.id} 工作目录` : `展开 ${node.id} 工作目录`}
                           onClick={() =>
-                            setCollapsedNodes((prev) => ({
+                            setExpandedNodes((prev) => ({
                               ...prev,
-                              [node.id]: !isWsCollapsed
+                              [node.id]: !isWsExpanded
                             }))
                           }
                           className="inline-flex min-h-11 px-2.5 md:min-h-0 md:px-2 md:py-0.5 shrink-0 items-center gap-1 rounded-[5px] border border-border bg-background/60 text-[11px] md:text-[10px] font-mono text-muted-foreground hover:border-foreground/30 hover:text-foreground transition-colors duration-150 tabular-nums cursor-pointer"
                         >
                           <span>{totalWs} 目录</span>
-                          {isWsCollapsed ? (
-                            <ChevronRight className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
-                          ) : (
+                          {isWsExpanded ? (
                             <ChevronDown className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                           )}
                         </button>
                       ) : null}
@@ -1176,7 +1178,7 @@ export function FleetThreadsPane({ inDrawer = false }: FleetThreadsPaneProps) {
                       </div>
                     ) : null}
 
-                    {!isWsCollapsed && totalWs > 0 ? (
+                    {isWsExpanded && totalWs > 0 ? (
                       <div
                         data-testid={`node-workspaces-${node.id}`}
                         className="mt-2 flex flex-wrap items-center gap-1.5 md:gap-1"

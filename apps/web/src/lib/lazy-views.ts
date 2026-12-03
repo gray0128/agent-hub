@@ -69,8 +69,8 @@ function loadOnboardingKeysModule() {
 export const PendingInboxLazy = createPreloadableLazy(
   () => import("@/components/workbench/PendingInbox")
 );
-export const RunsWorkspaceLazy = createPreloadableLazy(
-  () => import("@/components/workbench/RunsWorkspace")
+export const BoardWorkspaceLazy = createPreloadableLazy(
+  () => import("@/components/workbench/BoardWorkspace")
 );
 export const BoardKanbanViewLazy = createPreloadableLazy(async () => ({
   default: (await import("@/components/workbench/BoardKanbanView")).BoardKanbanView
@@ -101,11 +101,8 @@ export const DiscordAppsPanelLazy = createPreloadableLazy(async () => ({
 }));
 
 export function preloadSecondaryWorkspaces(): void {
-  void PendingInboxLazy.preload().catch(() => {});
-  void RunsWorkspaceLazy.preload().catch(() => {});
-  void BoardKanbanViewLazy.preload().catch(() => {});
-  void MobileMoreMenuLazy.preload().catch(() => {});
   void NativeActivityPaneLazy.preload().catch(() => {});
+  void PendingInboxLazy.preload().catch(() => {});
 }
 
 export function preloadManagementDialogs(): void {

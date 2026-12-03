@@ -1,10 +1,12 @@
-import { memo, Suspense } from "react";
+import { memo, Suspense, useRef } from "react";
 import { DndContext, DragOverlay } from "@dnd-kit/core";
 import { AlertCircle, RefreshCw, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { BoardWorkspace } from "@/components/workbench/BoardWorkspace";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { type PendingInboxHandle } from "@/components/workbench/PendingInbox";
+import { RunsWorkspace } from "@/components/workbench/RunsWorkspace";
 import { WorkbenchDialogs } from "@/components/workbench/WorkbenchDialogs";
 import { WorkbenchHeader } from "@/components/workbench/WorkbenchHeader";
 import { HubSessionBridge } from "@/hooks/useHubSession";
@@ -14,7 +16,7 @@ import {
   useWorkbenchDnd
 } from "@/hooks/useWorkbenchDnd";
 import { ACCESS_SESSION_EXPIRED_MESSAGE } from "@/lib/api-client";
-import { PendingInboxLazy, RunsWorkspaceLazy } from "@/lib/lazy-views";
+import { BoardWorkspaceLazy, PendingInboxLazy } from "@/lib/lazy-views";
 import { useWorkbenchStore } from "@/stores/workbench-store";
 
 const WorkspaceSuspenseFallback = (
@@ -149,7 +151,14 @@ const WorkbenchErrorBanner = memo(function WorkbenchErrorBanner() {
 
 export function App() {
   const isDesktop = useIsDesktop();
-  const workspaceMode = useWorkbenchStore((s) => s.workspaceMode);
+  const { workspaceMode, pendingDrawerOpen, setPendingDrawerOpen } = useWorkbenchStore(
+    useShallow((s) => ({
+      workspaceMode: s.workspaceMode,
+      pendingDrawerOpen: s.pendingDrawerOpen,
+      setPendingDrawerOpen: s.setPendingDrawerOpen
+    }))
+  );
+  const pendingInboxRef = useRef<PendingInboxHandle | null>(null);
   const {
     sensors,
     dragLabel,
@@ -174,20 +183,44 @@ export function App() {
         <VersionDriftBanner />
         <WorkbenchErrorBanner />
 
-        {/* Single <main> landmark: Board / Pending Inbox / Runs */}
+        {/* Single <main> landmark: Runs (default) / Board */}
         <main className="relative min-h-0 flex-1 overflow-hidden">
           {workspaceMode === "board" ? (
-            <BoardWorkspace isDesktop={isDesktop} isDragging={isDraggingBoardTopic} />
-          ) : workspaceMode === "inbox" ? (
             <Suspense fallback={WorkspaceSuspenseFallback}>
-              <PendingInboxLazy isDesktop={isDesktop} />
+              <BoardWorkspaceLazy isDesktop={isDesktop} isDragging={isDraggingBoardTopic} />
             </Suspense>
           ) : (
-            <Suspense fallback={WorkspaceSuspenseFallback}>
-              <RunsWorkspaceLazy isDesktop={isDesktop} />
-            </Suspense>
+            <RunsWorkspace isDesktop={isDesktop} />
           )}
         </main>
+
+        <Sheet open={pendingDrawerOpen} onOpenChange={setPendingDrawerOpen}>
+          <SheetContent
+            side="right"
+            title="待决收件箱"
+            data-inbox-drawer="true"
+            overlayClassName="z-[60] md:z-40 md:top-11"
+            className="z-[60] md:z-40 w-full sm:max-w-none md:w-[min(92vw,960px)] md:top-11 pb-0"
+            onPointerDownOutside={(event) => {
+              const target = event.target;
+              if (
+                target instanceof Element &&
+                target.closest('[data-testid="workspace-tab-inbox"]')
+              ) {
+                event.preventDefault();
+              }
+            }}
+            onEscapeKeyDown={(event) => {
+              if (pendingInboxRef.current?.handleEscape()) {
+                event.preventDefault();
+              }
+            }}
+          >
+            <Suspense fallback={WorkspaceSuspenseFallback}>
+              <PendingInboxLazy isDesktop={isDesktop} handleRef={pendingInboxRef} />
+            </Suspense>
+          </SheetContent>
+        </Sheet>
 
         <WorkbenchDialogs />
       </div>

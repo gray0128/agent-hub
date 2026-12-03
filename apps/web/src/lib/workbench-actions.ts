@@ -116,6 +116,38 @@ export async function hydrateBoardSafe(
   }
 }
 
+let boardHydrationInFlight: Promise<void> | null = null;
+
+export async function ensureBoardHydrated(): Promise<void> {
+  const board = useBoardStore.getState();
+  if (board.boardHydrated || board.boardPermissionDenied) {
+    return;
+  }
+  const wb = useWorkbenchStore.getState();
+  if (!hasAuthenticatedSession(wb.authStatus)) {
+    return;
+  }
+  if (boardHydrationInFlight) {
+    return boardHydrationInFlight;
+  }
+  const principal: Pick<AuthPrincipal, "scope" | "allowed_board_prefixes"> = {
+    scope: wb.authScope ?? "client",
+    allowed_board_prefixes: wb.allowedBoardPrefixes
+  };
+  boardHydrationInFlight = (async () => {
+    try {
+      await hydrateBoardSafe(principal, wb.token);
+      const latestBoard = useBoardStore.getState();
+      if (!latestBoard.boardPermissionDenied && !latestBoard.boardHydrated) {
+        latestBoard.setBoardHydrated(true);
+      }
+    } finally {
+      boardHydrationInFlight = null;
+    }
+  })();
+  return boardHydrationInFlight;
+}
+
 export function openAndEnsureRunLoaded(runId: string, threadIdHint?: string | null): void {
   const token = useWorkbenchStore.getState().token;
   void loadUnloadedRunAndSelect({
@@ -256,6 +288,7 @@ export function openNativeDeliveries(eventId: string): void {
   const wb = useWorkbenchStore.getState();
   wb.setCenterMode("native");
   wb.setActiveTab("deliveries");
+  wb.setNativeInspectorPinned(true);
   if (!isDesktopViewport()) {
     wb.setMobileRightOpen(true);
   }
@@ -717,7 +750,9 @@ export function selectBoardView(channel: string | null, filter: BoardTopicFilter
 export function openBoardTopicFromInbox(topicId: string): void {
   useBoardStore.getState().selectTopic(topicId);
   const wb = useWorkbenchStore.getState();
+  wb.setPendingDrawerOpen(false);
   wb.setWorkspaceMode("board");
+  void ensureBoardHydrated();
   if (!isDesktopViewport()) {
     wb.setBoardMobileShowDetail(true);
   }
@@ -728,6 +763,7 @@ export function openRunFromInbox(run: RunRecord): void {
   task.selectThread(run.thread_id);
   task.selectRun(run.id);
   const wb = useWorkbenchStore.getState();
+  wb.setPendingDrawerOpen(false);
   wb.setLeftTab("threads");
   wb.setCenterMode("controlled");
   wb.setWorkspaceMode("runs");
@@ -739,6 +775,7 @@ export function openNativeFromInbox(event: NativeEventView): void {
   const native = useNativeActivityStore.getState();
   native.selectSession(getNativeSessionKey(event));
   native.selectEvent(event.id);
+  wb.setPendingDrawerOpen(false);
   wb.setLeftTab("native");
   wb.setCenterMode("native");
   wb.setWorkspaceMode("runs");
@@ -746,6 +783,7 @@ export function openNativeFromInbox(event: NativeEventView): void {
 
 export function jumpToRunFromBoard(runId: string, threadId?: string | null): void {
   const wb = useWorkbenchStore.getState();
+  wb.setPendingDrawerOpen(false);
   wb.setWorkspaceMode("runs");
   wb.setLeftTab("threads");
   wb.setCenterMode("controlled");
@@ -789,7 +827,9 @@ export function jumpToBoardTopic(topicId: string): void {
     board.setSearchQuery("");
   }
   board.selectTopic(topicId);
+  wb.setPendingDrawerOpen(false);
   wb.setWorkspaceMode("board");
+  void ensureBoardHydrated();
   if (!isDesktopViewport()) {
     wb.setBoardMobileShowDetail(true);
   }
@@ -847,6 +887,7 @@ export function prefillRunComposerFromTopic(topic: BoardTopic): void {
       ? wb.composer.workdir
       : "";
   useTaskStore.getState().selectThread(null);
+  wb.setPendingDrawerOpen(false);
   wb.setWorkspaceMode("runs");
   wb.setLeftTab("threads");
   wb.setCenterMode("controlled");

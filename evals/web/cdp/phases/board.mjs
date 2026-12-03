@@ -1,39 +1,58 @@
-import { assertViewportContainment } from "../client.mjs";
+import { assertViewportContainment, ensureWorkspaceMode } from "../client.mjs";
 import { apiJson, sleep } from "../helpers.mjs";
 import { ensureBaseBoard } from "../seed.mjs";
 
-// Phase 1 (1440x900): Default 协同板 (board) landing, channel tree, timeline, handoff snapshot & D1 parity
+// Phase 1 (1440x900): On-demand 协同板 (board) switch, hydration, channel tree, timeline, deduplicated handoff snapshot & D1 parity
 export async function runBoardPhase(ctx) {
   await ensureBaseBoard(ctx);
   const { cdpClient, hubUrl, adminToken, fixtures } = ctx;
   const { boardTop1, boardHandoff1, boardQ1, boardTop2 } = fixtures;
 
   await cdpClient.setViewport(1440, 900, false);
+  await ensureWorkspaceMode(cdpClient, "board");
 
-  const phase1Check = await cdpClient.evalJS(`
-    (() => {
-      const s = window.__AHUB_EVAL__.getState();
-      const badge = document.querySelector('[data-testid="inbox-open-badge"]');
-      const badgeStyle = badge ? getComputedStyle(badge) : null;
-      return {
-        workspaceMode: s.workspaceMode,
-        hasBoardTab: Boolean(document.querySelector('[data-testid="workspace-tab-board"]')),
-        hasInboxTab: Boolean(document.querySelector('[data-testid="workspace-tab-inbox"]')),
-        hasRunsTab: Boolean(document.querySelector('[data-testid="workspace-tab-runs"]')),
-        hasBoardWorkspace: Boolean(document.querySelector('[data-testid="board-workspace"]')),
-        badgeText: badge?.textContent?.trim() ?? "",
-        badgeTabular: Boolean(
-          badge &&
-          (badge.classList.contains("tabular-nums") || (badgeStyle?.fontVariantNumeric ?? "").includes("tabular-nums"))
-        ),
-        openBoardQuestionCount: s.openBoardQuestionCount,
-        hasProjDemoChannel: Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')),
-        hasOpsFleetChannel: Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'))
-      };
-    })()
-  `);
+  let phase1Check = null;
+  for (let i = 0; i < 80; i++) {
+    phase1Check = await cdpClient.evalJS(`
+      (() => {
+        const s = window.__AHUB_EVAL__.getState();
+        const badge = document.querySelector('[data-testid="inbox-open-badge"]');
+        const badgeStyle = badge ? getComputedStyle(badge) : null;
+        const ok =
+          s.workspaceMode === "board" &&
+          s.pendingDrawerOpen === false &&
+          s.boardTopics.length >= 2 &&
+          Boolean(document.querySelector('[data-testid="board-workspace"]')) &&
+          Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')) &&
+          Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'));
+        return {
+          ok,
+          workspaceMode: s.workspaceMode,
+          pendingDrawerOpen: s.pendingDrawerOpen,
+          boardTopicsCount: s.boardTopics.length,
+          hasBoardTab: Boolean(document.querySelector('[data-testid="workspace-tab-board"]')),
+          hasInboxTab: Boolean(document.querySelector('[data-testid="workspace-tab-inbox"]')),
+          hasRunsTab: Boolean(document.querySelector('[data-testid="workspace-tab-runs"]')),
+          hasBoardWorkspace: Boolean(document.querySelector('[data-testid="board-workspace"]')),
+          badgeText: badge?.textContent?.trim() ?? "",
+          badgeTabular: Boolean(
+            badge &&
+            (badge.classList.contains("tabular-nums") || (badgeStyle?.fontVariantNumeric ?? "").includes("tabular-nums"))
+          ),
+          openBoardQuestionCount: s.openBoardQuestionCount,
+          hasProjDemoChannel: Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')),
+          hasOpsFleetChannel: Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'))
+        };
+      })()
+    `);
+    if (phase1Check.ok) break;
+    await sleep(50);
+  }
   if (
+    !phase1Check ||
     phase1Check.workspaceMode !== "board" ||
+    phase1Check.pendingDrawerOpen !== false ||
+    phase1Check.boardTopicsCount < 2 ||
     !phase1Check.hasBoardTab ||
     !phase1Check.hasInboxTab ||
     !phase1Check.hasRunsTab ||
@@ -44,7 +63,7 @@ export async function runBoardPhase(ctx) {
     !phase1Check.hasProjDemoChannel ||
     !phase1Check.hasOpsFleetChannel
   ) {
-    throw new Error(`Phase 1 default board landing check failed: ${JSON.stringify(phase1Check)}`);
+    throw new Error(`Phase 1 board hydration/landing check failed: ${JSON.stringify(phase1Check)}`);
   }
 
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
@@ -77,6 +96,8 @@ export async function runBoardPhase(ctx) {
       return {
         hasReviewer: tlText.includes("codex-reviewer") && tlText.includes("mbp"),
         hasWorker: tlText.includes("agy-worker") && tlText.includes("macmini"),
+        hasHandoffBodyInTimeline: tlText.includes("代码评审完成，请执行跨机验收。"),
+        hasDuplicateHandoffMdInInspector: snapText.includes("代码评审完成，请执行跨机验收。"),
         hasQuestionExpiryDate: /截止\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}/.test(qBannerText),
         qBannerText: qBannerText.slice(0, 120),
         hasBranch: snapText.includes("feat/rfc-0001") && snapText.includes("a1b2c3d"),
@@ -89,6 +110,8 @@ export async function runBoardPhase(ctx) {
   if (
     !boardDetailCheck.hasReviewer ||
     !boardDetailCheck.hasWorker ||
+    !boardDetailCheck.hasHandoffBodyInTimeline ||
+    boardDetailCheck.hasDuplicateHandoffMdInInspector ||
     !boardDetailCheck.hasQuestionExpiryDate ||
     !boardDetailCheck.hasBranch ||
     !boardDetailCheck.hasNextAction ||

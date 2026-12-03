@@ -97,9 +97,12 @@ interface WorkbenchState {
   authStatus: AuthStatus;
   authKind: string | null;
   authScope: AuthScope | null;
+  allowedBoardPrefixes: string[] | undefined;
   sessionExpired: boolean;
   streamStatus: StreamStatus;
   workspaceMode: WorkspaceMode;
+  pendingDrawerOpen: boolean;
+  nativeInspectorPinned: boolean;
   selectedInboxItemKey: string | null;
   leftTab: LeftRailTab;
   centerMode: CenterPaneMode;
@@ -134,10 +137,17 @@ interface WorkbenchState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setToken: (token: string) => void;
-  setAuthState: (authStatus: AuthStatus, authKind?: string | null, authScope?: AuthScope | null) => void;
+  setAuthState: (
+    authStatus: AuthStatus,
+    authKind?: string | null,
+    authScope?: AuthScope | null,
+    allowedBoardPrefixes?: string[]
+  ) => void;
   markSessionExpired: (message: string) => void;
   setStreamStatus: (status: StreamStatus) => void;
   setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setPendingDrawerOpen: (open: boolean) => void;
+  setNativeInspectorPinned: (pinned: boolean) => void;
   setSelectedInboxItemKey: (key: string | null) => void;
   setLeftTab: (tab: LeftRailTab) => void;
   setCenterMode: (mode: CenterPaneMode) => void;
@@ -233,9 +243,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
   authStatus: "checking",
   authKind: null,
   authScope: null,
+  allowedBoardPrefixes: undefined,
   sessionExpired: false,
   streamStatus: "connecting",
-  workspaceMode: "board",
+  workspaceMode: "runs",
+  pendingDrawerOpen: false,
+  nativeInspectorPinned: false,
   selectedInboxItemKey: null,
   leftTab: "threads",
   centerMode: "controlled",
@@ -302,15 +315,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       authStatus: "checking",
       authKind: null,
       authScope: null,
+      allowedBoardPrefixes: undefined,
       sessionExpired: false,
       errorBanner: null
     }));
   },
-  setAuthState: (authStatus, authKind = null, authScope = null) =>
+  setAuthState: (authStatus, authKind = null, authScope = null, allowedBoardPrefixes) =>
     set((state) => ({
       authStatus,
       authKind,
       authScope,
+      allowedBoardPrefixes: authStatus === "authenticated" ? allowedBoardPrefixes : undefined,
       sessionExpired: authStatus === "authenticated" ? false : state.sessionExpired
     })),
   markSessionExpired: (message) =>
@@ -318,13 +333,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
       authStatus: "unauthenticated",
       authKind: null,
       authScope: null,
+      allowedBoardPrefixes: undefined,
       sessionExpired: true,
       errorBanner: message
     }),
   setStreamStatus: (streamStatus) => set({ streamStatus }),
   setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
+  setPendingDrawerOpen: (pendingDrawerOpen) => set({ pendingDrawerOpen }),
+  setNativeInspectorPinned: (nativeInspectorPinned) => set({ nativeInspectorPinned }),
   setSelectedInboxItemKey: (selectedInboxItemKey) => set({ selectedInboxItemKey }),
-  setLeftTab: (leftTab) => set({ leftTab }),
+  setLeftTab: (leftTab) =>
+    set((state) => ({
+      leftTab,
+      ...(leftTab === "threads" && state.nativeInspectorPinned
+        ? { nativeInspectorPinned: false }
+        : {})
+    })),
   setCenterMode: (centerMode) => set({ centerMode }),
   setActiveTab: (activeTab) => set({ activeTab }),
   setThreadQuery: (threadQuery) => set({ threadQuery }),

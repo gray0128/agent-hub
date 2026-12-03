@@ -23,22 +23,17 @@ function isEditableElement(node: EventTarget | null): boolean {
   );
 }
 
+const OVERLAY_SELECTOR =
+  '[role="dialog"]:not([data-inbox-drawer="true"]), [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]';
+
 function hasOpenOverlayOrInOverlay(node: EventTarget | null): boolean {
   if (node instanceof HTMLElement) {
-    if (
-      node.closest(
-        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]'
-      )
-    ) {
+    if (node.closest(OVERLAY_SELECTOR)) {
       return true;
     }
   }
   if (typeof document !== "undefined") {
-    return Boolean(
-      document.querySelector(
-        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]'
-      )
-    );
+    return Boolean(document.querySelector(OVERLAY_SELECTOR));
   }
   return false;
 }

@@ -378,15 +378,50 @@ export async function assertViewportContainment(cdp, label) {
 }
 
 export async function ensureWorkspaceMode(cdp, mode) {
-  const ready = await cdp.evalJS(
-    `window.__AHUB_EVAL__?.getState()?.workspaceMode === ${JSON.stringify(mode)} && !document.querySelector('main > [aria-busy="true"]')`
-  );
+  if (mode === "inbox") {
+    const ready = await cdp.evalJS(
+      `Boolean(window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen && document.querySelector('[data-testid="pending-inbox"]'))`
+    );
+    if (ready) return;
+    await cdp.clickSelector('[data-testid="workspace-tab-inbox"]');
+    for (let i = 0; i < 80; i++) {
+      const ok = await cdp.evalJS(
+        `Boolean(window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen && document.querySelector('[data-testid="pending-inbox"]'))`
+      );
+      if (ok) {
+        await cdp.nextFrame();
+        return;
+      }
+      await sleep(35);
+    }
+    throw new Error("Failed to open pending inbox drawer");
+  }
+
+  const ready = await cdp.evalJS(`
+    (() => {
+      const s = window.__AHUB_EVAL__?.getState();
+      return Boolean(
+        s &&
+        s.workspaceMode === ${JSON.stringify(mode)} &&
+        !s.pendingDrawerOpen &&
+        !document.querySelector('main > [aria-busy="true"]')
+      );
+    })()
+  `);
   if (ready) return;
   await cdp.clickSelector(`[data-testid="workspace-tab-${mode}"]`);
   for (let i = 0; i < 80; i++) {
-    const ok = await cdp.evalJS(
-      `window.__AHUB_EVAL__?.getState()?.workspaceMode === ${JSON.stringify(mode)} && !document.querySelector('main > [aria-busy="true"]')`
-    );
+    const ok = await cdp.evalJS(`
+      (() => {
+        const s = window.__AHUB_EVAL__?.getState();
+        return Boolean(
+          s &&
+          s.workspaceMode === ${JSON.stringify(mode)} &&
+          !s.pendingDrawerOpen &&
+          !document.querySelector('main > [aria-busy="true"]')
+        );
+      })()
+    `);
     if (ok) {
       await cdp.nextFrame();
       return;

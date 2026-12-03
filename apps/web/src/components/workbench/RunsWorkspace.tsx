@@ -1,5 +1,5 @@
-import { Suspense } from "react";
-import { Group, Panel, Separator } from "react-resizable-panels";
+import { Suspense, useEffect, useState } from "react";
+import { Group, Panel, Separator, usePanelRef } from "react-resizable-panels";
 import { useShallow } from "zustand/react/shallow";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { NativeActivityPaneLazy } from "@/lib/lazy-views";
@@ -15,7 +15,9 @@ export interface RunsWorkspaceProps {
 export function RunsWorkspace({ isDesktop }: RunsWorkspaceProps) {
   const {
     authScope,
+    leftTab,
     centerMode,
+    nativeInspectorPinned,
     mobileLeftOpen,
     mobileRightOpen,
     setMobileLeftOpen,
@@ -23,13 +25,36 @@ export function RunsWorkspace({ isDesktop }: RunsWorkspaceProps) {
   } = useWorkbenchStore(
     useShallow((s) => ({
       authScope: s.authScope,
+      leftTab: s.leftTab,
       centerMode: s.centerMode,
+      nativeInspectorPinned: s.nativeInspectorPinned,
       mobileLeftOpen: s.mobileLeftOpen,
       mobileRightOpen: s.mobileRightOpen,
       setMobileLeftOpen: s.setMobileLeftOpen,
       setMobileRightOpen: s.setMobileRightOpen
     }))
   );
+
+  const isNativeCollapsed = leftTab === "native" && !nativeInspectorPinned;
+  const inspectorPanelRef = usePanelRef();
+  const [inspectorPanelCollapsed, setInspectorPanelCollapsed] = useState(isNativeCollapsed);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    const panel = inspectorPanelRef.current;
+    if (!panel) return;
+    if (isNativeCollapsed) {
+      if (!panel.isCollapsed()) {
+        panel.collapse();
+      }
+      setInspectorPanelCollapsed(true);
+    } else {
+      if (panel.isCollapsed()) {
+        panel.expand();
+      }
+      setInspectorPanelCollapsed(false);
+    }
+  }, [inspectorPanelRef, isDesktop, isNativeCollapsed]);
 
   const centerPane =
     authScope === "admin" && centerMode === "native" ? (
@@ -65,9 +90,14 @@ export function RunsWorkspace({ isDesktop }: RunsWorkspaceProps) {
           <Separator className="w-px bg-border transition-colors duration-150 hover:bg-[var(--status-running)]" />
           <Panel
             id="inspector"
+            panelRef={inspectorPanelRef}
+            collapsible
+            collapsedSize={0}
             defaultSize="30%"
             minSize="22%"
             maxSize="44%"
+            onResize={(panelSize) => setInspectorPanelCollapsed(panelSize.asPercentage === 0)}
+            data-inspector-collapsed={String(isNativeCollapsed || inspectorPanelCollapsed)}
             className="h-full overflow-hidden"
           >
             <InspectorPane />

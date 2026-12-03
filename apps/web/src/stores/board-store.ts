@@ -181,6 +181,7 @@ export interface BoardState {
   kanbanMobileStatus: BoardKanbanColumnStatus;
   searchQuery: string;
   boardPermissionDenied: boolean;
+  boardHydrated: boolean;
   hydrateBoard: (payload: {
     channels: BoardChannelSummary[];
     topics: BoardTopic[];
@@ -212,6 +213,7 @@ export interface BoardState {
   setKanbanMobileStatus: (status: BoardKanbanColumnStatus) => void;
   setSearchQuery: (q: string) => void;
   setBoardPermissionDenied: (denied: boolean) => void;
+  setBoardHydrated: (hydrated: boolean) => void;
   reset: () => void;
 }
 
@@ -229,6 +231,7 @@ export const useBoardStore = create<BoardState>((set) => ({
   kanbanMobileStatus: "todo",
   searchQuery: "",
   boardPermissionDenied: false,
+  boardHydrated: false,
 
   hydrateBoard: ({ channels, topics, eventsCursor, openQuestionCount }) =>
     set((state) => {
@@ -260,7 +263,8 @@ export const useBoardStore = create<BoardState>((set) => ({
         eventsCursor: nextCursor,
         openBoardQuestionCount: nextOpenCount,
         selectedTopicId: nextSelectedTopicId,
-        boardPermissionDenied: false
+        boardPermissionDenied: false,
+        boardHydrated: true
       };
     }),
 
@@ -449,6 +453,7 @@ export const useBoardStore = create<BoardState>((set) => ({
   setKanbanMobileStatus: (kanbanMobileStatus) => set({ kanbanMobileStatus }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setBoardPermissionDenied: (boardPermissionDenied) => set({ boardPermissionDenied }),
+  setBoardHydrated: (boardHydrated) => set({ boardHydrated }),
 
   reset: () =>
     set({
@@ -464,6 +469,7 @@ export const useBoardStore = create<BoardState>((set) => ({
       viewMode: "timeline",
       kanbanMobileStatus: "todo",
       searchQuery: "",
-      boardPermissionDenied: false
+      boardPermissionDenied: false,
+      boardHydrated: false
     })
 }));

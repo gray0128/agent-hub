@@ -33,6 +33,7 @@ import {
 import { useTaskStore } from "@/stores/task-store";
 import {
   areLabelFiltersEqual,
+  type AuthScope,
   type CenterPaneMode,
   computeMatchedRunIds,
   hasAuthenticatedSession,
@@ -58,6 +59,7 @@ export interface EvalStateSnapshot {
   authKind: string | null;
   authScope: string | null;
   workspaceMode: WorkspaceMode;
+  pendingDrawerOpen: boolean;
   leftTab: LeftRailTab;
   centerMode: CenterPaneMode;
   activeTab: InspectorTab;
@@ -113,6 +115,7 @@ export function buildEvalStateSnapshot(): EvalStateSnapshot {
     authKind: wb.authKind,
     authScope: wb.authScope,
     workspaceMode: wb.workspaceMode,
+    pendingDrawerOpen: wb.pendingDrawerOpen,
     leftTab: wb.leftTab,
     centerMode: wb.centerMode,
     activeTab: wb.activeTab,
@@ -223,16 +226,46 @@ export function createVersionDriftChecker(options: {
   };
 }
 
+export function shouldHydrateBoardState(params: {
+  boardHydrated: boolean;
+  workspaceMode: WorkspaceMode;
+  pendingDrawerOpen: boolean;
+}): boolean {
+  return (
+    params.boardHydrated ||
+    params.workspaceMode === "board" ||
+    params.pendingDrawerOpen
+  );
+}
+
+export function shouldFetchSelectedRunEvents(params: {
+  hasSession: boolean;
+  workspaceMode: WorkspaceMode;
+  authScope: AuthScope | null;
+  centerMode: CenterPaneMode;
+  selectedRunId: string | null;
+}): boolean {
+  return (
+    params.hasSession &&
+    params.workspaceMode === "runs" &&
+    !(params.authScope === "admin" && params.centerMode === "native") &&
+    Boolean(params.selectedRunId)
+  );
+}
+
 export function useHubSession(): void {
   const token = useWorkbenchStore((s) => s.token);
   const authRevision = useWorkbenchStore((s) => s.authRevision);
   const authStatus = useWorkbenchStore((s) => s.authStatus);
   const authScope = useWorkbenchStore((s) => s.authScope);
   const workspaceMode = useWorkbenchStore((s) => s.workspaceMode);
+  const pendingDrawerOpen = useWorkbenchStore((s) => s.pendingDrawerOpen);
+  const centerMode = useWorkbenchStore((s) => s.centerMode);
   const labelFilters = useWorkbenchStore((s) => s.labelFilters);
   const selectedRunId = useTaskStore((s) => s.selectedRunId);
   const selectedBoardTopicId = useBoardStore((s) => s.selectedTopicId);
   const boardPermissionDenied = useBoardStore((s) => s.boardPermissionDenied);
+  const boardHydrated = useBoardStore((s) => s.boardHydrated);
   const boardTopics = useBoardStore((s) => s.topics);
   const boardMessagesByTopicId = useBoardStore((s) => s.messagesByTopicId);
 
@@ -312,8 +345,19 @@ export function useHubSession(): void {
         const meRes = await apiClient.fetchMe(token);
         if (cancelled) return;
         const wb = useWorkbenchStore.getState();
-        wb.setAuthState("authenticated", meRes.principal.kind, meRes.principal.scope);
+        wb.setAuthState(
+          "authenticated",
+          meRes.principal.kind,
+          meRes.principal.scope,
+          meRes.principal.allowed_board_prefixes
+        );
         wb.setErrorBanner(null);
+
+        const shouldHydrateBoard = shouldHydrateBoardState({
+          boardHydrated: useBoardStore.getState().boardHydrated,
+          workspaceMode: wb.workspaceMode,
+          pendingDrawerOpen: wb.pendingDrawerOpen
+        });
 
         const corePromise = Promise.all([
           apiClient.fetchNodes(token),
@@ -327,12 +371,14 @@ export function useHubSession(): void {
                 apiClient.fetchNativeEvents(token, { limit: 100 }),
                 apiClient.fetchPushConfig(token),
                 apiClient.fetchPushSubscriptions(token, false),
-                hydrateBoardSafe(meRes.principal, token)
+                ...(shouldHydrateBoard ? [hydrateBoardSafe(meRes.principal, token)] : [])
               ])
             : null;
 
         const nonAdminBoardPromise =
-          meRes.principal.scope !== "admin" ? hydrateBoardSafe(meRes.principal, token) : null;
+          meRes.principal.scope !== "admin" && shouldHydrateBoard
+            ? hydrateBoardSafe(meRes.principal, token)
+            : null;
 
         const [nodesRes, threadsRes, runsRes] = await corePromise;
         if (cancelled) return;
@@ -381,12 +427,19 @@ export function useHubSession(): void {
           reconnectHydrator = createReconnectHydrator(
             async () => {
               if (cancelled) return;
-              const activeLabelFilters = [...useWorkbenchStore.getState().labelFilters];
-              const activeTopicId = useBoardStore.getState().selectedTopicId;
-              const boardDenied = useBoardStore.getState().boardPermissionDenied;
+              const curWb = useWorkbenchStore.getState();
+              const curBoard = useBoardStore.getState();
+              const activeLabelFilters = [...curWb.labelFilters];
+              const activeTopicId = curBoard.selectedTopicId;
+              const boardDenied = curBoard.boardPermissionDenied;
+              const shouldSyncBoard = shouldHydrateBoardState({
+                boardHydrated: curBoard.boardHydrated,
+                workspaceMode: curWb.workspaceMode,
+                pendingDrawerOpen: curWb.pendingDrawerOpen
+              });
               const tasks: Promise<void>[] = [];
 
-              if (!boardDenied) {
+              if (!boardDenied && shouldSyncBoard) {
                 tasks.push(hydrateBoardSafe(meRes.principal, token));
                 if (activeTopicId) {
                   tasks.push(
@@ -608,11 +661,16 @@ export function useHubSession(): void {
             nonAdminWb.setActiveTab("events");
           }
           nonAdminWb.setStreamStatus("disconnected");
-          void nonAdminBoardPromise?.then(() => {
+          const runNonAdminUrlNav = () => {
             if (!cancelled && window.location.search) {
               applyTargetUrlNavigation(window.location.href);
             }
-          });
+          };
+          if (nonAdminBoardPromise) {
+            void nonAdminBoardPromise.then(runNonAdminUrlNav);
+          } else {
+            runNonAdminUrlNav();
+          }
         }
       } catch (err) {
         if (cancelled) return;
@@ -705,7 +763,14 @@ export function useHubSession(): void {
 
   // Hydrate messages for topics with open questions so Unified Pending Inbox has full payloads
   useEffect(() => {
-    if (!hasSession || authStatus !== "authenticated" || boardPermissionDenied) return;
+    if (
+      !hasSession ||
+      authStatus !== "authenticated" ||
+      boardPermissionDenied ||
+      !shouldHydrateBoardState({ boardHydrated, workspaceMode, pendingDrawerOpen })
+    ) {
+      return;
+    }
     const topicsNeedingMessages = collectTopicsNeedingOpenQuestionHydration(
       boardTopics,
       boardMessagesByTopicId,
@@ -734,7 +799,17 @@ export function useHubSession(): void {
           boardInFlightTopicMsgRef.current.delete(t.id);
         });
     }
-  }, [authStatus, boardMessagesByTopicId, boardPermissionDenied, boardTopics, hasSession, token]);
+  }, [
+    authStatus,
+    boardHydrated,
+    boardMessagesByTopicId,
+    boardPermissionDenied,
+    boardTopics,
+    hasSession,
+    pendingDrawerOpen,
+    token,
+    workspaceMode
+  ]);
 
   // Client scope: optional topic-scoped WS subscription (NEVER global /ws/stream)
   useEffect(() => {
@@ -831,7 +906,18 @@ export function useHubSession(): void {
 
   // Fetch events for selected run when switched
   useEffect(() => {
-    if (!hasSession || !selectedRunId) return;
+    if (
+      !shouldFetchSelectedRunEvents({
+        hasSession,
+        workspaceMode,
+        authScope,
+        centerMode,
+        selectedRunId
+      }) ||
+      !selectedRunId
+    ) {
+      return;
+    }
     let cancelled = false;
     void apiClient
       .fetchRunEvents(token, selectedRunId, 0, 200)
@@ -846,7 +932,7 @@ export function useHubSession(): void {
     return () => {
       cancelled = true;
     };
-  }, [hasSession, selectedRunId, token]);
+  }, [authScope, centerMode, hasSession, selectedRunId, token, workspaceMode]);
 
   // Check web release version drift once after authentication and on visible tab focus (>= 10 min throttle)
   useEffect(() => {

@@ -14,14 +14,15 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/ui/button";
 import {
+  BoardWorkspaceLazy,
   BrowserNotifyDialogLazy,
   KeysDialogLazy,
   MobileMoreMenuLazy,
   OnboardingDialogLazy,
-  PendingInboxLazy,
-  RunsWorkspaceLazy
+  PendingInboxLazy
 } from "@/lib/lazy-views";
 import { cn } from "@/lib/utils";
+import { ensureBoardHydrated } from "@/lib/workbench-actions";
 import { useBoardStore } from "@/stores/board-store";
 import { useFleetStore } from "@/stores/fleet-store";
 import { useNativeActivityStore } from "@/stores/native-activity-store";
@@ -41,8 +42,11 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
     streamStatus,
     authScope,
     workspaceMode,
+    pendingDrawerOpen,
     toggleTheme,
     setWorkspaceMode,
+    setPendingDrawerOpen,
+    setNativeInspectorPinned,
     setActiveTab,
     setLeftTab,
     setCenterMode,
@@ -59,8 +63,11 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
       streamStatus: s.streamStatus,
       authScope: s.authScope,
       workspaceMode: s.workspaceMode,
+      pendingDrawerOpen: s.pendingDrawerOpen,
       toggleTheme: s.toggleTheme,
       setWorkspaceMode: s.setWorkspaceMode,
+      setPendingDrawerOpen: s.setPendingDrawerOpen,
+      setNativeInspectorPinned: s.setNativeInspectorPinned,
       setActiveTab: s.setActiveTab,
       setLeftTab: s.setLeftTab,
       setCenterMode: s.setCenterMode,
@@ -127,9 +134,39 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
     >
       <button
         type="button"
+        data-testid="workspace-tab-runs"
+        aria-current={workspaceMode === "runs" ? "page" : undefined}
+        onClick={() => {
+          setWorkspaceMode("runs");
+          setPendingDrawerOpen(false);
+        }}
+        className={cn(
+          "inline-flex items-center justify-center gap-1.5 rounded-[4px] font-medium transition-colors cursor-pointer",
+          mobile ? "min-h-11 px-2 text-xs" : "h-7 px-2.5 text-xs",
+          workspaceMode === "runs"
+            ? "bg-accent text-accent-foreground"
+            : "text-muted-foreground hover:text-foreground"
+        )}
+      >
+        <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+        <span>执行台</span>
+      </button>
+
+      <button
+        type="button"
         data-testid="workspace-tab-board"
         aria-current={workspaceMode === "board" ? "page" : undefined}
-        onClick={() => setWorkspaceMode("board")}
+        onMouseEnter={() => {
+          void BoardWorkspaceLazy.preload().catch(() => {});
+        }}
+        onFocus={() => {
+          void BoardWorkspaceLazy.preload().catch(() => {});
+        }}
+        onClick={() => {
+          setWorkspaceMode("board");
+          setPendingDrawerOpen(false);
+          void ensureBoardHydrated();
+        }}
         className={cn(
           "inline-flex items-center justify-center gap-1.5 rounded-[4px] font-medium transition-colors cursor-pointer",
           mobile ? "min-h-11 px-2 text-xs" : "h-7 px-2.5 text-xs",
@@ -145,61 +182,48 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
       <button
         type="button"
         data-testid="workspace-tab-inbox"
-        aria-current={workspaceMode === "inbox" ? "page" : undefined}
+        aria-expanded={pendingDrawerOpen}
+        aria-pressed={pendingDrawerOpen}
         onMouseEnter={() => {
           void PendingInboxLazy.preload().catch(() => {});
         }}
         onFocus={() => {
           void PendingInboxLazy.preload().catch(() => {});
         }}
-        onClick={() => setWorkspaceMode("inbox")}
+        onClick={() => {
+          const nextOpen = !pendingDrawerOpen;
+          setPendingDrawerOpen(nextOpen);
+          if (nextOpen) {
+            void ensureBoardHydrated();
+          }
+        }}
         className={cn(
           "inline-flex items-center justify-center gap-1.5 rounded-[4px] font-medium transition-colors cursor-pointer",
-          mobile ? "min-h-11 px-2 text-xs" : "h-7 px-2.5 text-xs",
-          workspaceMode === "inbox"
+          mobile ? "min-h-11 min-w-11 px-2 text-xs" : "h-7 px-2.5 text-xs",
+          pendingDrawerOpen
             ? "bg-accent text-accent-foreground"
             : "text-muted-foreground hover:text-foreground"
         )}
       >
         <Inbox className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-        <span>{mobile ? "待决" : "待决收件箱"}</span>
-        {openInboxCount > 0 ? (
-          <span
-            data-testid="inbox-open-badge"
-            className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--status-approval)] px-1 font-mono text-[10px] font-semibold text-black tabular-nums"
-          >
-            {openInboxCount}
-          </span>
-        ) : null}
-      </button>
-
-      <button
-        type="button"
-        data-testid="workspace-tab-runs"
-        aria-current={workspaceMode === "runs" ? "page" : undefined}
-        onMouseEnter={() => {
-          void RunsWorkspaceLazy.preload().catch(() => {});
-        }}
-        onFocus={() => {
-          void RunsWorkspaceLazy.preload().catch(() => {});
-        }}
-        onClick={() => setWorkspaceMode("runs")}
-        className={cn(
-          "inline-flex items-center justify-center gap-1.5 rounded-[4px] font-medium transition-colors cursor-pointer",
-          mobile ? "min-h-11 px-2 text-xs" : "h-7 px-2.5 text-xs",
-          workspaceMode === "runs"
-            ? "bg-accent text-accent-foreground"
-            : "text-muted-foreground hover:text-foreground"
-        )}
-      >
-        <Terminal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-        <span>执行台</span>
+        <span>待决</span>
+        <span
+          data-testid="inbox-open-badge"
+          className={cn(
+            "inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-[10px] font-semibold tabular-nums",
+            openInboxCount > 0
+              ? "bg-[var(--status-approval)] text-black"
+              : "bg-muted text-muted-foreground"
+          )}
+        >
+          {openInboxCount}
+        </span>
       </button>
     </nav>
   );
 
   return (
-    <header className="shrink-0 border-b border-border bg-card pt-[var(--safe-top)] pl-[max(0.375rem,var(--safe-left))] pr-[max(0.375rem,var(--safe-right))] sm:pl-[max(0.75rem,var(--safe-left))] sm:pr-[max(0.75rem,var(--safe-right))]">
+    <header className="relative z-50 pointer-events-auto shrink-0 border-b border-border bg-card pt-[var(--safe-top)] pl-[max(0.375rem,var(--safe-left))] pr-[max(0.375rem,var(--safe-right))] sm:pl-[max(0.75rem,var(--safe-left))] sm:pr-[max(0.75rem,var(--safe-right))]">
       <div className="flex h-12 w-full items-center justify-between gap-1 sm:gap-2">
         <div className="flex min-w-0 items-center gap-1 sm:gap-2">
           {workspaceMode !== "inbox" ? (
@@ -270,7 +294,9 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
               type="button"
               onClick={() => {
                 setWorkspaceMode("runs");
+                setPendingDrawerOpen(false);
                 setActiveTab("control");
+                setNativeInspectorPinned(true);
               }}
               className="inline-flex items-center gap-1 rounded-[5px] border border-border bg-background/60 px-2 py-0.5 hover:text-foreground cursor-pointer"
             >
@@ -280,6 +306,7 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
               type="button"
               onClick={() => {
                 setWorkspaceMode("runs");
+                setPendingDrawerOpen(false);
                 setActiveTab("queue");
               }}
               className="inline-flex items-center gap-2 rounded-[5px] border border-border bg-background/60 px-2 py-0.5 hover:text-foreground cursor-pointer"
@@ -306,18 +333,24 @@ export const WorkbenchHeader = memo(function WorkbenchHeader({
                 variant="outline"
                 onClick={() => {
                   setWorkspaceMode("runs");
+                  setPendingDrawerOpen(false);
                   setLeftTab("native");
-                  setNativeFilterMode("unacked");
+                  setNativeFilterMode(openInteractionCount > 0 ? "unacked" : "all");
                   setCenterMode("native");
                 }}
                 data-testid="open-interactions-pill"
                 className={cn(
-                  "hidden sm:inline-flex min-h-11 min-w-11 px-2.5 md:min-h-8 md:h-8 md:px-2.5 font-mono text-[11px] tabular-nums",
+                  "hidden sm:inline-flex min-h-11 min-w-11 px-2.5 md:min-h-8 md:h-8 md:px-2.5 gap-1.5 text-[11px] tabular-nums",
                   openInteractionCount > 0 &&
                     "border-[var(--status-approval)]/60 bg-[var(--status-approval)]/12 text-[var(--status-approval)] hover:bg-[var(--status-approval)]/20"
                 )}
               >
-                互动 {openInteractionCount}
+                <span>原生活动</span>
+                {openInteractionCount > 0 ? (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--status-approval)] px-1 font-mono text-[10px] font-semibold text-black tabular-nums">
+                    {openInteractionCount}
+                  </span>
+                ) : null}
               </Button>
 
               <Button

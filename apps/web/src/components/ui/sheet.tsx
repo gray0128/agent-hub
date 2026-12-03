@@ -11,14 +11,17 @@ export interface SheetContentProps
   extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
   side?: "left" | "right";
   title?: string;
+  overlayClassName?: string;
 }
 
 export const SheetContent = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Content>,
   SheetContentProps
->(({ side = "left", title = "面板", className, children, ...props }, ref) => (
+>(({ side = "left", title = "面板", overlayClassName, className, children, ...props }, ref) => (
   <DialogPrimitive.Portal>
-    <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]" />
+    <DialogPrimitive.Overlay
+      className={cn("fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px]", overlayClassName)}
+    />
     <DialogPrimitive.Content
       ref={ref}
       aria-describedby={undefined}

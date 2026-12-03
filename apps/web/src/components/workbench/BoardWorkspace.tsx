@@ -171,6 +171,7 @@ export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspace
     token,
     authStatus,
     authScope,
+    pendingDrawerOpen,
     mobileLeftOpen,
     mobileRightOpen,
     mobileShowDetail,
@@ -186,6 +187,7 @@ export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspace
       token: s.token,
       authStatus: s.authStatus,
       authScope: s.authScope,
+      pendingDrawerOpen: s.pendingDrawerOpen,
       mobileLeftOpen: s.boardMobileLeftOpen,
       mobileRightOpen: s.boardMobileRightOpen,
       mobileShowDetail: s.boardMobileShowDetail,
@@ -384,7 +386,12 @@ export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspace
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (isDragging || shouldIgnoreGlobalShortcut(event) || shouldIgnoreActivationShortcut(event)) {
+      if (
+        pendingDrawerOpen ||
+        isDragging ||
+        shouldIgnoreGlobalShortcut(event) ||
+        shouldIgnoreActivationShortcut(event)
+      ) {
         return;
       }
 
@@ -561,6 +568,7 @@ export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspace
     onSelectTopic,
     onUpdateTopicStatus,
     onViewModeChange,
+    pendingDrawerOpen,
     primaryOpenQuestion,
     selectedTopic,
     selectedTopicId,
@@ -852,6 +860,8 @@ export function BoardWorkspace({ isDesktop, isDragging = false }: BoardWorkspace
       linkedRunsLoading={linkedRunsLoading}
       nodes={nodes}
       dispatchingRun={dispatchingRun}
+      viewMode={viewMode}
+      isDesktop={isDesktop}
       onUpdateStatus={onUpdateTopicStatus}
       onTogglePin={onToggleTopicPin}
       onOpenRunInWorkbench={onOpenRunInWorkbench}

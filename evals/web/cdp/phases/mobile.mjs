@@ -1,4 +1,4 @@
-import { assertViewportContainment } from "../client.mjs";
+import { assertViewportContainment, ensureWorkspaceMode } from "../client.mjs";
 import { apiJson, sleep } from "../helpers.mjs";
 import { ensureBaseBoard, ensureBoardQ1Answered, ensureMobileQuestion } from "../seed.mjs";
 
@@ -24,8 +24,7 @@ export async function runMobilePhase(ctx) {
   for (const [vw, vh] of [[360, 780], [390, 844]]) {
     await cdpClient.setViewport(vw, vh, true);
     await cdpClient.nextFrame();
-    await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-    await cdpClient.nextFrame();
+    await ensureWorkspaceMode(cdpClient, "board");
 
     const mobileHeaderTabs = await cdpClient.evalJS(`
       (() => {
@@ -99,8 +98,14 @@ export async function runMobilePhase(ctx) {
     await cdpClient.clickSelector('[data-testid="board-mobile-back-btn"]');
     await cdpClient.nextFrame();
 
-    await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-    await cdpClient.nextFrame();
+    await ensureWorkspaceMode(cdpClient, "inbox");
+    for (let i = 0; i < 80; i++) {
+      if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="inbox-item-board:${qMobile.id}"]'))`)) {
+        break;
+      }
+      if (i === 79) throw new Error(`Mobile ${vw}x${vh} inbox item ${qMobile.id} did not hydrate in drawer`);
+      await sleep(40);
+    }
     await cdpClient.clickSelector(`[data-testid="inbox-item-board:${qMobile.id}"]`);
     await cdpClient.nextFrame();
     await assertViewportContainment(cdpClient, `mobile-${vw}x${vh}-inbox-qa`);
@@ -149,6 +154,20 @@ export async function runMobilePhase(ctx) {
     }
     await cdpClient.clickSelector('[data-testid="inbox-mobile-back-btn"]');
     await cdpClient.nextFrame();
+    const drawerCloseSel = await cdpClient.evalJS(`
+      document.querySelector('[data-inbox-drawer="true"] button[aria-label="关闭抽屉"]')
+        ? '[data-inbox-drawer="true"] button[aria-label="关闭抽屉"]'
+        : null
+    `);
+    if (drawerCloseSel) {
+      await cdpClient.clickSelector(drawerCloseSel);
+    } else {
+      await cdpClient.pressKey("Escape");
+    }
+    for (let i = 0; i < 40; i++) {
+      if (await cdpClient.evalJS(`!window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen`)) break;
+      await sleep(30);
+    }
   }
 
   // Deep link routing check: /?workspace=inbox&source=board&id=<msgId>
@@ -158,9 +177,10 @@ export async function runMobilePhase(ctx) {
   for (let i = 0; i < 120; i++) {
     const dl = await cdpClient.evalJS(`({
       mode: window.__AHUB_EVAL__?.getState()?.workspaceMode,
+      pendingDrawerOpen: Boolean(window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen),
       detailText: document.querySelector('[data-testid="inbox-detail-pane"]')?.textContent ?? ""
     })`);
-    if (dl.mode === "inbox" && dl.detailText.includes("移动端吸底问答检查")) {
+    if (dl.pendingDrawerOpen === true && dl.mode === "runs" && dl.detailText.includes("移动端吸底问答检查")) {
       deepLinkOK = true;
       break;
     }

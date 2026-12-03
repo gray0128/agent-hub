@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { apiClient } from "@/lib/api-client";
-import { openAndEnsureRunLoaded } from "@/lib/workbench-actions";
+import { ensureBoardHydrated, openAndEnsureRunLoaded } from "@/lib/workbench-actions";
 import { type BoardViewMode, useBoardStore } from "@/stores/board-store";
 import {
   getDeliverySourceKey,
@@ -111,14 +111,22 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
 
   switch (target.kind) {
     case "inbox": {
-      wb.setWorkspaceMode("inbox");
+      if (wb.workspaceMode === "inbox") {
+        wb.setWorkspaceMode("runs");
+      }
+      wb.setPendingDrawerOpen(true);
+      void ensureBoardHydrated();
       if (target.source === "board" && target.id) {
         wb.setSelectedInboxItemKey(`board:${target.id}`);
         const currentMessages = board.messagesByTopicId;
         const foundTopicEntry = Object.entries(currentMessages).find(([, list]) =>
           list.some((m) => m.id === target.id)
         );
-        if (!foundTopicEntry && !board.boardPermissionDenied) {
+        if (
+          !foundTopicEntry &&
+          !board.boardPermissionDenied &&
+          hasAuthenticatedSession(wb.authStatus)
+        ) {
           void apiClient
             .fetchBoardTopics(token, { has_open_question: true, limit: 50 })
             .then(async (res) => {
@@ -138,6 +146,10 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
             })
             .catch(() => {});
         }
+      } else if (target.source === "run" && target.id) {
+        wb.setSelectedInboxItemKey(`run:${target.id}`);
+      } else if (target.source === "native" && target.id) {
+        wb.setSelectedInboxItemKey(`native:${target.id}`);
       }
       wb.setMobileLeftOpen(false);
       wb.setBoardMobileLeftOpen(false);
@@ -146,6 +158,8 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
 
     case "board": {
       wb.setWorkspaceMode("board");
+      wb.setPendingDrawerOpen(false);
+      void ensureBoardHydrated();
       if (target.viewMode) {
         board.setViewMode(target.viewMode);
       }
@@ -163,6 +177,7 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
 
     case "runs": {
       wb.setWorkspaceMode("runs");
+      wb.setPendingDrawerOpen(false);
       wb.setMobileLeftOpen(false);
       return;
     }
@@ -171,6 +186,7 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
       if (wb.authScope !== "admin") return;
       const native = useNativeActivityStore.getState();
       wb.setWorkspaceMode("runs");
+      wb.setPendingDrawerOpen(false);
       wb.setLeftTab("native");
       wb.setCenterMode("native");
       if (target.session) native.selectSession(target.session);
@@ -202,6 +218,7 @@ export function applyTargetUrlNavigation(targetUrl: string): void {
 
     case "run": {
       wb.setWorkspaceMode("runs");
+      wb.setPendingDrawerOpen(false);
       wb.setLeftTab("threads");
       wb.setCenterMode("controlled");
       if (target.runId) {

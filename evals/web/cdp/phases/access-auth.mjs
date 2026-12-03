@@ -1,7 +1,7 @@
 import { sleep } from "../helpers.mjs";
 import { ensureBaseBoard } from "../seed.mjs";
 
-// Phase 6: Zero-token Cloudflare Access cookie login verification in real Chromium (defaults to board)
+// Phase 6: Zero-token Cloudflare Access cookie login verification in real Chromium (defaults to runs)
 export async function runAccessAuthPhase(ctx) {
   await ensureBaseBoard(ctx);
   const { cdpClient, hubUrl, accessMaterial } = ctx;
@@ -39,8 +39,8 @@ export async function runAccessAuthPhase(ctx) {
     !cookieState ||
     cookieState.storedToken !== null ||
     cookieState.nodes.length < 2 ||
-    cookieState.workspaceMode !== "board" ||
-    cookieState.boardTopics.length < 2
+    cookieState.workspaceMode !== "runs" ||
+    cookieState.pendingDrawerOpen !== false
   ) {
     throw new Error(`Zero-token Cloudflare Access cookie flow failed: ${JSON.stringify(cookieState)}`);
   }

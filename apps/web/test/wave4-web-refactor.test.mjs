@@ -412,6 +412,7 @@ test("Wave 4: applyTargetUrlNavigation updates stores and respects admin guard f
   useBoardStore.getState().reset();
   useWorkbenchStore.setState({
     workspaceMode: "runs",
+    pendingDrawerOpen: true,
     leftTab: "threads",
     centerMode: "controlled",
     authStatus: "authenticated",
@@ -424,12 +425,21 @@ test("Wave 4: applyTargetUrlNavigation updates stores and respects admin guard f
   assert.equal(useWorkbenchStore.getState().leftTab, "threads");
   assert.equal(useWorkbenchStore.getState().centerMode, "controlled");
 
-  // Board deep link with channel + topic + view mode
+  // Board deep link with channel + topic + view mode closes inbox drawer
   applyTargetUrlNavigation("/?workspace=board&channel=ops/fleet&topic=top_42&view=list");
   assert.equal(useWorkbenchStore.getState().workspaceMode, "board");
+  assert.equal(useWorkbenchStore.getState().pendingDrawerOpen, false);
   assert.equal(useBoardStore.getState().selectedChannel, "ops/fleet");
   assert.equal(useBoardStore.getState().selectedTopicId, "top_42");
   assert.equal(useBoardStore.getState().viewMode, "list");
+
+  // Inbox deep link opens drawer while preserving runs workspace underneath
+  useWorkbenchStore.setState({ workspaceMode: "runs", pendingDrawerOpen: false });
+  useBoardStore.setState({ boardHydrated: true, boardPermissionDenied: true });
+  applyTargetUrlNavigation("/?workspace=inbox&source=board&id=msg_01Q");
+  assert.equal(useWorkbenchStore.getState().workspaceMode, "runs");
+  assert.equal(useWorkbenchStore.getState().pendingDrawerOpen, true);
+  assert.equal(useWorkbenchStore.getState().selectedInboxItemKey, "board:msg_01Q");
 
   // Admin scope CAN deep-link into native pane
   useWorkbenchStore.setState({ authScope: "admin" });
@@ -535,11 +545,12 @@ test("Wave 4: App.tsx is slim (< 300 lines), uses React.lazy code splitting, and
   const lazyViewsSrc = fs.readFileSync(path.join(srcDir, "lib/lazy-views.ts"), "utf8");
   const appLines = appSrc.split("\n").length;
   assert.ok(appLines < 300, `App.tsx should be a slim layout shell (< 300 lines), got ${appLines}`);
+  assert.match(appSrc, /import\s*\{\s*RunsWorkspace\s*\}\s*from\s*"@\/components\/workbench\/RunsWorkspace"/);
   assert.match(appSrc, /PendingInboxLazy/);
-  assert.match(appSrc, /RunsWorkspaceLazy/);
+  assert.match(appSrc, /BoardWorkspaceLazy/);
   assert.match(appSrc, /<Suspense\b/);
   assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/PendingInbox"\)/);
-  assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/RunsWorkspace"\)/);
+  assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/BoardWorkspace"\)/);
   assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/BoardKanbanView"\)/);
   assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/OnboardingKeysDialogs"\)/);
   assert.match(lazyViewsSrc, /import\("@\/components\/workbench\/BrowserNotifyDialog"\)/);

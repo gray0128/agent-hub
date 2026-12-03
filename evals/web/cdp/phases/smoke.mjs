@@ -10,16 +10,33 @@ export async function runSmokePhase(ctx) {
   const { cdpClient, hubUrl, adminToken, accessMaterial, fixtures } = ctx;
   const { doneRunRes, doneRunId, boardTop1, boardHandoff1, boardQ1, boardTop2 } = fixtures;
 
-  // 1) Main Workbench + Board core (1440x900)
+  // 1) Main Workbench: initial / lands in runs with pendingDrawerOpen=false and 0 /api/v1/board/* requests, then on-demand Board hydration
   await cdpClient.setViewport(1440, 900, false);
   const landing = await cdpClient.evalJS(`
     (() => {
       const s = window.__AHUB_EVAL__.getState();
       const badge = document.querySelector('[data-testid="inbox-open-badge"]');
       const badgeStyle = badge ? getComputedStyle(badge) : null;
+      const boardResourceReqs = performance
+        .getEntriesByType("resource")
+        .map((e) => e.name)
+        .filter((name) => {
+          try {
+            return new URL(name).pathname.startsWith("/api/v1/board/");
+          } catch {
+            return name.includes("/api/v1/board/");
+          }
+        });
+      const unsafeMarkdownLinks = document.querySelectorAll(
+        '.ahub-markdown a[href=""], .ahub-markdown a[href^="file:"]'
+      ).length;
       return {
         workspaceMode: s.workspaceMode,
+        pendingDrawerOpen: s.pendingDrawerOpen,
         streamStatus: s.streamStatus,
+        boardTopicsCount: s.boardTopics.length,
+        boardResourceReqs,
+        unsafeMarkdownLinks,
         hasBoardTab: Boolean(document.querySelector('[data-testid="workspace-tab-board"]')),
         hasInboxTab: Boolean(document.querySelector('[data-testid="workspace-tab-inbox"]')),
         hasRunsTab: Boolean(document.querySelector('[data-testid="workspace-tab-runs"]')),
@@ -29,26 +46,56 @@ export async function runSmokePhase(ctx) {
           badge &&
           (badge.classList.contains("tabular-nums") || (badgeStyle?.fontVariantNumeric ?? "").includes("tabular-nums"))
         ),
-        openBoardQuestionCount: s.openBoardQuestionCount,
-        hasProjDemo: Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')),
-        hasOpsFleet: Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'))
+        openBoardQuestionCount: s.openBoardQuestionCount
       };
     })()
   `);
   if (
-    landing.workspaceMode !== "board" ||
+    landing.workspaceMode !== "runs" ||
+    landing.pendingDrawerOpen !== false ||
     landing.streamStatus !== "connected" ||
+    landing.boardTopicsCount !== 0 ||
+    landing.boardResourceReqs.length !== 0 ||
+    landing.unsafeMarkdownLinks !== 0 ||
     !landing.hasBoardTab ||
     !landing.hasInboxTab ||
     !landing.hasRunsTab ||
-    !landing.hasBoardWorkspace ||
+    landing.hasBoardWorkspace ||
     landing.badgeText !== "1" ||
     !landing.badgeTabular ||
-    landing.openBoardQuestionCount !== 1 ||
-    !landing.hasProjDemo ||
-    !landing.hasOpsFleet
+    landing.openBoardQuestionCount !== 1
   ) {
-    throw new Error(`Smoke board landing check failed: ${JSON.stringify(landing)}`);
+    throw new Error(`Smoke initial / runs landing check failed: ${JSON.stringify(landing)}`);
+  }
+
+  await ensureWorkspaceMode(cdpClient, "board");
+  let boardHydrated = null;
+  for (let i = 0; i < 80; i++) {
+    boardHydrated = await cdpClient.evalJS(`
+      (() => {
+        const s = window.__AHUB_EVAL__.getState();
+        const ok =
+          s.workspaceMode === "board" &&
+          s.pendingDrawerOpen === false &&
+          s.boardTopics.length >= 2 &&
+          Boolean(document.querySelector('[data-testid="board-workspace"]')) &&
+          Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')) &&
+          Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'));
+        return {
+          ok,
+          workspaceMode: s.workspaceMode,
+          boardTopicsCount: s.boardTopics.length,
+          hasBoardWorkspace: Boolean(document.querySelector('[data-testid="board-workspace"]')),
+          hasProjDemo: Boolean(document.querySelector('[data-testid="board-channel-item-proj/demo"]')),
+          hasOpsFleet: Boolean(document.querySelector('[data-testid="board-channel-item-ops/fleet"]'))
+        };
+      })()
+    `);
+    if (boardHydrated.ok) break;
+    await sleep(50);
+  }
+  if (!boardHydrated?.ok) {
+    throw new Error(`Smoke on-demand Board hydration failed: ${JSON.stringify(boardHydrated)}`);
   }
 
   await cdpClient.clickSelector('[data-testid="board-channel-item-proj/demo"]');
@@ -96,8 +143,47 @@ export async function runSmokePhase(ctx) {
   }
   await assertViewportContainment(cdpClient, "smoke-desktop-1440x900-board");
 
-  // 2) Inbox core: answer board question -> badge 1 -> 0 and D1 status restored to todo
+  // Wave A0 markdown link downgrade check: render file:// and empty href links, assert 0 <a> with href="" or file:
+  await apiJson(hubUrl, adminToken, `/api/v1/board/topics/${boardTop2.id}/messages`, {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "note",
+      actor_profile: "ops-bot",
+      source_node: "macmini",
+      text_md: "降级校验：[local-doc](file:///tmp/smoke-a0.md) 与 [empty-link]()"
+    })
+  });
+  await cdpClient.clickSelector('[data-testid="board-channel-item-ops/fleet"]');
+  await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop2.id}"]`);
+  for (let i = 0; i < 80; i++) {
+    const rendered = await cdpClient.evalJS(
+      `(document.querySelector('[data-testid="board-topic-timeline"]')?.textContent ?? "").includes("local-doc")`
+    );
+    if (rendered) break;
+    if (i === 79) throw new Error("Smoke file:// markdown note did not render in boardTop2 timeline");
+    await sleep(40);
+  }
+  const mdLinkCheck = await cdpClient.evalJS(`({
+    unsafeCount: document.querySelectorAll('.ahub-markdown a[href=""], .ahub-markdown a[href^="file:"]').length,
+    codeTexts: Array.from(document.querySelectorAll('[data-testid="board-topic-timeline"] .ahub-markdown code')).map(el => el.textContent ?? "")
+  })`);
+  if (
+    mdLinkCheck.unsafeCount !== 0 ||
+    !mdLinkCheck.codeTexts.some((t) => t.includes("local-doc")) ||
+    !mdLinkCheck.codeTexts.some((t) => t.includes("empty-link"))
+  ) {
+    throw new Error(`Smoke Wave A0 markdown link downgrade check failed: ${JSON.stringify(mdLinkCheck)}`);
+  }
+
+  // 2) Inbox core: open drawer -> hydrate board question -> answer -> badge 1 -> 0 and D1 status restored to todo
   await ensureWorkspaceMode(cdpClient, "inbox");
+  for (let i = 0; i < 80; i++) {
+    if (await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="inbox-item-board:${boardQ1.id}"]'))`)) {
+      break;
+    }
+    if (i === 79) throw new Error(`Smoke inbox-item-board:${boardQ1.id} did not hydrate in drawer`);
+    await sleep(40);
+  }
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${boardQ1.id}"]`);
   await cdpClient.clickSelector('[data-testid="inbox-question-option-0"]');
   for (let i = 0; i < 90; i++) {
@@ -165,14 +251,26 @@ export async function runSmokePhase(ctx) {
     throw new Error(`Smoke expected CLS <= 0.001 in Runs core, got ${runsCls}`);
   }
 
-  // Verify Fleet nodes tab & theme toggle cleanly
+  // Verify Fleet nodes tab (defaults collapsed) & theme toggle cleanly
   await cdpClient.clickSelector('[data-testid="fleet-tab-nodes"]');
-  const nodesTabOk = await cdpClient.evalJS(`({
+  await cdpClient.nextFrame();
+  const nodesTabInitial = await cdpClient.evalJS(`({
+    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
     hasMac: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbp: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
   })`);
-  if (!nodesTabOk.hasMac || !nodesTabOk.hasMbp) {
-    throw new Error(`Smoke Fleet nodes tab check failed: ${JSON.stringify(nodesTabOk)}`);
+  if (nodesTabInitial.macExpanded !== "false" || nodesTabInitial.hasMac || nodesTabInitial.hasMbp) {
+    throw new Error(`Smoke Fleet nodes tab expected initially collapsed workspaces: ${JSON.stringify(nodesTabInitial)}`);
+  }
+  await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
+  await cdpClient.nextFrame();
+  const nodesTabOk = await cdpClient.evalJS(`({
+    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
+    hasMac: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
+    hasMbp: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
+  })`);
+  if (nodesTabOk.macExpanded !== "true" || !nodesTabOk.hasMac || !nodesTabOk.hasMbp) {
+    throw new Error(`Smoke Fleet nodes tab expand check failed: ${JSON.stringify(nodesTabOk)}`);
   }
   await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
   await cdpClient.clickSelector('[data-testid="theme-toggle-btn"]');
@@ -284,6 +382,13 @@ export async function runSmokePhase(ctx) {
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.evalJS(`localStorage.removeItem("ahub-token")`);
   await cdpClient.send("Network.enable");
+  const accessBoardReqs = [];
+  cdpClient.onEvent("Network.requestWillBeSent", (params) => {
+    const reqUrl = params?.request?.url ?? "";
+    if (reqUrl.startsWith(`${hubUrl}/api/v1/board/`)) {
+      accessBoardReqs.push(reqUrl);
+    }
+  });
   const cookieRes = await cdpClient.send("Network.setCookie", {
     name: "CF_Authorization",
     value: accessMaterial.accessJwt,
@@ -313,9 +418,12 @@ export async function runSmokePhase(ctx) {
     !cookieState ||
     cookieState.storedToken !== null ||
     cookieState.nodes.length < 2 ||
-    cookieState.workspaceMode !== "board" ||
-    cookieState.boardTopics.length < 2
+    cookieState.workspaceMode !== "runs" ||
+    cookieState.pendingDrawerOpen !== false ||
+    accessBoardReqs.length !== 0
   ) {
-    throw new Error(`Smoke zero-token CF Access cookie flow failed: ${JSON.stringify(cookieState)}`);
+    throw new Error(
+      `Smoke zero-token CF Access cookie flow failed: state=${JSON.stringify(cookieState)} accessBoardReqs=${JSON.stringify(accessBoardReqs)}`
+    );
   }
 }

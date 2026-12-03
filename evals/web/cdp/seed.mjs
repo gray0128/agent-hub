@@ -307,7 +307,7 @@ export async function ensureS3OkRun(ctx) {
   return s3OkRun;
 }
 
-export async function openAdminSession(ctx, { minThreads = 2, minBoardTopics = 2 } = {}) {
+export async function openAdminSession(ctx, { minThreads = 2 } = {}) {
   const { cdpClient, hubUrl, adminToken } = ctx;
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/?token=${adminToken}` });
@@ -319,11 +319,11 @@ export async function openAdminSession(ctx, { minThreads = 2, minBoardTopics = 2
         const s = window.__AHUB_EVAL__?.getState();
         if (
           !s ||
+          s.authStatus !== "authenticated" ||
           s.nodes.length < 2 ||
           s.threads.length < ${minThreads} ||
           s.streamStatus !== "connected" ||
-          !Array.isArray(s.boardTopics) ||
-          s.boardTopics.length < ${minBoardTopics}
+          typeof s.pendingDrawerOpen !== "boolean"
         ) {
           return null;
         }

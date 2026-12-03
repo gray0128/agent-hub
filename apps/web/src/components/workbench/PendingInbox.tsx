@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -80,11 +80,16 @@ export type UnifiedInboxItem =
       event: NativeEventView;
     };
 
-export interface PendingInboxProps {
-  isDesktop: boolean;
+export interface PendingInboxHandle {
+  handleEscape: () => boolean;
 }
 
-export function PendingInbox({ isDesktop }: PendingInboxProps) {
+export interface PendingInboxProps {
+  isDesktop: boolean;
+  handleRef?: Ref<PendingInboxHandle>;
+}
+
+export function PendingInbox({ isDesktop, handleRef }: PendingInboxProps) {
   const { topics, messagesByTopicId } = useBoardStore(
     useShallow((s) => ({
       topics: s.topics,
@@ -229,6 +234,7 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
     const exists = filteredItems.some((i) => i.key === selectedItemKey);
     if (exists) {
       seenSelectedKeyRef.current = selectedItemKey;
+      setDesktopDetailDismissed(false);
       if (!isDesktop) {
         setMobileShowDetail(true);
       }
@@ -267,6 +273,26 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
       });
     }
   }
+
+  const handleEscape = useCallback((): boolean => {
+    if (stagedOptionIdx !== null) {
+      setStagedOptionIdx(null);
+      return true;
+    }
+    if (!isDesktop && mobileShowDetail) {
+      setMobileShowDetail(false);
+      onSelectItemKey(null);
+      return true;
+    }
+    if (isDesktop && selectedItem !== null) {
+      setDesktopDetailDismissed(true);
+      onSelectItemKey(null);
+      return true;
+    }
+    return false;
+  }, [isDesktop, mobileShowDetail, onSelectItemKey, selectedItem, stagedOptionIdx]);
+
+  useImperativeHandle(handleRef, () => ({ handleEscape }), [handleEscape]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -399,19 +425,8 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
       }
 
       if (key === "Escape") {
-        event.preventDefault();
-        if (stagedOptionIdx !== null) {
-          setStagedOptionIdx(null);
-          return;
-        }
-        if (!isDesktop && mobileShowDetail) {
-          setMobileShowDetail(false);
-          onSelectItemKey(null);
-          return;
-        }
-        if (isDesktop && selectedItem !== null) {
-          setDesktopDetailDismissed(true);
-          onSelectItemKey(null);
+        if (handleEscape()) {
+          event.preventDefault();
         }
       }
     }
@@ -421,6 +436,7 @@ export function PendingInbox({ isDesktop }: PendingInboxProps) {
   }, [
     answerDraftByMsgId,
     filteredItems,
+    handleEscape,
     isAdmin,
     isDesktop,
     mobileFocusedKey,

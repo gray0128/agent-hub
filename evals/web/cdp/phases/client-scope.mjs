@@ -1,4 +1,4 @@
-import { clickDomMatch } from "../client.mjs";
+import { clickDomMatch, ensureWorkspaceMode } from "../client.mjs";
 import {
   S3_RESULT_SCHEMA,
   apiJson,
@@ -78,9 +78,37 @@ export async function runClientScopePhase(ctx) {
   });
   const clientS3Run = await ctx.waitForRunDone(clientS3RunRes.run.id, "Phase 5 clientBoardKey Slice 3 run");
 
-  // Test A: clientBoardKey with allowed_board_prefixes: ["proj/demo"]
+  // Test A: clientBoardKey with allowed_board_prefixes: ["proj/demo"] — starts in runs (0 403s), then switches to board
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/?token=${clientBoardKey.token}` });
+  let clientRunsInitial = null;
+  for (let i = 0; i < 120; i++) {
+    clientRunsInitial = await cdpClient.evalJS(`
+      (() => {
+        const s = window.__AHUB_EVAL__?.getState();
+        if (
+          !s ||
+          s.authStatus !== "authenticated" ||
+          s.authScope !== "client" ||
+          s.workspaceMode !== "runs" ||
+          s.pendingDrawerOpen !== false ||
+          s.nodes.length < 1 ||
+          s.streamStatus !== "disconnected"
+        ) {
+          return null;
+        }
+        return s;
+      })()
+    `);
+    if (clientRunsInitial) break;
+    await sleep(67);
+  }
+  if (!clientRunsInitial || forbiddenResponses.length > 0) {
+    const latest = clientRunsInitial ?? (await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState() ?? null`));
+    throw new Error(`clientBoardKey initial runs landing invalid or emitted 403: state=${JSON.stringify(latest)} forbidden=${JSON.stringify(forbiddenResponses)}`);
+  }
+
+  await ensureWorkspaceMode(cdpClient, "board");
   let clientBoardState = null;
   for (let i = 0; i < 120; i++) {
     clientBoardState = await cdpClient.evalJS(`
@@ -88,10 +116,10 @@ export async function runClientScopePhase(ctx) {
         const s = window.__AHUB_EVAL__?.getState();
         if (
           !s ||
-          s.authStatus !== "authenticated" ||
-          s.authScope !== "client" ||
           s.workspaceMode !== "board" ||
+          s.pendingDrawerOpen !== false ||
           s.boardTopics.length < 1 ||
+          !s.selectedBoardTopicId ||
           s.streamStatus !== "connected"
         ) {
           return null;
@@ -110,7 +138,7 @@ export async function runClientScopePhase(ctx) {
     clientBoardState.streamStatus !== "connected"
   ) {
     const latest = clientBoardState ?? (await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState() ?? null`));
-    throw new Error(`clientBoardKey login state invalid: ${JSON.stringify(latest)}`);
+    throw new Error(`clientBoardKey board switch state invalid: ${JSON.stringify(latest)}`);
   }
   if (
     !clientBoardState.boardTopics.some((t) => t.channel === "proj/demo") ||
@@ -201,13 +229,18 @@ export async function runClientScopePhase(ctx) {
     await sleep(50);
   }
 
-  await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-  await cdpClient.nextFrame();
-  const clientInboxListCheck = await cdpClient.evalJS(`({
-    hasBoardQ: Boolean(document.querySelector('[data-testid="inbox-item-board:${qMobile.id}"]')),
-    nativeItemsCount: document.querySelectorAll('[data-testid^="inbox-item-native:"]').length
-  })`);
-  if (!clientInboxListCheck.hasBoardQ || clientInboxListCheck.nativeItemsCount !== 0) {
+  await ensureWorkspaceMode(cdpClient, "inbox");
+  let clientInboxListCheck = null;
+  for (let i = 0; i < 80; i++) {
+    clientInboxListCheck = await cdpClient.evalJS(`({
+      pendingDrawerOpen: Boolean(window.__AHUB_EVAL__.getState().pendingDrawerOpen),
+      hasBoardQ: Boolean(document.querySelector('[data-testid="inbox-item-board:${qMobile.id}"]')),
+      nativeItemsCount: document.querySelectorAll('[data-testid^="inbox-item-native:"]').length
+    })`);
+    if (clientInboxListCheck.pendingDrawerOpen && clientInboxListCheck.hasBoardQ) break;
+    await sleep(40);
+  }
+  if (!clientInboxListCheck?.pendingDrawerOpen || !clientInboxListCheck.hasBoardQ || clientInboxListCheck.nativeItemsCount !== 0) {
     throw new Error(`clientBoardKey inbox check failed: ${JSON.stringify(clientInboxListCheck)}`);
   }
   await cdpClient.clickSelector(`[data-testid="inbox-item-board:${qMobile.id}"]`);
@@ -231,15 +264,15 @@ export async function runClientScopePhase(ctx) {
   await cdpClient.pressKey("Enter");
   await cdpClient.nextFrame();
 
-  await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
+  await ensureWorkspaceMode(cdpClient, "runs");
   let runsState = null;
   for (let i = 0; i < 60; i++) {
     runsState = await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState() ?? null`);
-    if (runsState && runsState.workspaceMode === "runs" && runsState.streamStatus === "disconnected") break;
+    if (runsState && runsState.workspaceMode === "runs" && !runsState.pendingDrawerOpen && runsState.streamStatus === "disconnected") break;
     await sleep(40);
   }
-  if (!runsState || runsState.workspaceMode !== "runs" || runsState.streamStatus !== "disconnected") {
-    throw new Error(`Expected clientBoardKey runs workspace to disconnect topic stream, got ${JSON.stringify(runsState)}`);
+  if (!runsState || runsState.workspaceMode !== "runs" || runsState.pendingDrawerOpen || runsState.streamStatus !== "disconnected") {
+    throw new Error(`Expected clientBoardKey runs workspace to close drawer and disconnect topic stream, got ${JSON.stringify(runsState)}`);
   }
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
   await cdpClient.nextFrame();
@@ -348,19 +381,47 @@ export async function runClientScopePhase(ctx) {
     await sleep(50);
   }
 
-  // Test B: clientScopeKey with default allowed_board_prefixes: []
+  // Test B: clientScopeKey with default allowed_board_prefixes: [] — starts in runs (0 403s), then switches to board
   const clientScopeKey = await apiJson(hubUrl, adminToken, "/api/v1/keys", {
     method: "POST",
     body: JSON.stringify({ name: "cdp-client-scope", scope: "client", allowed_nodes: [] })
   });
   await cdpClient.setViewport(1440, 900, false);
   await cdpClient.send("Page.navigate", { url: `${hubUrl}/?token=${clientScopeKey.token}` });
+  let clientInitialRuns = null;
+  for (let i = 0; i < 120; i++) {
+    clientInitialRuns = await cdpClient.evalJS(`
+      (() => {
+        const s = window.__AHUB_EVAL__?.getState();
+        if (
+          !s ||
+          s.authStatus !== "authenticated" ||
+          s.authScope !== "client" ||
+          s.workspaceMode !== "runs" ||
+          s.pendingDrawerOpen !== false ||
+          s.nodes.length < 2 ||
+          s.streamStatus !== "disconnected"
+        ) {
+          return null;
+        }
+        return s;
+      })()
+    `);
+    if (clientInitialRuns) break;
+    await sleep(67);
+  }
+  if (!clientInitialRuns || forbiddenResponses.length > 0) {
+    const latest = clientInitialRuns ?? (await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState() ?? null`));
+    throw new Error(`Client-scoped token initial runs landing failed or emitted 403: state=${JSON.stringify(latest)} forbidden=${JSON.stringify(forbiddenResponses)}`);
+  }
+
+  await ensureWorkspaceMode(cdpClient, "board");
   let clientState = null;
   for (let i = 0; i < 120; i++) {
     clientState = await cdpClient.evalJS(`
       (() => {
         const s = window.__AHUB_EVAL__?.getState();
-        if (!s || s.authStatus !== "authenticated" || s.authScope !== "client" || s.nodes.length < 2 || !s.boardPermissionDenied) return null;
+        if (!s || s.workspaceMode !== "board" || !s.boardPermissionDenied) return null;
         return s;
       })()
     `);
@@ -369,13 +430,13 @@ export async function runClientScopePhase(ctx) {
   }
   if (!clientState || clientState.boardPermissionDenied !== true || clientState.streamStatus !== "disconnected") {
     const latest = clientState ?? (await cdpClient.evalJS(`window.__AHUB_EVAL__?.getState() ?? null`));
-    throw new Error(`Client-scoped token login did not hydrate cleanly with boardPermissionDenied & disconnected global stream: ${JSON.stringify(latest)}`);
+    throw new Error(`Client-scoped token board switch did not hydrate cleanly with boardPermissionDenied & disconnected stream: ${JSON.stringify(latest)}`);
   }
   const emptyPrefixText = await cdpClient.evalJS(`document.querySelector('[data-testid="board-workspace"]')?.textContent ?? ""`);
   if (!emptyPrefixText.includes("当前凭证尚未分配协同板频道前缀权限")) {
     throw new Error(`Expected empty-prefix board guidance for clientScopeKey, got: ${emptyPrefixText.slice(0, 200)}`);
   }
-  await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
+  await ensureWorkspaceMode(cdpClient, "runs");
   await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
   await cdpClient.nextFrame();

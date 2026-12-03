@@ -6,11 +6,13 @@ import {
   ChevronDown,
   ChevronUp,
   Info,
+  PanelRight,
   Terminal
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { isDesktopViewport } from "@/hooks/useIsDesktop";
 import { buildNativeResumeCommand, cn, formatBytes, formatTimestamp } from "@/lib/utils";
 import {
   ackNativeEvent,
@@ -106,7 +108,15 @@ export function NativeActivityPane() {
       onSelectEvent: s.selectEvent
     }))
   );
-  const acknowledgingIds = useWorkbenchStore((s) => s.acknowledgingIds);
+  const { acknowledgingIds, nativeInspectorPinned, setNativeInspectorPinned, setMobileRightOpen } =
+    useWorkbenchStore(
+      useShallow((s) => ({
+        acknowledgingIds: s.acknowledgingIds,
+        nativeInspectorPinned: s.nativeInspectorPinned,
+        setNativeInspectorPinned: s.setNativeInspectorPinned,
+        setMobileRightOpen: s.setMobileRightOpen
+      }))
+    );
 
   const events = useMemo(() => {
     if (nativeViewMode === "timeline") {
@@ -240,10 +250,50 @@ export function NativeActivityPane() {
                 <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                 携带摘要新建受控任务
               </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={nativeInspectorPinned ? "secondary" : "outline"}
+                aria-pressed={nativeInspectorPinned}
+                data-testid="toggle-native-inspector"
+                onClick={() => {
+                  if (isDesktopViewport()) {
+                    setNativeInspectorPinned(!nativeInspectorPinned);
+                  } else {
+                    setNativeInspectorPinned(true);
+                    setMobileRightOpen(true);
+                  }
+                }}
+                className="min-h-11 md:min-h-0 md:h-7 px-2.5 text-[11px]"
+              >
+                <PanelRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                {nativeInspectorPinned ? "收起检视" : "展开检视"}
+              </Button>
             </div>
           </>
         ) : (
-          <div className="text-xs text-muted-foreground">原生活动详情（只读时间线）</div>
+          <div className="flex w-full items-center justify-between gap-2">
+            <div className="text-xs text-muted-foreground">原生活动详情（只读时间线）</div>
+            <Button
+              type="button"
+              size="sm"
+              variant={nativeInspectorPinned ? "secondary" : "outline"}
+              aria-pressed={nativeInspectorPinned}
+              data-testid="toggle-native-inspector"
+              onClick={() => {
+                if (isDesktopViewport()) {
+                  setNativeInspectorPinned(!nativeInspectorPinned);
+                } else {
+                  setNativeInspectorPinned(true);
+                  setMobileRightOpen(true);
+                }
+              }}
+              className="min-h-11 md:min-h-0 md:h-7 px-2.5 text-[11px]"
+            >
+              <PanelRight className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              {nativeInspectorPinned ? "收起检视" : "展开检视"}
+            </Button>
+          </div>
         )}
       </div>
 

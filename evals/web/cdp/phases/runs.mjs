@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { CDPClient, assertViewportContainment } from "../client.mjs";
+import { CDPClient, assertViewportContainment, ensureWorkspaceMode } from "../client.mjs";
 import { apiJson, sleep } from "../helpers.mjs";
 import { ensureBaseThreads } from "../seed.mjs";
 
@@ -25,12 +25,7 @@ export async function runRunsPhase(ctx) {
   const { doneRunRes, doneRunId, thread2Res, hydrationThreadId, h1Done, h2Done, h3Done, h4Done } = fixtures;
 
   await cdpClient.setViewport(1440, 900, false);
-  await cdpClient.clickSelector('[data-testid="workspace-tab-runs"]');
-  for (let i = 0; i < 60; i++) {
-    if ((await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().workspaceMode`)) === "runs") break;
-    if (i === 59) throw new Error("Failed to switch workspaceMode to runs");
-    await sleep(40);
-  }
+  await ensureWorkspaceMode(cdpClient, "runs");
 
   // Verify 4-turn regression thread: multi-turn >16KB full hydration without self-cancellation, long-output fold/expand, and >128KB explicit truncation
   const currentSelectedThreadId = await cdpClient.evalJS(`window.__AHUB_EVAL__.getState().selectedThreadId`);
@@ -732,60 +727,96 @@ export async function runRunsPhase(ctx) {
     hasMacRow: Boolean(document.querySelector('[data-testid="node-row-macmini"]')),
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]')),
-    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded")
+    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
+    mbpExpanded: document.querySelector('[data-testid="toggle-ws-mbp"]')?.getAttribute("aria-expanded"),
+    toggleAllText: document.querySelector('[data-testid="toggle-all-node-ws"]')?.textContent?.trim() ?? ""
   })`);
   if (
     !nodesTabOpen.nodesActive ||
     !nodesTabOpen.hasMacRow ||
-    !nodesTabOpen.hasMacAlpha ||
-    !nodesTabOpen.hasMbpWeb ||
-    nodesTabOpen.macExpanded !== "true"
+    nodesTabOpen.hasMacAlpha ||
+    nodesTabOpen.hasMbpWeb ||
+    nodesTabOpen.macExpanded !== "false" ||
+    nodesTabOpen.mbpExpanded !== "false" ||
+    !nodesTabOpen.toggleAllText.includes("全部展开")
   ) {
-    throw new Error(`Nodes tab failed to display expanded per-node workspaces: ${JSON.stringify(nodesTabOpen)}`);
+    throw new Error(`Nodes tab expected initially collapsed workspaces: ${JSON.stringify(nodesTabOpen)}`);
   }
 
-  // Collapse macmini workspaces independently while keeping mbp expanded
+  // Expand macmini workspaces independently while keeping mbp collapsed
   await cdpClient.clickSelector('[data-testid="toggle-ws-macmini"]');
   await cdpClient.nextFrame();
-  const macCollapsedState = await cdpClient.evalJS(`({
+  const macExpandedState = await cdpClient.evalJS(`({
     macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
+    mbpExpanded: document.querySelector('[data-testid="toggle-ws-mbp"]')?.getAttribute("aria-expanded"),
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
     hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
   })`);
-  if (macCollapsedState.macExpanded !== "false" || macCollapsedState.hasMacAlpha || !macCollapsedState.hasMbpWeb) {
-    throw new Error(`Per-node workspace collapse check failed: ${JSON.stringify(macCollapsedState)}`);
+  if (
+    macExpandedState.macExpanded !== "true" ||
+    macExpandedState.mbpExpanded !== "false" ||
+    !macExpandedState.hasMacAlpha ||
+    macExpandedState.hasMbpWeb
+  ) {
+    throw new Error(`Per-node workspace expand check failed: ${JSON.stringify(macExpandedState)}`);
   }
 
-  // Expand macmini again individually
+  // Collapse macmini again so both nodes return to collapsed before global toggle check
   await cdpClient.clickSelector('[data-testid="toggle-ws-macmini"]');
   await cdpClient.nextFrame();
-  const macReexpandedState = await cdpClient.evalJS(`({
+  const macRecollapsedState = await cdpClient.evalJS(`({
     macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
-    hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]'))
+    hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
+    toggleAllText: document.querySelector('[data-testid="toggle-all-node-ws"]')?.textContent?.trim() ?? ""
   })`);
-  if (macReexpandedState.macExpanded !== "true" || !macReexpandedState.hasMacAlpha) {
-    throw new Error(`Per-node workspace re-expand check failed: ${JSON.stringify(macReexpandedState)}`);
+  if (
+    macRecollapsedState.macExpanded !== "false" ||
+    macRecollapsedState.hasMacAlpha ||
+    !macRecollapsedState.toggleAllText.includes("全部展开")
+  ) {
+    throw new Error(`Per-node workspace re-collapse check failed: ${JSON.stringify(macRecollapsedState)}`);
   }
 
-  // Collapse all then expand all via global toggle
+  // 1st click on toggle-all-node-ws expands all, 2nd click collapses all
+  await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
+  await cdpClient.nextFrame();
+  const allExpanded = await cdpClient.evalJS(`({
+    hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
+    hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]')),
+    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
+    mbpExpanded: document.querySelector('[data-testid="toggle-ws-mbp"]')?.getAttribute("aria-expanded"),
+    toggleAllText: document.querySelector('[data-testid="toggle-all-node-ws"]')?.textContent?.trim() ?? ""
+  })`);
+  if (
+    !allExpanded.hasMacAlpha ||
+    !allExpanded.hasMbpWeb ||
+    allExpanded.macExpanded !== "true" ||
+    allExpanded.mbpExpanded !== "true" ||
+    !allExpanded.toggleAllText.includes("全部收起")
+  ) {
+    throw new Error(`Expected 1st toggle-all-node-ws click to expand all workspaces, got ${JSON.stringify(allExpanded)}`);
+  }
   await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
   await cdpClient.nextFrame();
   const allCollapsed = await cdpClient.evalJS(`({
     hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
-    hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
+    hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]')),
+    macExpanded: document.querySelector('[data-testid="toggle-ws-macmini"]')?.getAttribute("aria-expanded"),
+    mbpExpanded: document.querySelector('[data-testid="toggle-ws-mbp"]')?.getAttribute("aria-expanded"),
+    toggleAllText: document.querySelector('[data-testid="toggle-all-node-ws"]')?.textContent?.trim() ?? ""
   })`);
-  if (allCollapsed.hasMacAlpha || allCollapsed.hasMbpWeb) {
-    throw new Error(`Expected toggle-all-node-ws to collapse all workspaces, got ${JSON.stringify(allCollapsed)}`);
+  if (
+    allCollapsed.hasMacAlpha ||
+    allCollapsed.hasMbpWeb ||
+    allCollapsed.macExpanded !== "false" ||
+    allCollapsed.mbpExpanded !== "false" ||
+    !allCollapsed.toggleAllText.includes("全部展开")
+  ) {
+    throw new Error(`Expected 2nd toggle-all-node-ws click to collapse all workspaces, got ${JSON.stringify(allCollapsed)}`);
   }
-  await cdpClient.clickSelector('[data-testid="toggle-all-node-ws"]');
+  // Re-expand mbp so workspace-chip-mbp-repo-web can be clicked below
+  await cdpClient.clickSelector('[data-testid="toggle-ws-mbp"]');
   await cdpClient.nextFrame();
-  const allReexpanded = await cdpClient.evalJS(`({
-    hasMacAlpha: Boolean(document.querySelector('[data-testid="workspace-chip-macmini-repo-alpha"]')),
-    hasMbpWeb: Boolean(document.querySelector('[data-testid="workspace-chip-mbp-repo-web"]'))
-  })`);
-  if (!allReexpanded.hasMacAlpha || !allReexpanded.hasMbpWeb) {
-    throw new Error(`Expected toggle-all-node-ws to re-expand all workspaces, got ${JSON.stringify(allReexpanded)}`);
-  }
 
   // Clicking a workspace chip selects node+workdir in new mode
   await cdpClient.clickSelector('[data-testid="workspace-chip-mbp-repo-web"]');
@@ -1260,15 +1291,38 @@ export async function runRunsPhase(ctx) {
   await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_4"]');
   await cdpClient.nextFrame();
-  await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(5)');
+  const nativeInspectorCollapsed = await cdpClient.evalJS(`(() => {
+    const holder = document.querySelector('[data-inspector-collapsed]');
+    const insp = document.querySelector('[data-testid="inspector-pane"]');
+    return {
+      attr: holder?.getAttribute("data-inspector-collapsed") ?? null,
+      width: insp ? insp.getBoundingClientRect().width : 0
+    };
+  })()`);
+  if (nativeInspectorCollapsed.attr !== "true" && !(nativeInspectorCollapsed.width < 5)) {
+    throw new Error(
+      `Expected desktop InspectorPane auto-collapsed while browsing native without pinning: ${JSON.stringify(nativeInspectorCollapsed)}`
+    );
+  }
+  await cdpClient.clickSelector(`[data-testid="open-native-deliveries-${e4Id}"]`);
   for (let i = 0; i < 75; i++) {
     const dlvDom = await cdpClient.evalJS(`({
+      collapsedAttr: document.querySelector('[data-inspector-collapsed]')?.getAttribute("data-inspector-collapsed") ?? null,
+      inspectorWidth: document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect().width ?? 0,
       status: document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.getAttribute("data-delivery-status"),
       text: document.querySelector('[data-testid="delivery-row-${failedDelivery.id}"]')?.textContent ?? "",
       hasRedeliver: Boolean(document.querySelector('[data-testid="redeliver-btn-${failedDelivery.id}"]'))
     })`);
-    if (dlvDom.status === "failed" && dlvDom.text.includes("403") && dlvDom.hasRedeliver) break;
-    if (i === 74) throw new Error(`InspectorPane Tab 5 did not render failed 403 delivery: ${JSON.stringify(dlvDom)}`);
+    if (
+      dlvDom.collapsedAttr !== "true" &&
+      dlvDom.inspectorWidth >= 150 &&
+      dlvDom.status === "failed" &&
+      dlvDom.text.includes("403") &&
+      dlvDom.hasRedeliver
+    ) {
+      break;
+    }
+    if (i === 74) throw new Error(`InspectorPane Tab 5 did not expand and render failed 403 delivery: ${JSON.stringify(dlvDom)}`);
     await sleep(50);
   }
   await sleep(1000);
@@ -1313,7 +1367,26 @@ export async function runRunsPhase(ctx) {
     })
   });
 
-  // Verify Inspector Tab 4 exposes only the routes shortcut (no retired node default notify toggles)
+  // Verify toggle-native-inspector collapses/expands desktop InspectorPane and Tab 4 exposes only the routes shortcut
+  await cdpClient.clickSelector('[data-testid="toggle-native-inspector"]');
+  await cdpClient.nextFrame();
+  const collapsedByToggle = await cdpClient.evalJS(`({
+    attr: document.querySelector('[data-inspector-collapsed]')?.getAttribute("data-inspector-collapsed") ?? null,
+    width: document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect().width ?? 0
+  })`);
+  if (collapsedByToggle.attr !== "true" && !(collapsedByToggle.width < 5)) {
+    throw new Error(`Expected toggle-native-inspector to collapse right panel: ${JSON.stringify(collapsedByToggle)}`);
+  }
+  await cdpClient.clickSelector('[data-testid="toggle-native-inspector"]');
+  for (let i = 0; i < 40; i++) {
+    const expanded = await cdpClient.evalJS(`({
+      attr: document.querySelector('[data-inspector-collapsed]')?.getAttribute("data-inspector-collapsed") ?? null,
+      width: document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect().width ?? 0
+    })`);
+    if (expanded.attr !== "true" && expanded.width >= 150) break;
+    if (i === 39) throw new Error(`Expected toggle-native-inspector to expand right panel: ${JSON.stringify(expanded)}`);
+    await sleep(30);
+  }
   await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(4)');
   for (let i = 0; i < 75; i++) {
     const tab4State = await cdpClient.evalJS(`({
@@ -1753,7 +1826,9 @@ export async function runRunsPhase(ctx) {
     );
   }
 
-  // Verify Inspector Tab 5 renders bark (sent / HTTP 200 / 规则路由) & discord (sent / HTTP 204 / 规则路由)
+  // Verify native auto-collapse on fresh switch to fleet-tab-native and Inspector Tab 5 via open-native-deliveries (bark/discord)
+  await cdpClient.clickSelector('[data-testid="fleet-tab-threads"]');
+  await cdpClient.nextFrame();
   await cdpClient.clickSelector('[data-testid="fleet-tab-native"]');
   await cdpClient.nextFrame();
   for (let i = 0; i < 75; i++) {
@@ -1769,7 +1844,14 @@ export async function runRunsPhase(ctx) {
   }
   await cdpClient.clickSelector('[data-testid="native-session-item-macmini:claude:sess_cdp_route_alpha"]');
   await cdpClient.nextFrame();
-  await cdpClient.clickSelector('[data-testid="inspector-pane"] [role="tab"]:nth-of-type(5)');
+  const routeNativeCollapsed = await cdpClient.evalJS(`({
+    attr: document.querySelector('[data-inspector-collapsed]')?.getAttribute("data-inspector-collapsed") ?? null,
+    width: document.querySelector('[data-testid="inspector-pane"]')?.getBoundingClientRect().width ?? 0
+  })`);
+  if (routeNativeCollapsed.attr !== "true" && !(routeNativeCollapsed.width < 5)) {
+    throw new Error(`Expected InspectorPane auto-collapsed on sess_cdp_route_alpha before pinning: ${JSON.stringify(routeNativeCollapsed)}`);
+  }
+  await cdpClient.clickSelector(`[data-testid="open-native-deliveries-${eAlphaId}"]`);
   for (let i = 0; i < 90; i++) {
     const extDlvDom = await cdpClient.evalJS(`({
       barkStatus: document.querySelector('[data-testid="delivery-row-${alphaBarkDlv.id}"]')?.getAttribute("data-delivery-status"),

@@ -1,4 +1,4 @@
-import { assertViewportContainment } from "../client.mjs";
+import { assertViewportContainment, ensureWorkspaceMode } from "../client.mjs";
 import { apiJson, sleep } from "../helpers.mjs";
 import { ensureBaseBoard, ensureMobileQuestion } from "../seed.mjs";
 
@@ -106,7 +106,7 @@ export async function runKanbanPhase(ctx) {
   const kbBoardQ2 = kbBoardQ2Res.message;
 
   await cdpClient.setViewport(1440, 900, false);
-  await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
+  await ensureWorkspaceMode(cdpClient, "board");
   for (let i = 0; i < 90; i++) {
     const hydrated1b = await cdpClient.evalJS(`
       (() => {
@@ -799,9 +799,18 @@ export async function runKanbanPhase(ctx) {
     await sleep(50);
   }
 
-  // Inbox J / K / 1-4 / Enter / Esc keyboard flow
-  await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-  await cdpClient.nextFrame();
+  // Inbox J / K / 1-4 / Enter / Esc keyboard flow inside PendingInbox drawer
+  await ensureWorkspaceMode(cdpClient, "inbox");
+  for (let i = 0; i < 80; i++) {
+    const ready = await cdpClient.evalJS(`
+      Boolean(window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen) &&
+      Boolean(document.querySelector('[data-testid="pending-inbox"]')) &&
+      Boolean(document.querySelector('[data-testid="inbox-item-board:${kbInboxQ1.id}"]'))
+    `);
+    if (ready) break;
+    if (i === 79) throw new Error(`Slice 1b Inbox drawer failed to hydrate inbox-item-board:${kbInboxQ1.id}`);
+    await sleep(40);
+  }
 
   // Regression: focusing inbox-filter-board + Enter switches filter natively without hijacking/resolving items
   const focusedInboxFilter = await cdpClient.evalJS(`(() => {
@@ -894,11 +903,21 @@ export async function runKanbanPhase(ctx) {
     if (i === 74) throw new Error(`Slice 1b Inbox Enter failed to submit staged answer for ${kbInboxQ1.id}`);
     await sleep(50);
   }
-  // Esc in Inbox detail returns cleanly to list view (clears active detail)
+  // 2nd Esc in Inbox detail clears desktop detail view WITHOUT closing the drawer
   await cdpClient.pressKey("Escape");
   await cdpClient.nextFrame();
-  const inboxAfterEsc = await cdpClient.evalJS(`Boolean(document.querySelector('[data-testid="inbox-question-option-0"]'))`);
-  if (inboxAfterEsc) {
-    throw new Error("Slice 1b Inbox Esc did not dismiss detail view on desktop");
+  const inboxAfterEsc = await cdpClient.evalJS(`({
+    hasOption: Boolean(document.querySelector('[data-testid="inbox-question-option-0"]')),
+    pendingDrawerOpen: Boolean(window.__AHUB_EVAL__.getState().pendingDrawerOpen),
+    hasPane: Boolean(document.querySelector('[data-testid="pending-inbox"]'))
+  })`);
+  if (inboxAfterEsc.hasOption || !inboxAfterEsc.pendingDrawerOpen || !inboxAfterEsc.hasPane) {
+    throw new Error(`Slice 1b Inbox 2nd Esc should clear detail view without closing drawer: ${JSON.stringify(inboxAfterEsc)}`);
+  }
+  // 3rd Esc closes the drawer itself
+  await cdpClient.pressKey("Escape");
+  for (let i = 0; i < 40; i++) {
+    if (await cdpClient.evalJS(`!window.__AHUB_EVAL__?.getState()?.pendingDrawerOpen`)) break;
+    await sleep(30);
   }
 }

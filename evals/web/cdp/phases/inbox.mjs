@@ -1,3 +1,4 @@
+import { ensureWorkspaceMode } from "../client.mjs";
 import { apiJson, sleep } from "../helpers.mjs";
 import { ensureBaseBoard } from "../seed.mjs";
 
@@ -72,17 +73,31 @@ export async function runInboxPhase(ctx) {
     throw new Error(`Expected CLS <= 0.001 during inbox badge live updates, got ${inboxBadgeCls}`);
   }
 
-  await cdpClient.clickSelector('[data-testid="workspace-tab-inbox"]');
-  await cdpClient.nextFrame();
-  const inboxPresence = await cdpClient.evalJS(`({
-    mode: window.__AHUB_EVAL__.getState().workspaceMode,
-    hasPane: Boolean(document.querySelector('[data-testid="pending-inbox"]')),
-    hasBoardItem: Boolean(document.querySelector('[data-testid="inbox-item-board:${boardQ1.id}"]')),
-    hasRunItem: Boolean(document.querySelector('[data-testid="inbox-item-run:${inboxApprovalRunId}"]')),
-    hasNativeItem: Boolean(document.querySelector('[data-testid="inbox-item-native:${inboxNativeEvtId}"]'))
-  })`);
+  await ensureWorkspaceMode(cdpClient, "inbox");
+  let inboxPresence = null;
+  for (let i = 0; i < 80; i++) {
+    inboxPresence = await cdpClient.evalJS(`({
+      pendingDrawerOpen: Boolean(window.__AHUB_EVAL__.getState().pendingDrawerOpen),
+      workspaceMode: window.__AHUB_EVAL__.getState().workspaceMode,
+      hasPane: Boolean(document.querySelector('[data-testid="pending-inbox"]')),
+      hasBoardItem: Boolean(document.querySelector('[data-testid="inbox-item-board:${boardQ1.id}"]')),
+      hasRunItem: Boolean(document.querySelector('[data-testid="inbox-item-run:${inboxApprovalRunId}"]')),
+      hasNativeItem: Boolean(document.querySelector('[data-testid="inbox-item-native:${inboxNativeEvtId}"]'))
+    })`);
+    if (
+      inboxPresence.pendingDrawerOpen &&
+      inboxPresence.hasPane &&
+      inboxPresence.hasBoardItem &&
+      inboxPresence.hasRunItem &&
+      inboxPresence.hasNativeItem
+    ) {
+      break;
+    }
+    await sleep(40);
+  }
   if (
-    inboxPresence.mode !== "inbox" ||
+    !inboxPresence ||
+    !inboxPresence.pendingDrawerOpen ||
     !inboxPresence.hasPane ||
     !inboxPresence.hasBoardItem ||
     !inboxPresence.hasRunItem ||
@@ -242,9 +257,20 @@ export async function runInboxPhase(ctx) {
     throw new Error(`Expected inboxNativeEvt ack_at set in D1, got ${JSON.stringify(ackedNativeD1)}`);
   }
 
-  // Verify answer + restored todo status in Board timeline
-  await cdpClient.clickSelector('[data-testid="workspace-tab-board"]');
-  await cdpClient.nextFrame();
+  // Verify answer + restored todo status in Board timeline (also closes inbox drawer)
+  await ensureWorkspaceMode(cdpClient, "board");
+  const afterBoardSwitch = await cdpClient.evalJS(`({
+    workspaceMode: window.__AHUB_EVAL__.getState().workspaceMode,
+    pendingDrawerOpen: Boolean(window.__AHUB_EVAL__.getState().pendingDrawerOpen),
+    hasInboxPane: Boolean(document.querySelector('[data-testid="pending-inbox"]'))
+  })`);
+  if (
+    afterBoardSwitch.workspaceMode !== "board" ||
+    afterBoardSwitch.pendingDrawerOpen ||
+    afterBoardSwitch.hasInboxPane
+  ) {
+    throw new Error(`Clicking workspace-tab-board while inbox drawer open did not close drawer & enter board: ${JSON.stringify(afterBoardSwitch)}`);
+  }
   await cdpClient.clickSelector(`[data-testid="board-topic-item-${boardTop1.id}"]`);
   await cdpClient.nextFrame();
   const boardAfterAnswerCheck = await cdpClient.evalJS(`({

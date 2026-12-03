@@ -466,6 +466,16 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
   const canCascadeCancelSelected = Boolean(
     selectedRun && runIsCancelable && (hasWaitingDownstream || hasDelegationChildren)
   );
+  const isStandaloneRoot = Boolean(
+    selectedRun &&
+      selectedRun.depth === 0 &&
+      lineageRuns.length <= 1 &&
+      !selectedRun.plan_id &&
+      upstreamDepRuns.length === 0 &&
+      downstreamDepRuns.length === 0 &&
+      !selectedRun.retry_of_run_id &&
+      retriedByRuns.length === 0
+  );
 
   const filteredWorkspaces = useMemo(() => {
     const list = selectedNode?.workspaces ?? [];
@@ -942,7 +952,14 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
               ) : null}
 
               {/* Delegation Lineage Tree */}
-              {lineageRuns.length > 0 ? (
+              {isStandaloneRoot ? (
+                <div
+                  data-testid="lineage-standalone-note"
+                  className="px-3 py-2.5 text-[11px] text-muted-foreground"
+                >
+                  当前为单节点根任务，无跨机委派或前置依赖关系。
+                </div>
+              ) : lineageRuns.length > 0 ? (
                 <div>
                   <div className="px-3 pt-2.5 pb-1 text-[11px] font-medium text-muted-foreground tabular-nums">
                     委派树 ({lineageRuns.length})
