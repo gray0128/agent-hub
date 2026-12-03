@@ -1,10 +1,10 @@
 # 06 实施路线图、部署配置与验收矩阵
 
-本文档定义 `agent-hub` 在 Cloudflare（示例域名 `ahub.bobocai.win`，可通过 `AHUB_URL` 覆盖）上的现行部署配置、运行时机密清单、成本配额边界、演进里程碑（含 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0–4 收口路线图）以及 CI 与发布验收矩阵。
+本文档定义 `agent-hub` 在 Cloudflare（示例域名 `ahub.bobocai.win`，可通过 `AHUB_URL` 覆盖）上的现行部署配置、运行时机密清单、成本配额边界、演进里程碑（含已交付的 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0–4 与当前生效的 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0–A3 / Gate B1 收敛路线图）以及 CI 与发布验收矩阵。
 
 ## 1. `wrangler.jsonc` 部署配置与运行时机密
 
-控制面 [apps/hub-worker/wrangler.jsonc](../apps/hub-worker/wrangler.jsonc) 采用单一 Worker 托管模式，同时承载 REST API、Discord Interactions 入站、Durable Object `NodeHub`、Queue Consumer、Cron Trigger 以及 Web 前端静态资源（D1 迁移链 `0001`–`0013`，共 16 张核心表）：
+控制面 [apps/hub-worker/wrangler.jsonc](../apps/hub-worker/wrangler.jsonc) 采用单一 Worker 托管模式，同时承载 REST API、Discord Interactions 入站、Durable Object `NodeHub`、Queue Consumer、Cron Trigger 以及 Web 前端静态资源（D1 迁移链 `0001`–`0014`，共 16 张核心表）：
 
 ```jsonc
 {
@@ -119,9 +119,9 @@
 
 > **工程优化提示**：节点守护端转发 Agent 标准输出或 NDJSON 事件流时，按每 `250ms` 或积满 `100` 条合并为一个 `run.events` 批量帧发送（`approval_needed` 立即刷新），避免逐 Token 发帧触发多余 DO 请求计数。
 
-## 3. 演进里程碑与 RFC-0003 收口路线图
+## 3. 演进里程碑与消融驱动收敛路线图
 
-### 3.1 已交付基线（`v0.1.0` – `v0.3.1`）
+### 3.1 已交付基线（`v0.1.0` – `v0.4.0` + Wave E0–E3）
 
 | 里程碑 | 版本 / 迁移 | 核心交付 |
 | --- | --- | --- |
@@ -129,8 +129,9 @@
 | **原生活动账本与零依赖 Web Push** | `v0.1.7` – `v0.1.8`（`0006`–`0007`） | 独立原生活动视图与 `ahub activity`、`notification_deliveries` 多通道账本、Workers 原生 RFC 8291/8292 Web Push、非紧急静默防抖与同会话冷却 |
 | **RFC-0001 跨机协同层与编排原语** | `v0.2.0`（`0008`–`0010`） | Slice 1a/1b 跨机协同板、双向阻塞问答与四栏看板；Slice 2 `waiting` 8 态 DAG 计划与不可变重试；Slice 3 `labels` 筛选、`AHUB_RESULT_FILE` 与结构化结果校验（见 [RFC-0001](rfcs/RFC-0001-coordination-primitives.md)） |
 | **外部通知渠道路由与 Discord 移动指令台** | `v0.3.0` – `v0.3.1`（`0011`–`0012`） | Bark Server v2 / Discord 外部渠道与按设备+项目路由规则、RFC-0002 Discord Interactions 多 Bot 指令台（Slice A–C）、Discord 工作区按活跃置顶补全与长正文可读化渲染（见 [RFC-0002](rfcs/RFC-0002-discord-interactions.md)） |
+| **RFC-0003 架构收口与防自欺评测底座** | `v0.4.0`（`0013`–`0014`）+ Wave E0–E3 | 共享 `@ahub/contracts`、Worker 9 域零环切分、`0013` 三轨通知决策引擎与 Discord Slice D 反向回刷、`0014` 动态 Agent 白名单与 `runner.Driver`（`CLIDriver` + `ACPDriver` 试点）、Web `App.tsx` 拆解与懒加载、双通道 `evals/` 不可变守卫、严格 `sqlite-d1` 属性测试与全站完整时间戳（见 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md)） |
 
-### 3.2 当前收口路线图（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0 → Wave 4）
+### 3.2 `RFC-0003` Wave 0 → Wave 4 收口交付记录（已完成）
 
 | 波次 | 核心交付 | D1 迁移 | 验收门禁 |
 | --- | --- | --- | --- |
@@ -139,6 +140,16 @@
 | **Wave 2** | Worker 垂直切域断环、Cron 三项兜底（孤儿纯依赖 `waiting` 唤醒 / 过时 `online` 节点离线收割 / 卡滞 `queued` 投递重入队）与 DO 推送降级、`v1`/`v2` 双密钥环轮换（`WEBHOOK_ENCRYPTION_KEY_PREV`）、单一通知决策引擎（`planNotificationDeliveries`）、`0013` 退役 `nodes.default_notify_*` 与 `global_legacy`、RFC-0002 Slice D 跨入口 Discord 卡片异步反向刷新 | `0013_retire_node_default_notify.sql` | 零循环依赖；本地 `wrangler d1 migrations apply --local` 演练预填旧数据 → 幂等迁入 `notification_routes` → `PRAGMA foreign_key_check` 0 行；`v1`/`v2` 轮换与坏密文覆盖单测通过；三项 Cron 兜底与 DO 失败降级通过；M1 经 Mock Discord（`200`/`403`/`404`/`429`/`5xx`、`external_message_id` 零泄漏）与变异门禁通过 |
 | **Wave 3** | Go `runner.Driver` 接缝、拆分 `CLIDriver` 与 Prompt 迁 `stdin`、`0014` SQLite `GLOB` 松绑 `agent` 静态枚举与节点能力白名单、首个受控执行面 `ACPDriver` 试点与进程组防孤儿 | `0014_relax_agent_enum.sql` | 既有 5 家 CLI 零回退；新 Agent 无需改表即可调度；首个 `ACPDriver` 通过不变量与真机验证 |
 | **Wave 4** | 拆解 `App.tsx` 为 `useHubSession`/`useUrlSync`、组件细粒度直订 Zustand、`React.lazy` 按需拆包、Markdown `React.memo` 与清理零引用前端依赖 | 无 | 首屏主包显著低于 `1.08 MB`；高频帧零全树重渲染；全量 `make eval-ui` 全绿 |
+
+### 3.3 当前消融驱动收敛路线图与 30 天留存门禁（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md)）
+
+| 波次 / 门禁 | 核心交付 | D1 迁移 | 验收门禁 |
+| --- | --- | --- | --- |
+| **Wave A0** | 修复 `ahub native-emit` 对 `agy` 子代理过滤的 `LastUserInput == ""` 短路；Web Markdown `file://` 与空 `href` 降级为行内代码、系统交接摘要链接边界安全截断；隐藏原生活动默认仅归档时的 `NO_MATCHING_CHANNELS` 伪异常横条；补充长驻标签页前端构建版本漂移轻提示 | 无 | 必败单测先红后绿；`make eval-fast` + `make eval-ui-smoke` 全绿（零触碰 `evals/`） |
+| **Wave A2** | `internal/daemon` 新增本地回环 WS 握手补领（`M2`）与 `hub.wake` 唤醒认领（`M1`）单测；`internal/runner` 新增独立 `procgroup_test.go`（`M7a`）；抽离 `internal/cli/flags.go` 解耦跨命令共享标志校验 | 无 | 注入 `M1`、`M2`、`M7a` 变异在 `make eval-fast`（`< 10s`）中 `100%` 挂红拦截 |
+| **Wave A3** | `skills/ahub/SKILL.md` 瘦身至 `<= 2,500 B`，低频 `board`/`plan`/`retry`/`--result-schema` 规格下沉至 `skills/ahub/references/coordination-and-dag.md`；同步 `go:embed`、`ahub skill install`、`/skill/references/:name` 与自举文档 | 无 | `[eval-only]` 沙箱兼容先行 + 业务提交：`SKILL.md <= 2,500 B`、`make eval-fast` + `make eval-contract` 全绿 |
+| **Wave A1** | Web 首屏默认工作区由 `board` 切回 `runs`（Execution & Activity-First）；`BoardWorkspace` 与看板拖拽懒加载且 `/api/v1/board/*` 按需拉取；`PendingInbox` 收敛为顶栏按需抽屉（兼容 `?workspace=inbox` 深链）；`原生活动` 态自动收起无关受控右栏、节点目录胶囊默认折叠、单节点零依赖弱化 `委派拓扑`、协同板右栏去重 | 无 | 按 `RFC-0004` §5 双提交或 `Eval-Break-Glass:` 编排通过不可变守卫；`make eval-fast` + `make eval-ui-smoke` + `make eval-ui` + `make build-web` 全绿 |
+| **Gate B1（`2027-01-02`）** | 自 `2026-12-03` 起冻结 `Board`、`Plans/DAG`、`Result Schema` 功能扩张与 `ACPDriver` 单试点范围，标记 `artifact_r2_key` / `remote_control_url` 为已弃用冻结列；`2027-01-02` 按 30 天自然非测试业务记录 `< 5` 条阈值裁决留存或分批退场（优先退役 `json-schema-subset.ts` 与弃用列） | 冻结期无；退场期另立迁移 | 冻结期内上述三域零新增表列/端点/视图；到期产出生产 D1 只读统计与留存/退场提案 |
 
 ## 4. 验证目标、CI 门禁与红线验收矩阵
 

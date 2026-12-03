@@ -1328,8 +1328,13 @@ PRAGMA foreign_key_check;
 
 ### 字段语义与容量边界
 
+> **扩展域功能冻结与弃用列声明（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Gate B1）**：
+> - **范围冻结（2026-12-03 至 2027-01-02 实证留存门禁）**：跨机协同板三表（`board_topics`、`board_messages`、`board_events`）、云端 DAG 与定时重试字段/表（`run_dependencies`、`runs.plan_id`、`runs.plan_key`、`runs.scheduled_at`、`runs.retry_of_run_id`）以及结构化结果 Schema 校验列（`runs.result_schema_json` 与 `apps/hub-worker/src/json-schema-subset.ts`）自 `2026-12-03` 起进入功能冻结期——除安全/损坏修复与减法收敛外，严禁新增表列、索引或耦合状态。若截至 `2027-01-02` 连续 30 天自然非测试业务记录数 `< 5` 条，将按 `RFC-0004` §3.5.3 通过 `Eval-Break-Glass:` 审计流程分批退场（第一顺位退役 `json-schema-subset.ts` 与 `result_schema_json`）。
+> - **已弃用零写入冻结列（Deprecated Zero-Write Columns）**：`runs.artifact_r2_key`（自 `0001` 预留但未启用 R2 对象存储）与 `runs.remote_control_url`（自移除 CLI 覆写本机远控守护配置后恒为空串 `''`）正式标记为弃用冻结列：保留既有 SQLite 默认值 `''` 与只读向后兼容，严禁新业务逻辑写入、扩展或依赖这两列，待下次 `runs` 表结构迁移时一并物理移除。
+
 - 所有时间字段统一使用 RFC 3339 UTC 字符串（精度至毫秒，例如 `2026-11-13T04:15:30.123Z`），确保按字典序比较与索引扫描结果一致。
-- `runs.output_md` 在 D1 单行安全上限内截断保留前 900 KB（D1 单行限制为 1 MB）；超出部分在后续阶段可写入 `artifact_r2_key`，并在 `output_bytes` 记录原始字节总长。
+- `runs.output_md` 在 D1 单行安全上限内截断保留前 900 KB（D1 单行限制为 1 MB），并在 `output_bytes` 记录原始字节总长（历史预留列 `artifact_r2_key` 已冻结弃用，保持默认空串 `''`）。
+- `runs.summary` 与系统自动回写至协同板的 `handoff` 摘要在落盘截断前必须先将代码块外的本地链接 `[label](file://...)` 归一化为行内代码 `` `label` ``，并在字符上限裁剪时避开未闭合的 Markdown 链接 `[...](...)` 或反引号区间，禁止落盘半截语法碎片（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0）。
 - `runs.notify_status` D1 列继续保持 `('none', 'queued', 'sent', 'failed')` 枚举以向后兼容调用端 CLI 与 Schema；对外 REST / WebSocket 返回的 `RunRecord` 额外附带可选 `deliveries_summary: { total, sent, queued, failed }` 精确暴露多通道投递计数。
 - `native_events.title` 与 `native_events.summary` 在节点端预脱敏与云端二次脱敏后，分别截断至 `<= 200` 字符与 `<= 4000` 字符。
 - `web_push_subscriptions.subscription_ciphertext` 采用与 `api_keys.notify_webhook_ciphertext` 相同的 `AES-256-GCM` 双版本密钥环格式（`v1:` / `v2:`，写入采用 `WEBHOOK_ENCRYPTION_KEY`、读取支持回退 `WEBHOOK_ENCRYPTION_KEY_PREV`，见 §1.8.1），明文为 `{ endpoint, keys: { p256dh, auth } }`。
@@ -1449,7 +1454,7 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 针对任意 `(source_kind, source_id)`，控制面从 `notification_deliveries` 聚合 `deliveries_summary = { total, sent, queued, failed }`，并按以下确定性规则更新外层 `notify_status`：
 
 1. **零匹配投递记录（`total === 0`）**：
-   - `native_events`：保留 `notify_status = 'skipped'`、`notify_error = 'NO_MATCHING_CHANNELS'`。
+   - `native_events`：保留 `notify_status = 'skipped'`、`notify_error = 'NO_MATCHING_CHANNELS'`。该取值表示「按预期仅静默归集入库、未配置外发打断路由」的正常默认状态，而非投递故障；Web 主列表严禁将其渲染为异常告警横条（见 [05-web-frontend-spec.md](05-web-frontend-spec.md) §3.1）。
    - `runs`：当 `notify.target === 'none'` 且无匹配路由规则或 Web Push 订阅时保持 `notify_status = 'none'`；当显式 `--notify`（`notify.target !== 'none'`）未通过 Fail-Closed 校验（例如发起方无有效 `client` Key Webhook）时，写入失败投递或保留 `'failed'`，**绝不静默吞错或回退至已退役的 `global_legacy` / `node_default`**。
 2. **存在至少一条投递记录（`total >= 1`）**：
    - 存在任意 `queued > 0` -> `'queued'`。

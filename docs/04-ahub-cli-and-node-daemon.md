@@ -9,13 +9,13 @@ cmd/ahub/main.go                 # 根命令分发与全局标志解析（--url 
 internal/
 ├── config/                      # 读取 ~/.config/ahub/{credentials,node.json}（支持 AHUB_CONFIG_DIR 覆盖）
 ├── api/                         # REST 客户端 + /ws/node 与 /ws/stream WebSocket 客户端
-├── cli/                         # 调用端命令（auth / nodes / run / plan / retry / wait / result / resolve / cancel / threads / runs / activity / board / native-emit / skill / update）
+├── cli/                         # 调用端命令（auth / nodes / run / plan / retry / wait / result / resolve / cancel / threads / runs / activity / board / native-emit / skill / update；跨子命令共享参数与校验辅助集中于 flags.go，消除核心 run/runs 对 board.go/plan.go 的反向文件耦合）
 ├── daemon/                      # node serve 主循环、断线抖动退避重连、heartbeat 续租、needs_approval 租约驻留、本地 workdir 互斥锁、node.reload 哨兵监听
 ├── redact/                      # 对称凭据文本脱敏（与控制面 redact.ts 对齐，提交前预脱敏）
-├── runner/                      # runner.Driver 接缝（Probe / Execute）、拆分后的 CLIDriver 适配器、S1 ACPDriver（JSON-RPC 2.0 over stdio）、跨平台进程组与防孤儿管控（Unix Setpgid / Linux Pdeathsig / Windows Job Object）、最小环境变量白名单
+├── runner/                      # runner.Driver 接缝（Probe / Execute）、拆分后的 CLIDriver 适配器、S1 ACPDriver（JSON-RPC 2.0 over stdio，受 RFC-0004 B1 约束维持单试点边界）、跨平台进程组与防孤儿管控（Unix Setpgid / Linux Pdeathsig / Windows Job Object）、最小环境变量白名单
 ├── service/                     # macOS LaunchAgent plist、Linux systemd --user unit 与 Windows ahub-shim.exe + schtasks 生成与启停
 └── selfupdate/                  # /dl/version.json 校验、SHA-256 核对与跨平台原子自替换
-skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
+skills/ahub/                     # 通过 go:embed 内嵌于二进制中（核心 SKILL.md <= 2,500 B + references/coordination-and-dag.md 按需扩展参考）
 ```
 
 ### 跨平台编译目标
@@ -73,7 +73,7 @@ skills/ahub/SKILL.md             # 通过 go:embed 内嵌于二进制中
 | `ahub board wait <channel> --topic <top_id> [--after <cursor>] [--timeout 30m] [--json]` | 针对已有协同主题或尚未答复的提问通过 `/ws/stream?topic_id=<tid>&after_cursor=<c>` 续等答复或新事件；答复到达返回紧凑 `BoardTopic` + `question`/`answer` JSON（省略可选冗余 `topic.latest_handoff`），超时返回退出码 `24` 且绝不取消服务端问题 |
 | `ahub cancel <run_id> [--cascade] [--reason <text>] [--json]` | 取消单个任务；加 `--cascade` 时级联终止整棵 `root_run_id` 任务树（`cancelled_runs[]` 中每条 `RunRecord` 均经统一脱敏、清空 `lease_owner` 并截断 `prompt` 至 `1536` UTF-8 字节） |
 | `ahub native-emit [--from-hook claude\|codex\|agy\|pi\|omp\|grok\|cli] [--config <path>] [--agent <a>] [--kind interaction_needed\|turn_summary\|progress] [--event-id <id>] [--session-id <sid>] [--dir <path>] [--title <text>] [--source <s>] [--summary <text\|->] [--include-transcript-summary] [--json]` | 供本机 Agent 官方 Hook / 扩展或长耗时任务主动里程碑调用：在 `node.json` 显式启用 `native_notify.enabled` 时，将脱离 `ahub` 运行的本地会话互动、回合总结或阶段里程碑（`--kind progress`）脱敏上报至 `POST /api/v1/nodes/:id/native-events`；严禁挂载 `PreToolUse` / `PostToolUse` 等高频工具调用钩子；若检测到 `AHUB_RUN_ID` / `AHUB_DEPTH` 非空或 Hook 重入标记则立即静默跳过防双推与循环；凭证仅读取 `--url` / `--token` 或 `node.json`（忽略 `AHUB_TOKEN` / `AHUB_URL` 与客户端 `credentials`） |
-| `ahub skill print \| install [--dir <path>]` | 打印内嵌 `SKILL.md`，或将其安装到指定 Agent Skill 目录（如 `~/.agents/skills/ahub/SKILL.md`） |
+| `ahub skill print \| install [--dir <path>]` | 打印内嵌核心 `SKILL.md`，或将 `SKILL.md` 与 `references/coordination-and-dag.md` 同步安装到指定 Agent Skill 目录（默认 `~/.agents/skills/ahub/`） |
 | `ahub update [--check] [--target <path>] [--no-restart] [--json]` | 查询 `/dl/version.json` 并校验 SHA-256 原子替换当前二进制；默认在更新本机活跃二进制后自动向运行中的 `ahub node serve` 触发优雅排空重启（Unix 发 `SIGHUP`，Windows 写 `node.reload` 哨兵），或在未运行进程间回退系统服务重载（`--no-restart` 或指定 `--target` 时跳过重启） |
 | `ahub node init [--id <node_id>] [--name <display_name>] [--url <hub_url>] [--token <token> \| --token-stdin] [--root <dir> ...] [--max-concurrency <n>] [--config <path>] [--force] [--json]` | 幂等创建或更新 `0600` 权限 `~/.config/ahub/node.json`，自动探测主机名、已有工作区根目录与本机已安装 Agent（`agy`/`pi`/`omp`/`codex`/`claude`），`--json` 输出脱敏（仅含布尔值 `has_token`） |
 | `ahub node status [--config <path>] [--target-dir <dir>] [--json]` | 零密钥泄露检查节点配置文件、工作区根、已启用 Agent、`has_token`、系统服务托管状态及 macOS `AhubDaemon.app` 签名与代码目录一致性，供 Agent 自举与巡检调用 |
@@ -245,7 +245,7 @@ type Driver interface {
 | --- | --- | --- | --- |
 | `claude` | `~/.claude/settings.json`（`Notification`、`Stop` Hook） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt`）、`turn_summary`（`Stop` `last_assistant_message`；自动跳过 `SubagentStop`/`SubagentEnd` 及含 `agent_id`/`subagent_type`/`parent_session_id` 的子代理事件） | 未读外部全盘历史，依赖 Hook 传入 JSON |
 | `codex` | `~/.codex/config.toml`（`notify = [...]`） | `turn_summary`（`agent-turn-complete`） | Codex TUI 审批/互动提示不经 `notify` 触发 |
-| `agy` | `~/.gemini/config/hooks.json` 或 `.agents/hooks.json`（`Stop` Hook） | `turn_summary`（跳过 `fullyIdle: false`、`exit_plan_mode` 交接及子代理会话——含 `parentConversationId`、`rootConversationId != conversationId` 或无 `USER_INPUT` 的子代理轨迹；结合 `executionId` 与 `(lastStep, lineCount)` 构造幂等键防跨回合碰撞；开启 `include_transcript_summary` 时提取末条回复，若末步调用 `ask_question` 则上报 `interaction_needed`） | 仅靠内置弹窗但未落盘至 Transcript 的非工具交互不触发 `Stop` |
+| `agy` | `~/.gemini/config/hooks.json` 或 `.agents/hooks.json`（`Stop` Hook） | `turn_summary`（跳过 `fullyIdle: false`、`exit_plan_mode` 交接及子代理会话——含 `parentConversationId`、`rootConversationId != conversationId`，或转录流满足 `hasSubagentEntry && !hasUserInput && !hasAskQuestion` 的子代理轨迹，**无论宿主 `Stop` Hook 是否向 `lastUserInput` 回填派发指令均一律按 `subagent_session` 跳过**；结合 `executionId` 与 `(lastStep, lineCount)` 构造幂等键防跨回合碰撞；开启 `include_transcript_summary` 时提取末条回复，若末步调用 `ask_question` 则上报 `interaction_needed`） | 仅靠内置弹窗但未落盘至 Transcript 的非工具交互不触发 `Stop` |
 | `pi` | `~/.pi/agent/extensions/ahub-native-notify.ts` 自动加载扩展 | `turn_summary`（`agent_settled`/`agent_end`）、`interaction_needed`（`ui_prompt_start`） | 无 UI 的 headless `-p` 默认跳过防刷屏 |
 | `omp` | `~/.omp/agent/extensions/ahub-native-notify.ts` 自动加载扩展（或 `--from-hook omp`） | `turn_summary`（`agent_settled`/`agent_end`）、`interaction_needed`（`tool_approval_requested` / `ui_prompt_start`） | 无 UI 的 headless `-p` 默认跳过防刷屏 |
 | `grok` | `~/.grok/hooks/ahub-native-notify.json`（`Notification`、`Stop` 调 `ahub native-emit --from-hook grok`） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt` 与 `task_complete`）、`turn_summary`（`Stop`，跳过 `stop_hook_active` 与 `SubagentStop`/子代理字段） | 依赖 Grok Hook 传入 `cwd`/`last_assistant_message` |
@@ -254,15 +254,18 @@ type Driver interface {
 
 1. **凭证隔离**：除命令行显式传入 `--url` / `--token` 外，固定只读取 `node.json` 中的 `hub_url` 与 `token`，忽略环境变量 `AHUB_URL`、`AHUB_TOKEN` 与客户端 `credentials` 文件。
 2. **目录白名单回退与先校验后读盘**：`native_notify.allowed_roots` 为空时默认回退复用 `node.json` 的 `project_roots`（两者均为空时 Fail-Closed 跳过）；**必须在工作区白名单校验通过之后**才允许打开读取 `agy` 的 `transcriptPath`，禁止对未授权路径触发磁盘读取。支持可选 `native_notify.events` 在节点出网前过滤 `event_kind`（留空则不过滤）。
-3. **大体积 Transcript 流式读取与子代理拦截**：扫描 `agy` 的 `transcriptPath` 时采用流式 `bufio.Reader` 逐行读取并跳过超过 `4 MB` 的超长非目标行，精准拦截无人工输入且由父代理消息拉起的子代理会话（避免 `/teamwork` 等编排器派生数十子代理逐一刷屏）。
+3. **大体积 Transcript 流式读取与子代理无条件拦截（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0）**：扫描 `agy` 的 `transcriptPath` 时采用流式 `bufio.Reader` 逐行读取并跳过超过 `4 MB` 的超长非目标行；只要转录流确认 `hasSubagentEntry == true`、`hasUserInput == false` 且 `hasAskQuestion == false`，**严禁附加 `payload.LastUserInput == ""` 前置判空条件**（防止宿主 `Stop` Hook 将父代理任务提示词填入 `lastUserInput` 引发过滤短路及跨会话冷却穿透），立即作为 `subagent_session` 静默跳过。
 4. **无单调轮次 ID Hook 的幂等键**：对于缺乏原生单调轮次 ID 的 Hook（如 `claude` `Notification` 重复审批通知，或未传有效/唯一 `executionId` 的 `agy` `Stop`），在未显式指定 `--event-id` 时将 `executionId`、Transcript 末尾 `step_index`/行号或短时间粒度桶纳入 `event_id` 哈希维度，避免同会话重复审批、跨回合同 `executionNum` 碰撞或第 2 轮起总结通知被 `(node_id, event_id)` 去重静默丢弃。
 5. **出站前脱敏、长度有界与多渠道扇出**：上报前在节点本地对 `title`（上限 `200` 字符）与 `summary`（上限 `4000` 字符）执行 `redact.Text` 脱敏；云端 `POST /api/v1/nodes/:id/native-events` 执行二次脱敏落库后，在 `notification_deliveries` 按匹配的 `notification_routes` 规则（Bark / Discord / Bot Webhook）与 `web_push_subscriptions` 多渠道扇出并独立入队，外层 `notify_status` 聚合为 `none | queued | sent | partial | failed | skipped`。
 
-## 5. 配套 `SKILL.md` 单一事实源契约
+## 5. 配套 `SKILL.md` 单一事实源与渐进披露契约
 
-本仓库以 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 作为配套 Agent Skill 的**唯一权威事实源（Single Source of Truth）**；本节不再复制其全文，避免规格文档与内嵌 Skill 发生双写漂移（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.5.3）。
+本仓库以 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 及同目录下的按需参考文档 `skills/ahub/references/coordination-and-dag.md` 作为配套 Agent Skill 的**唯一权威事实源（Single Source of Truth）**；本节不再复制其全文，避免规格文档与内嵌 Skill 发生双写漂移（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.5.3、[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) §3.4）。
 
-- **编译内嵌与分发入口**：[skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 在 Go 编译期通过 `go:embed` 静态内嵌至 `ahub` 单二进制，并由控制面与 CLI 同步对外分发：
-  - 本地终端与 Agent 安装：`ahub skill print`（输出原文）或 `ahub skill install [--dir <path>]`（默认写入 `~/.agents/skills/ahub/SKILL.md`）；
-  - 云端公开获取：`GET /skill/SKILL.md`（`text/markdown; charset=utf-8`）。
-- **体积与编排税硬门禁**：受 Plane 2 编排 Token 开销契约约束（见 [07-eval-framework.md](07-eval-framework.md) §3.4），[skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 文件总字节数须严格控制在 **`<= 4,500 B`**。任何新增或修改 CLI 子命令、参数或退出码语义的变更，须直接更新 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 并复核体积上限，不得在本节维护第二份副本。
+- **双层渐进披露（Wave A3）**：
+  - 核心主文件 [skills/ahub/SKILL.md](../skills/ahub/SKILL.md) 仅保留日常高频主干契约（`nodes`、`run`、`wait`、`result`、`resolve`、`cancel`、`runs`、`threads`、`activity`、`native-emit`、`-` 标准输入防截断、防轮询与 `AHUB_DEPTH` 防递归铁律）及末尾紧凑进阶能力路由索引，**文件体积硬上限收紧为 `<= 2,500 B`（约 `<= 625 tokens`）**。
+  - 低频扩展规格（跨机协同板 `ahub board`、批量 DAG `ahub plan` / `ahub retry`、`--after` / `--in` / `--topic` / `--as` 以及 `--label` / `--result-schema` / `AHUB_RESULT_FILE`）下沉至 `skills/ahub/references/coordination-and-dag.md`（体积上限 `<= 3,000 B`），仅当调用方任务确需上述扩展原语时按需读取。
+- **编译内嵌与分发入口**：`skills/ahub/SKILL.md` 与 `skills/ahub/references/*.md` 在 Go 编译期通过 `go:embed` 静态内嵌至 `ahub` 单二进制，并由控制面与 CLI 同步对外分发：
+  - 本地终端与 Agent 安装：`ahub skill print`（输出核心 `SKILL.md` 原文）或 `ahub skill install [--dir <path>]`（默认写入 `~/.agents/skills/ahub/SKILL.md` 与 `~/.agents/skills/ahub/references/coordination-and-dag.md`）；
+  - 云端公开获取：`GET /skill/SKILL.md` 与白名单只读路由 `GET /skill/references/:name`（`text/markdown; charset=utf-8`）。
+- **体积与编排税硬门禁**：受 Plane 2 编排 Token 开销契约约束（见 [07-eval-framework.md](07-eval-framework.md) §3.4），核心 `skills/ahub/SKILL.md` 必须满足 `<= 2,500 B`，且即便加载 `references/coordination-and-dag.md` 的进阶场景，总编排开销仍须满足 `Orchestration Token Tax < 2,500 tokens`（`< 10,000 B`）。任何新增或修改 CLI 子命令、参数或退出码语义的变更，须直接更新对应事实源文件并复核体积上限，不得在本节维护第二份副本。

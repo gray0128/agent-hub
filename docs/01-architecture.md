@@ -13,7 +13,7 @@ flowchart TB
 
     subgraph CF["Cloudflare Edge (ahub.bobocai.win)"]
         Worker["Hub Worker\nREST API + Discord Interactions + 静态资源托管 + 自举模板"]
-        D1[("Cloudflare D1 (16 表, 0001–0012)\nnodes / api_keys / threads / runs / run_dependencies / run_events /\nnative_events / board_topics / board_messages / board_events /\nweb_push_subscriptions / notification_channels / notification_routes /\nnotification_deliveries / discord_apps / discord_run_drafts")]
+        D1[("Cloudflare D1 (16 表, 0001–0014)\nnodes / api_keys / threads / runs / run_dependencies / run_events /\nnative_events / board_topics / board_messages / board_events /\nweb_push_subscriptions / notification_channels / notification_routes /\nnotification_deliveries / discord_apps / discord_run_drafts")]
         DO["Durable Object: NodeHub\nWebSocket Hibernation 实时信道"]
         Queue[["Cloudflare Queue\nahub-outbound-notify"]]
         Cron["Cron Trigger\n租约超时巡检 + 到期/孤儿等待唤醒 + 原生/协同事件与草稿清理 + 提问过期"]
@@ -59,13 +59,14 @@ flowchart TB
 
 ### 2.1 为什么用 D1 作为唯一事实源
 
-- **跨设备持久状态（16 张核心表，迁移 `0001`–`0013`）**：全部业务状态持久化在 D1 SQLite 中，用户在手机、笔记本或任意桌面浏览器打开 Web 任务中心都能读取完整历史：
+- **跨设备持久状态（16 张核心表，迁移 `0001`–`0014`）**：全部业务状态持久化在 D1 SQLite 中，用户在手机、笔记本或任意桌面浏览器打开 Web 任务中心都能读取完整历史：
   - **节点与凭证（2 表）**：`nodes`（自 `0013_retire_node_default_notify.sql` 起已移除历史 `default_notify_key_id` 与 `default_notify_events_json` 两列并将既有绑定迁入 `notification_routes`）与 `api_keys`（含协同板频道前缀白名单 `allowed_board_prefixes_json` 与每 Key 独立加密 Webhook）。
-  - **受控执行域（4 表）**：`threads`、`runs`（8 态含 `waiting`，含 `plan_id`、`plan_key`、`scheduled_at`、`retry_of_run_id`、`actor_profile`、`board_topic_id`、`labels_json`、`result_schema_json` 与 `result_json`）、`run_dependencies`（粗粒度跨机有向无环依赖边）与 `run_events`。
-  - **原生旁路域（1 表）**：`native_events`（本地原生会话幂等事件与人工确认账本）。
-  - **跨机协同域（3 表）**：`board_topics`、`board_messages` 与 `board_events`（跨机共享协同主题、结构化交接与双向阻塞问答）。
+  - **受控执行域（4 表）**：`threads`、`runs`（8 态含 `waiting`，含 `plan_id`、`plan_key`、`scheduled_at`、`retry_of_run_id`、`actor_profile`、`board_topic_id`、`labels_json`、`result_schema_json` 与 `result_json`；其中 `artifact_r2_key` 与 `remote_control_url` 已按 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) §3.5 标记为已弃用零写入冻结列）、`run_dependencies`（粗粒度跨机有向无环依赖边）与 `run_events`。
+  - **原生旁路域（1 表）**：`native_events`（本地原生会话幂等事件与人工确认账本，为日常最高频主干域）。
+  - **跨机协同域（3 表，受 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Gate B1 范围冻结约束）**：`board_topics`、`board_messages` 与 `board_events`（跨机共享协同主题、结构化交接与双向阻塞问答）。
   - **多渠道通知与路由域（4 表）**：`web_push_subscriptions`（AES-256-GCM 密文保存浏览器推送订阅与节点/事件过滤规则）、`notification_channels`（自建 Bark Server v2、Discord Incoming Webhook 与 Discord Bot 交互卡片渠道，`discord_transport` 为 `'webhook' | 'bot'`）、`notification_routes`（按设备 `node_id` + 项目 `project_match` + 事件过滤键定向路由至 `bark`、`discord` 或 `bot_webhook`）与 `notification_deliveries`（受控 `Run`、原生 `NativeEvent` 与协同板提问 `board_message` 共用的多通道投递明细账本，含内部列 `external_message_id` 且绝不对外回显）。
   - **Discord 移动指令台域（2 表）**：`discord_apps`（按 Bot 独立登记、绑定 `admin`/`client` Key 与非空操作者白名单）与 `discord_run_drafts`（`run` 二次确认草稿，15 分钟有效期）。
+- **内核脊柱刚性与低频扩展域冻结边界（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md)）**：受控单机任务执行与原生活动多渠道归集构成不可消融的核心脊柱；而跨机协同板（`board_*`）、云端 DAG 计划（`run_dependencies` / `plans` / `scheduled_at` / `retry`）与受限 JSON Schema 结果校验（`result_schema_json`）自 `2026-12-03` 起处于功能冻结期（禁增表列、端点、视图与 Discord 联动），并以 `2027-01-02` 的 30 天真实生产采用阈值（非测试记录 `>= 5` 条）裁决留存或按序退场。
 - **三域正交隔离与协同桥接**：受控执行域（`threads` / `runs` / `run_dependencies` / `run_events`）、原生旁路域（`native_events`）与跨机协同域（`board_topics` / `board_messages` / `board_events`）在 D1 中物理隔离、互不混流：`native_events` 按 `(node_id, agent, native_session_id || workdir)` 逻辑聚合；协同板**不绑定单一 `node_id`、`workdir` 或 `agent`**，也不申请调度锁或进程租约。受控 `Run` 状态机保持 8 态（在 `queued` 前设置零资源占用的 `waiting` 状态支持前置依赖与定时触发），并通过 `runs.board_topic_id` 建立执行域向协同域的单向自动汇聚：绑定协同主题的 `Run` 到达终态（`done` / `failed` / `cancelled`）时，控制面自动向该主题追加一条脱敏 `kind = 'handoff'` 摘要消息（不触发额外推送）。
 - **确定性并发控制**：支持基于 `Compare-And-Swap (CAS)` 条件的状态迁移、幂等键去重与同机按工作区目录（`workdir`）的并发排队控制。
 - **不直接用 Cloudflare Queues 存任务**：Queues 单条消息上限为 `128 KB`、免费方案消息保留期仅 `24 小时`，且不支持按节点、工作区、状态进行条件检索或由前端直接取消已入队任务。
@@ -138,8 +139,9 @@ WebSocket 连接在跨公网环境下可能因机器休眠、网络切换或代�
 1. **本地原生会话旁路（`ahub native-emit`）**：开发者直接在节点终端或 IDE 运行 `claude`、`grok`、`codex`、`agy`、`pi` 或 `omp` 时，宿主 Hook、扩展或长耗时阶段里程碑（`--kind progress`，**严禁挂载 `PreToolUse` / `PostToolUse` 等高频工具调用钩子**）拉起独立短进程 `ahub native-emit`（不依赖本机 `ahub node serve` 存活，也不申请 `(node_id, workdir)` 调度锁）。命令先校验工作目录是否属于 `allowed_roots`（为空则回退 `project_roots`，越界时不打开 `transcript_path`），再按需流式提取 Transcript 摘要、调用 `redact.Text` 完成首轮脱敏并生成幂等 `event_id`，最后仅读取 `node.json` 中的 `ahub_nod_*` 凭据调用 `POST /api/v1/nodes/:id/native-events`。控制面完成校验与二次脱敏写入 D1 `native_events` 后，将多渠道目标拆入 `notification_deliveries` 独立入队，并经 `NodeHub` DO **仅向全局 `admin` `/ws/stream` 连接**广播 `native_event.upserted`；同时仅面向 `admin` 作用域开放分页查询、人工确认（`ack`）、单通道重推（`redeliver`）与只读 `ahub activity` CLI 巡检（`client` / `node` 凭证一律 `403 FORBIDDEN_SCOPE`）。
 2. **云端受控 `Run` 通道（`ahub node serve`）**：由控制面派发并经节点守护进程拉起的子进程，统一由 `BuildSanitizedEnv` 剥离 `ahub_nod_*` 凭据并注入 `AHUB_RUN_ID` 与 `AHUB_DEPTH`（根任务为 `"0"`）。其标准输出经 `os.Pipe()` 白名单过滤后由 `EventBatcher` 打包走 `/ws/node`（`run.state` / `run.events`）实时扇出至 `/ws/stream`；人工审批挂起与终态结果则通过 `POST /api/v1/runs/:id/approval` 与 `POST /api/v1/runs/:id/complete` 写入 D1 并按需触发 `ahub_run_completed` Webhook。
 
-两条通道共同形成双向防环闭环：
+两条通道共同形成双向防环与防噪闭环：
 - **受控子进程抑制原生推送**：受控 `Run` 子进程环境中始终存在 `AHUB_RUN_ID` 与 `AHUB_DEPTH`；即使宿主全局挂载了 Hook，`ahub native-emit` 在读取配置前就会命中环境门禁并以 `inside_ahub_run` 退出码 `0` 静默跳过，彻底杜绝受控任务双重通知。
+- **原生子代理会话静默拦截（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0）**：本地交互式宿主（如 `agy`、`claude`、`grok`）派生的无人工输入子代理会话（对 `agy` 包括含子代理血统字段或转录流满足 `hasSubagentEntry && !hasUserInput && !hasAskQuestion` 的会话，不论宿主 `Stop` Hook 是否在 `lastUserInput` 中回填派发指令），在节点本地由 `ahub native-emit` 直接以 `subagent_session` 静默跳过，防止每次派生全新 `native_session_id` 击穿会话冷却器并淹没原生活动流。
 - **外部 Bot 回调禁止反向派单**：投递至外部 Bot 的 `ahub_native_event` 载荷强制标记 `action_required: "notify_user_only"`，配合 Bot Routine 规则仅作只读转述，严禁代答审批或在回调回合内调用 `ahub run` 引发死循环。
 
 ## 7. 多主体安全认证与权限边界

@@ -96,9 +96,10 @@
 | `GET /dl/install.sh` | 公开 | 一键安装脚本（供新机器与外部助手沙箱拉取 `ahub`） | 返回 `text/x-sh` |
 | `GET /dl/bootstrap.md` | 公开 | 面向本地 Coding Agent 的节点安装、升级、配置初始化与系统服务托管二合一自举指南 | 返回 `text/markdown; charset=utf-8`（自动注入当前 `HUB_PUBLIC_URL`） |
 | `GET /dl/client-bootstrap.md` | 公开 | 面向外部助手（如 Grok Bot）与纯 `client` 调用端 Agent 的 CLI/Skill 安装、原地升级（`--no-restart`）、同机多 Bot 凭据隔离（`AHUB_TOKEN` / `AHUB_CONFIG_DIR`）与沙箱冷重建自愈指南 | 返回 `text/markdown; charset=utf-8`（自动注入当前 `HUB_PUBLIC_URL`，严禁引导执行 `ahub node` 守护子命令） |
-| `GET /dl/version.json` | 公开 | 最新版本及各平台 SHA-256 校验表（供 `ahub update` 使用） | 返回 `{version, released_at, assets: {darwin_arm64: {url, sha256}, ...}}` |
+| `GET /dl/version.json` | 公开 | 最新版本及各平台 SHA-256 校验表（供 `ahub update` 升级校验与 Web 控制台长驻标签页版本漂移轻提示读取） | 返回 `{version, released_at, assets: {darwin_arm64: {url, sha256}, ...}}` |
 | `GET /dl/ahub-<os>-<arch>` | 公开 | 分发编译好的静态 Go 二进制或重定向至 Release 资产 | 二进制流或 `302` |
-| `GET /skill/SKILL.md` | 公开 | 返回最新配套 Agent Skill 文档 | 返回 `text/markdown; charset=utf-8` |
+| `GET /skill/SKILL.md` | 公开 | 返回最新配套 Agent Skill 核心主文档（受 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A3 渐进披露约束，体积 `<= 2,500 B`） | 返回 `text/markdown; charset=utf-8` |
+| `GET /skill/references/:name` | 公开 | 按编译期静态白名单返回配套 Skill 按需扩展参考文档（如 `coordination-and-dag.md`，未知文件名返回 `404 NOT_FOUND`） | 返回 `text/markdown; charset=utf-8` |
 
 ### 2.5 原生活动与投递明细（`admin` Scope）
 
@@ -168,7 +169,9 @@
 | `POST /api/v1/board/messages/:id/answer` | **`admin`** | 对处于 `open` 的 `question` 独占 CAS 作答 | 请求 `{ selected_option?, answer_text?, actor_profile? }`（`AnswerBoardQuestionRequest`，`answer_text` 与 `selected_option` 至少提供一项）；非 `admin` 返回 `403 FORBIDDEN_SCOPE`；单语句 CAS 校验 `kind = 'question' AND question_state = 'open'`，冲突返回 `409 INVALID_STATE_TRANSITION`；写入 `kind = 'answer'` 消息、无剩余 `open` 问题时恢复 `previous_status`、异步入队 `{ kind: "discord_card_sync", source_kind: "board_message", source_id: :id }` 刷新对应 Discord 卡片（见 §4.6），返回 `200 { ok: true, topic, question, answer, cursor }`（`AnswerBoardQuestionResponse`）并广播 `board.question_answered` |
 | `GET /api/v1/board/events` | `admin`, `client` | 按 `?channel=&topic_id=&after_cursor=0&limit=100` 增量拉取协同事件游标流 | 响应 `200 { ok: true, events: BoardEvent[], next_cursor: number }`（`BoardEventsResponse`） |
 
-> **受控任务终态自动回写（`postSystemRunHandoffToBoard`）**：当绑定非空 `board_topic_id` 的受控 `Run` 通过 `/complete`、`/resolve`、`/cancel` 或 Cron `reapExpiredLeases` 进入终态（`done` / `failed` / `cancelled`）时，控制面在 Worker 内部调用 `postSystemRunHandoffToBoard`（以 `idempotency_key: "run-handoff:" + run.id` 去重），向目标主题追加一条脱敏 `kind = 'handoff'` 消息（`data` 含 `run_id`、`thread_id`、`plan_id`、`plan_key`、`status`、`node_id`、`workdir`、`agent`、`duration_ms`、`error_code`）并经 `NodeHub` 广播 `board.message_created`；系统自动回写**绝不**触发 `NOTIFY_QUEUE` 推送（即使原主题已被删除也不阻塞 `Run` 终态持久化）。
+> **受控任务终态自动回写（`postSystemRunHandoffToBoard`）**：当绑定非空 `board_topic_id` 的受控 `Run` 通过 `/complete`、`/resolve`、`/cancel` 或 Cron `reapExpiredLeases` 进入终态（`done` / `failed` / `cancelled`）时，控制面在 Worker 内部调用 `postSystemRunHandoffToBoard`（以 `idempotency_key: "run-handoff:" + run.id` 去重），向目标主题追加一条脱敏 `kind = 'handoff'` 消息（`data` 含 `run_id`、`thread_id`、`plan_id`、`plan_key`、`status`、`node_id`、`workdir`、`agent`、`duration_ms`、`error_code`）并经 `NodeHub` 广播 `board.message_created`；生成回写正文摘要前必须先将代码块外的 `[label](file://...)` 归一化为行内代码 `` `label` `` 并执行链接边界安全截断，严禁切出半截残缺 Markdown 链接（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0）；系统自动回写**绝不**触发 `NOTIFY_QUEUE` 推送（即使原主题已被删除也不阻塞 `Run` 终态持久化）。
+>
+> **扩展域冻结约束（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Gate B1）**：§2.3 中的 `POST /api/v1/plans`、`POST /api/v1/runs/:id/retry`、`result_schema` 以及本节 `/api/v1/board/*` 接口自 `2026-12-03` 起进入功能冻结期，在通过 `2027-01-02` 30 天实证留存门禁前不新增端点、请求字段或 Discord 交互耦合。
 
 ### 2.8 Discord Bot 指令台（RFC-0002 Slice A–D）
 
@@ -644,7 +647,7 @@ Link Button 的 `url` 为 `${HUB_PUBLIC_URL}${targetPath}`，`targetPath` 与 §
 | `SUBSCRIPTION_EXPIRED` | `notification_deliveries.error_code` | Push 网关返回 `404` / `410 Gone`，订阅已自动写入 `revoked_at` |
 | `PUSH_REJECTED_<status>` | `notification_deliveries.error_code` | Push 网关返回确定性客户端错误（如 `400`、`401`、`403`、`413`），不重试 |
 | `PUSH_UPSTREAM_TIMEOUT` | `notification_deliveries.error_code` | Push 网关返回 `429` / `5xx` 或网络超时，且 `5` 次退避重试均失败 |
-| `NO_MATCHING_CHANNELS` | `native_events.notify_error` | 无任何匹配的启用路由规则与 Web Push 订阅，`notify_status` 记为 `skipped` |
+| `NO_MATCHING_CHANNELS` | `native_events.notify_error` | 无任何匹配的启用路由规则与 Web Push 订阅，`notify_status` 记为 `skipped`（代表按预期仅静默归档入库的正常默认态，前端主时间线不作为异常警告展示） |
 | `SUPERSEDED_BY_NEWER_TURN` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件在静默防抖窗内被同 `(node_id, agent, native_session_id)` 的更新事件覆盖消解，`status` 记为 `skipped` |
 | `SESSION_COOLDOWN_ACTIVE` | `notification_deliveries.error_code` / `native_events.notify_error` | 非紧急原生事件命中同会话同通道冷却窗，已跳过外发（仍保留 Web 原生活动记录），`status` 记为 `skipped` |
 | `BARK_DELIVERY_FAILED` | `notification_deliveries.error_code` / `notification_channels.last_error_code` | Bark Server v2 投递被确定性拒绝（HTTP `4xx` 非 `429` 或 JSON `code >= 400`）或重试耗尽 |

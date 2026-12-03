@@ -1,6 +1,6 @@
 # 07 第一性原理评测框架（Eval Framework）
 
-本文档定义 `agent-hub` 的全栈评测与验证框架（含 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) 诚实守卫升级与 Wave E0–E3 防自欺底座治理），确保控制面、Go 二进制、配套 Skill 与 Web 控制台的每一项变更均由直击真实代码与真实运行时的客观门禁校验。
+本文档定义 `agent-hub` 的全栈评测与验证框架（含 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) 诚实守卫升级、Wave E0–E3 防自欺底座治理与 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) 元消融盲区修补），确保控制面、Go 二进制、配套 Skill 与 Web 控制台的每一项变更均由直击真实代码与真实运行时的客观门禁校验。
 
 ## 1. 第一性原理前提：测底座确定性，而非测底层大模型智商
 
@@ -74,6 +74,10 @@ Plane 1 不调用真实大模型。测试套件构建一个极轻量的 Go 替�
    - `evals/substrate/validate-schemas.mjs`（`make eval-schema`）负责 7 套 Draft 2020-12 Schema 的静态正反例与元校验；
    - `packages/contracts` 独立执行 `tsc --noEmit`（开启 `erasableSyntaxOnly` 与 `noUncheckedIndexedAccess`）及 `@ts-expect-error` 负向类型锁（`packages/contracts/test/negative-types.ts`），在编译期阻断非法状态枚举或越权契约字段；
    - Worker `make test-unit` 禁止使用手写 `sql.includes` 平行假库，全部统一运行在真实迁移链 `sqlite-d1.mjs` 之上，使用 Ajv 对真实 HTTP/WS 控制面运行时输出执行 `7/7` JSON Schema 校验（覆盖 `plan-create`、`run-create`、`run-record`、`native-event`、`board`、`discord` 与 `ws-frames`），配合 Go `cmd/ahub` + `internal/...` 黄金 JSON 往返测试与 `evals/fixtures/cassettes/` 脱敏实源边界夹具（覆盖 CLI/ACP 边缘转录流与 Discord/Bark 真实响应结构）保障跨语言与跨外部边界零漂移。
+3. **`Tier 0` 守护信令主循环与独立进程组防逃逸单测（[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A2）**：
+   - 元消融探针证实，仅测辅助函数会导致守护主循环与进程组强杀回归逃逸出 `< 10s` 的 `make eval-fast`。为此 `Tier 0` Go 单测强制包含两类快速闭环门禁：
+     - `internal/daemon` 基于本地回环 `httptest` WebSocket 的协议循环单测，直接锁定「`node.hello -> hub.welcome` 握手完成后无条件触发首轮 `POST /api/v1/nodes/:id/claim`（防断线积压饥饿 `M2`）」与「在线收到 `hub.wake` 帧后立即触发 `claim`（防唤醒丢失退化 `M1`）」；
+     - `internal/runner/procgroup_test.go` 独立进程组防孤儿单测，直接验证 `startManagedProcess` 与 `CLIDriver` 取消路径通过 `-pgid` 终止子进程与后台孙进程（防 `M7a`，解除对 `ACPDriver` 试点测试的单一路径寄生依赖）。
 
 ---
 
@@ -123,7 +127,7 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 1. **`Pass@1` 与 `Pass^3`（连续三次全过率，仅 `--driver live-cli`）**：在真实受测模型上对每个黄金场景连续独立运行 `3` 次（`N=3`），优先使用轻量模型档位测下限，门禁要求 `Pass^3 = 100%`。
 2. **`Wasted CLI Calls = 实际 CLI 调用次数 - 理论最少调用次数`（仅 `--driver live-cli`）**：目标全集均值 `<= 0.2`。一旦某个场景出现重复尝试，**优先重构 CLI 参数名与结构化报错提示文案，其次才精简微调 `SKILL.md`**，禁止靠堆砌超长说明书掩盖设计别扭。
 3. **`Protocol Violation Rate`（协议违规率）**：统计出现手拼 `curl /api/...`、Shell `sleep` 轮询、擅自附加 `--no-sandbox`、`webhook_armed: true` 后仍查询任务状态的比例。门禁要求严格等于 `0%`。
-4. **`Orchestration Token Tax`（编排额外 Token 开销）**：按 `Orchestration Token Tax = (skill_bytes + envelope_bytes) / 4 < 2,500`（即总字节 `< 10,000 B`）统计单次场景加载 `SKILL.md` 与读写 CLI JSON 信封消耗的上下文开销（使用紧凑序列化 `separators=(",", ":")` 避免格式化空格虚增）。其中非 `board` 受控执行命令剥离可变长业务输入与输出载荷（`prompt`、`output_preview`、`output_md`、`result`、`result_schema`）；对应地，`ahub board` 协同板命令剥离可变用户任务载荷正文（`text_md` 与 `data` 字段）。同时保持 `skills/ahub/SKILL.md <= 4,500 B` 且 `ahub board post|ask|wait --json` 省略冗余 `topic.latest_handoff`、增量读取配合小 `--limit`/`--after`，确保即便**不剥离** `text_md`/`data` 的紧凑 3 步 `ahub board` 场景（`post` + `read` + `ask --wait`）总计亦稳定低于 `2,500 tokens`（`< 10,000 B`）。
+4. **`Orchestration Token Tax`（编排额外 Token 开销，含 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A3 渐进披露门禁）**：按 `Orchestration Token Tax = (loaded_skill_bytes + envelope_bytes) / 4 < 2,500`（即总字节 `< 10,000 B`）统计单次场景加载技能文件与读写 CLI JSON 信封消耗的上下文开销（使用紧凑序列化 `separators=(",", ":")` 避免格式化空格虚增）。其中核心主文件 `skills/ahub/SKILL.md` 硬上限收紧为 **`<= 2,500 B`**（常驻受控执行场景 `E-01`–`E-08` 仅计核心 `SKILL.md`），按需扩展参考 `skills/ahub/references/coordination-and-dag.md` 上限为 `<= 3,000 B`（进阶场景 `E-09`–`E-15` 在 `cli-contract-replay` 下按同时加载主文件与参考文件诚实计税，`live-cli` 按沙箱实际读取文件计税）。非 `board` 受控执行命令剥离可变长业务输入与输出载荷（`prompt`、`output_preview`、`output_md`、`result`、`result_schema`）；对应地，`ahub board` 协同板命令剥离可变用户任务载荷正文（`text_md` 与 `data` 字段），且 `ahub board post|ask|wait --json` 省略冗余 `topic.latest_handoff`、增量读取配合小 `--limit`/`--after`，确保即便**不剥离** `text_md`/`data` 的紧凑 3 步 `ahub board` 场景（`post` + `read` + `ask --wait`）总计亦稳定低于 `2,500 tokens`（`< 10,000 B`）。
 
 ---
 
@@ -148,7 +152,7 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 - **PR / Push CI 冒烟门禁（`make eval-ui-smoke`）**：构建 `apps/web/dist-eval` 后执行 `--phase=smoke` 核心冒烟切片（覆盖登录、主工作台、协同板、待决收件箱、执行台 Runs 与移动端视口主路径，目标耗时 `15–30s`），接入 `.github/workflows/ci.yml` 随每次 PR 与 `main` 推送自动门禁。
 - **本地与发版前全量回归（`make eval-ui`）**：独立构建 `apps/web/dist-eval` 后完整执行全部 10 个阶段模块（不再串行重跑 `eval-fast`），目标耗时 `<= 120s`，验证以下六项运行时硬指标（含 `@dnd-kit` 4 列看板拖拽、移动端分段胶囊降级、跨频道「近期动态」与 `J`/`K`/`1`–`4`/`Enter`/`Esc` 快捷键断言）：
 
-1. **UI 与 D1 状态 100% 等价（含存量「执行台」零回归）**：校验顶栏三工作区切换（`协同板` 默认 / `待决收件箱` / `执行台`）；在「执行台」保留既有全部 `data-testid` 与右栏 5-Tab 严格 DOM 顺序下模拟完整核心路径（选择在线节点与工作区 -> `Enter` 发送任务 -> 实时接收流式输出 -> `@dnd-kit` 拖拽重排两条 `queued` 任务 -> 强断 WebSocket 再自动重连 -> 点击「级联终止」），每一步比对 DOM 呈现文本/顺序与 D1 API 真实快照完全一致，且浏览器 `console.error` 与未捕获异常数 `== 0`。
+1. **UI 与 D1 状态 100% 等价（Execution & Activity-First 首屏与深链兼容）**：校验默认首屏落入「执行台」（`runs`，[RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A1）及顶栏工作区/待决抽屉切换与 `?workspace=board`、`?workspace=inbox` 深链兼容；断言 `.ahub-markdown` 内 `file://` 本地链接全部降级为行内 `<code>` 标签（`a[href=""]` 与 `a[href^="file:"]` 数量 `== 0`）；在「执行台」保留既有全部 `data-testid` 与右栏 5-Tab 严格 DOM 顺序下模拟完整核心路径（选择在线节点与工作区 -> `Enter` 发送任务 -> 实时接收流式输出 -> `@dnd-kit` 拖拽重排两条 `queued` 任务 -> 强断 WebSocket 再自动重连 -> 点击「级联终止」），每一步比对 DOM 呈现文本/顺序与 D1 API 真实快照完全一致，且浏览器 `console.error` 与未捕获异常数 `== 0`。
 2. **协同板、待决收件箱与 Slice 2/3 执行台渲染等价（Phase 4c & Phase 4d）**：在「协同板」验证左栏频道树计数、时间线消息（含受控任务自动回写的 `[run]` 摘要点击直跳「执行台」目标 `Run`）、右栏最新 `handoff` 交接快照、`关联受控 Runs` 列表与 `admin` 一键作答；在「执行台」验证 Phase 4c（`waiting` 徽标与 `blocked_reason` 提示、Tab 3 `lineage` DAG 依赖展示及失败任务「重试任务」操作）与 Phase 4d（`labels` 标签芯片渲染与 `?label=k=v` 筛选结果与 D1 一致、结构化 `result` JSON 视图展示、以及 `RESULT_SCHEMA_MISMATCH` 错误横幅展示且仍保持下方 `output_md` 完整可见）；在「待决收件箱」验证跨三域（协同板 `open` 提问 + 受控 `needs_approval` + 原生 `open` 互动）聚合计数与操作同步；同时验证 `client` Scope 登录下网络层 `403` 数为 `0`。
 3. **高频流式内存与缓冲上限压测**：通过 `emit_ndjson:2000:5` 向前端单会话连续注入 `2,000` 条实时事件，断言 `zustand` 活跃事件环形缓冲长度严格被钳制在 `<= 500` 条、`task-store` 在淘汰或超出历史窗口时同步清理 `eventsByRunId` 与 `fullOutputByRunId`（遵循历史终态 LRU 上限），并通过 CDP `Performance.getMetrics` 实测切换会话与 GC 后 `JSHeapUsedSize` 增量受控不单调泄漏。
 4. **数值排版零抖动（`CLS == 0`）**：流式刷新耗时计时器与并发数期间，测量累计布局偏移 `Cumulative Layout Shift == 0`。
@@ -207,6 +211,7 @@ Plane 2 不使用主观 LLM 裁判打分，完全由脚本解析透明录制日�
 | **MG-13（Discord 过期卡片）** | 临时把领域 `409` / `404` 当作普通错误回执而不改写原卡片，或在 `rty` 前跳过替代任务存在性检查 | 原卡片保留动作按钮或生成第二个替代 `Run`，`I-21` 立即失败 |
 | **MG-14（Wave 1 真实状态机、7/7 运行时 Schema 与真实 `I-2`/`I-4`/`I-7`）** | 临时破坏 `db.ts` 终态 CAS 守卫或 `active_runs_count` 同步、破坏 Discord/NativeEvent 运行时响应字段，或跳过断连 `claim` 补领 | `apps/hub-worker/test/run-lifecycle-property.test.mjs`、Worker 7/7 运行时 Ajv 校验或 `evals/substrate` `I-2`/`I-4`/`I-7` 立即报错标红 |
 | **MG-15（Wave E0–E3 严格 D1 绑定、邻域 `tabular-nums`、不可变边界与缓存回收）** | 向 SQL `.bind()` 传 `undefined` 或插入孤儿外键、在兄弟组件漏写 `tabular-nums`、在同一业务提交混改 `evals/`、或在 `mergeSnapshotRuns` 漏删淘汰 Run 的 `eventsByRunId` | `sqlite-d1.mjs` 抛 `D1_TYPE_ERROR` / `FOREIGN KEY constraint failed`、`lint-hygiene.mjs` 精确指认漏标组件行号、`check-eval-immutability.mjs` 阻断混改提交、`wave0-web.test.mjs` 与 CDP `JSHeapUsedSize` 门禁报错标红 |
+| **MG-16（RFC-0004 Wave A0/A2 子代理拦截、Markdown 本地链接与 Tier 0 逃逸门禁）** | 在 `native_emit.go` 恢复 `LastUserInput == ""` 短路条件、移除 `markdown-components.tsx` 对 `file://` 链接的 `<code>` 降级、注释 `daemon.go` 握手后 `claimAndSpawn`（`M2`）或 `case "hub.wake":`（`M1`），或将 `procgroup_posix.go` 退化为仅杀父进程 PID（`M7a`） | `internal/cli` 子代理单测、Web Markdown 渲染测试、`internal/daemon` 回环协议单测与 `internal/runner/procgroup_test.go` 在 `< 10s` 的 `make eval-fast` 中立即报错标红 |
 
 ### 5.3 评测资产目录结构
 
