@@ -44,7 +44,6 @@ const (
 
 var (
 	boardChannelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$`)
-	actorProfileRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._@-]{0,39}$`)
 	sourceNodeRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 	boardWSPingInterval   = 25 * time.Second
@@ -1199,17 +1198,6 @@ func newBoardClient(g globalOpts) (*api.Client, error) {
 	return api.NewClient(hubURL, token), nil
 }
 
-func boardValueFlags(longFlags ...string) map[string]bool {
-	m := make(map[string]bool, len(longFlags)*2)
-	for _, lf := range longFlags {
-		m[lf] = true
-		if strings.HasPrefix(lf, "--") {
-			m[lf[1:]] = true
-		}
-	}
-	return m
-}
-
 func parseBoardChannelAndTextPos(pos []string, allowChannelOmitted bool) (string, []string, error) {
 	if allowChannelOmitted {
 		if len(pos) == 0 {
@@ -1234,20 +1222,6 @@ func validateBoardChannel(raw string) (string, error) {
 	return ch, nil
 }
 
-func resolveActorProfile(flagVal string) (string, error) {
-	profile := strings.TrimSpace(flagVal)
-	if profile == "" {
-		profile = strings.TrimSpace(os.Getenv("AHUB_PROFILE"))
-	}
-	if profile == "" {
-		return "", nil
-	}
-	if !actorProfileRe.MatchString(profile) {
-		return "", fmt.Errorf("invalid actor profile %q (must match ^[a-z0-9][a-z0-9._@-]{0,39}$)", profile)
-	}
-	return profile, nil
-}
-
 func validateSourceNode(raw string) (string, error) {
 	node := strings.TrimSpace(raw)
 	if node == "" {
@@ -1257,17 +1231,6 @@ func validateSourceNode(raw string) (string, error) {
 		return "", fmt.Errorf("invalid --node %q (must match ^[a-z0-9][a-z0-9_-]*$ and <= %d chars)", node, boardChannelMaxLen)
 	}
 	return node, nil
-}
-
-func validateIdempotencyKey(raw string) (string, error) {
-	k := strings.TrimSpace(raw)
-	if k == "" {
-		return "", nil
-	}
-	if len(k) < 8 || len(k) > 128 {
-		return "", errors.New("--idempotency-key must be 8..128 characters")
-	}
-	return k, nil
 }
 
 func isValidBoardPostKind(kind string) bool {

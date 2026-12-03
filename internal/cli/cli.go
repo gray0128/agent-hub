@@ -34,20 +34,6 @@ type globalOpts struct {
 	JSON  bool
 }
 
-type stringSliceFlag []string
-
-func (s *stringSliceFlag) String() string {
-	return strings.Join(*s, ",")
-}
-
-func (s *stringSliceFlag) Set(v string) error {
-	trimmed := strings.TrimSpace(v)
-	if trimmed != "" {
-		*s = append(*s, trimmed)
-	}
-	return nil
-}
-
 func Execute(args []string, version string) int {
 	g, rest := extractGlobalFlags(args)
 	if len(rest) == 0 {
@@ -109,65 +95,6 @@ func Execute(args []string, version string) int {
 	default:
 		return failUsage(g.JSON, fmt.Sprintf("unknown subcommand %q", sub))
 	}
-}
-
-func extractGlobalFlags(args []string) (globalOpts, []string) {
-	var g globalOpts
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			out = append(out, args[i:]...)
-			break
-		}
-		if a == "--json" {
-			g.JSON = true
-			continue
-		}
-		if strings.HasPrefix(a, "--url=") {
-			g.URL = strings.TrimPrefix(a, "--url=")
-			continue
-		}
-		if a == "--url" && i+1 < len(args) {
-			g.URL = args[i+1]
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "--token=") {
-			g.Token = strings.TrimPrefix(a, "--token=")
-			continue
-		}
-		if a == "--token" && i+1 < len(args) {
-			g.Token = args[i+1]
-			i++
-			continue
-		}
-		out = append(out, a)
-	}
-	return g, out
-}
-
-func parseFlagsFlexible(fs *flag.FlagSet, args []string, valueFlags map[string]bool) error {
-	reordered := make([]string, 0, len(args))
-	pos := make([]string, 0, 4)
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i:]...)
-			break
-		}
-		if a == "-" || !strings.HasPrefix(a, "-") {
-			pos = append(pos, a)
-			continue
-		}
-		reordered = append(reordered, a)
-		if !strings.Contains(a, "=") && valueFlags[a] && i+1 < len(args) {
-			reordered = append(reordered, args[i+1])
-			i++
-		}
-	}
-	reordered = append(reordered, pos...)
-	return fs.Parse(reordered)
 }
 
 func newClient(g globalOpts) (*api.Client, error) {
@@ -352,17 +279,6 @@ func runNodes(g globalOpts, args []string) int {
 		}
 	}
 	return api.ExitOK
-}
-
-type strictStringSliceFlag []string
-
-func (s *strictStringSliceFlag) String() string {
-	return strings.Join(*s, ",")
-}
-
-func (s *strictStringSliceFlag) Set(v string) error {
-	*s = append(*s, v)
-	return nil
 }
 
 func runRun(g globalOpts, args []string) int {
