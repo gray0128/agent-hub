@@ -1,7 +1,7 @@
 # RFC-0004：第一性原理消融驱动的噪声治理、首屏重心复位与扩展域冻结门禁
 
-- **状态**：`Accepted`（契约已确认，待按 Wave A0–A3 与 Gate B1 分步实施）
-- **来源审查报告**：[2026-12-03-first-principles-ablation-study.md](../../reviews/pending/2026-12-03-first-principles-ablation-study.md)（`REV-20261203-ABLATION`）
+- **状态**：`Implemented (Wave A0–A3); Gate B1 Active until 2027-01-02`（Wave A0/A2/A3/A1 本地实施与三平面门禁全部闭环；Gate B1 冻结纪律持续生效至 `2027-01-02` 实证复盘）
+- **来源审查报告**：[2026-12-03-first-principles-ablation-study.md](../../reviews/resolved/2026-12-03-first-principles-ablation-study.md)（`REV-20261203-ABLATION`）
 - **创建日期**：2026-12-03
 - **前置基线**：`v0.4.0`（[RFC-0003](RFC-0003-architecture-consolidation.md) Wave 0–4 + 评测防自欺底座 Wave E0–E3，D1 迁移链 `0001`–`0014`）
 - **同步受控契约**：[01-architecture.md](../01-architecture.md)、[02-data-and-state-contracts.md](../02-data-and-state-contracts.md)、[03-api-and-ws-protocol.md](../03-api-and-ws-protocol.md)、[04-ahub-cli-and-node-daemon.md](../04-ahub-cli-and-node-daemon.md)、[05-web-frontend-spec.md](../05-web-frontend-spec.md)、[06-roadmap-and-verification.md](../06-roadmap-and-verification.md)、[07-eval-framework.md](../07-eval-framework.md)

@@ -2,17 +2,15 @@
 
 ## Todo
 
-- [ ] `RFC-0004 Wave A0`（[RFC-0004 §3.1](./docs/rfcs/RFC-0004-ablation-driven-simplification.md#31-wave-a0真机高频噪声止血与渲染缺陷修复)）：修复 `ahub native-emit` 对 `agy` 子代理过滤的 `LastUserInput == ""` 短路、Web Markdown `file://` / 空 `href` 降级为内联 `<code>` 与交接摘要链接边界截断、静默处理原生活动默认仅归档 `NO_MATCHING_CHANNELS` 及前端构建版本漂移轻提示
-- [ ] `RFC-0004 Wave A2`（[RFC-0004 §3.3](./docs/rfcs/RFC-0004-ablation-driven-simplification.md#33-wave-a2tier-0-快速门禁盲区修补与-go-cli-共享参数解耦)）：补齐 `internal/daemon` 回环 WS 握手补领（`M2`）与 `hub.wake` 唤醒（`M1`）单测、独立 `internal/runner/procgroup_test.go`（`M7a`），并将跨子命令共享标志辅助函数抽离至 `internal/cli/flags.go`
-- [ ] `RFC-0004 Wave A3`（[RFC-0004 §3.4](./docs/rfcs/RFC-0004-ablation-driven-simplification.md#34-wave-a3配套-skillmd-渐进披露与编排-token-税压降)）：将 `skills/ahub/SKILL.md` 压至 `<= 2,500 B`，低频 `board`/`plan`/`retry`/`--result-schema` 细则下沉至 `skills/ahub/references/coordination-and-dag.md`，同步 `go:embed`、`ahub skill install`、`/skill/references/:name` 与 Plane 2 沙箱挂载
-- [ ] `RFC-0004 Wave A1`（[RFC-0004 §3.2](./docs/rfcs/RFC-0004-ablation-driven-simplification.md#32-wave-a1web-信息架构重心复位按需水合与跨栏去重)）：Web 首屏默认切回 `runs`（Execution & Activity-First）、`BoardWorkspace` 懒加载与 `/api/v1/board/*` 按需水合、`PendingInbox` 收敛为顶栏按需抽屉、`原生活动` 右栏自动避让、左栏节点目录默认折叠与跨栏同屏去重
 - [ ] `RFC-0004 Gate B1`（`2027-01-02` 到期复盘，[RFC-0004 §3.5](./docs/rfcs/RFC-0004-ablation-driven-simplification.md#35-gate-b1低频扩展域功能冻结与-30-天实证留存门禁2027-01-02)）：冻结 `Board`、`Plans/DAG`、`Result Schema` 功能扩张与 `ACPDriver` 单试点范围；`2027-01-02` 复盘 30 天自然非测试业务采用量，低于 `< 5` 条阈值时启动 `json-schema-subset.ts` 与弃用列（`artifact_r2_key`、`remote_control_url`）退场提案
 
 ## Doing
 
-（当前无本地进行中编码事项；[RFC-0004](./docs/rfcs/RFC-0004-ablation-driven-simplification.md) 及 `docs/01`–`07` 正式契约已完成同步转化，待按 Wave A0 → A2 → A3 → A1 分步实施）
+（当前无本地进行中编码事项；`RFC-0004 Wave A0–A3` 本地实施与全量门禁已闭环，等待用户显式确认后再推送远端或部署发版）
 
 ## Done
+
+- [x] `RFC-0004 Wave A0–A3`（本地完成，`64209b3` / `d5f773a` / `357f7b4` / `84274ac` / `a857fce`，[RFC-0004](./docs/rfcs/RFC-0004-ablation-driven-simplification.md)）：完成 `agy` 子代理过滤无条件轨迹拦截、`file://` Markdown 内联代码降级与链接边界安全截断、`NO_MATCHING_CHANNELS` 静默归档去警报化与 `/dl/version.json` 版本漂移轻提示；补齐 `internal/daemon` 回环 `M1`/`M2`、`internal/runner/procgroup_test.go` `M7a`（通过 MG-16 五组必败变异）与 `internal/cli/flags.go` 解耦；拆分 `skills/ahub/SKILL.md`（`2,366 B`）+ `references/coordination-and-dag.md`（`2,178 B`）并上线 `GET /skill/references/:name`；完成 Web 首屏切换至 `runs`（Execution & Activity-First）、`BoardWorkspace` 懒加载、消除首屏 `/api/v1/board/*` 盲目预取、`PendingInbox` 顶栏抽屉化、原生活动自动收起右栏、节点目录默认折叠与跨栏去重，通过 `eval-fast`、`eval-ui-smoke`、`eval-ui`（11 阶段 `CLS=0`）、`eval-substrate`、`eval-contract`（`15/15`）、`build-web`、`build-cross` 与 `check-eval-immutability.mjs`
 
 - [x] `v0.4.0` 与评测底座防自欺治理 Wave E0–E3（`5d48d55`..`4f86844`）：完成远端 D1 `0013` / `0014` 迁移与生产发布、落地双通道 `evals/` 不可变守卫与 `eval-selftest`、统一严格 `sqlite-d1` 迁移链属性测试并退役平行 Mock DB、`dist-eval` 构建隔离与全站完整 `YYYY-MM-DD HH:mm:ss` 时间戳
 
