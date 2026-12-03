@@ -473,6 +473,14 @@ test("Bot registration validates at the boundary, verifies with Discord and neve
   const runOpts = put.body[0].options[0].options;
   const firstOptional = runOpts.findIndex((o) => !o.required);
   assert.ok(runOpts.slice(firstOptional).every((o) => !o.required), "required options precede optional ones");
+  for (const optName of ["model", "effort"]) {
+    const opt = runOpts.find((o) => o.name === optName);
+    assert.ok(opt, `expected run option '${optName}'`);
+    assert.equal(opt.required, undefined);
+    assert.equal(opt.autocomplete, true);
+    assert.equal(opt.choices, undefined);
+    assert.ok(opt.description.length > 0 && opt.description.length <= 100);
+  }
 
   for (const text of responses) {
     assert.equal(text.includes(TOKEN_ADMIN_BOT), false);
@@ -1931,4 +1939,206 @@ test("Done run Discord card and /ahub status <run_id> render full formatted outp
   assert.ok(statusDesc.includes("已为三台主机安装完成并验证通过。"));
   assert.ok(statusDesc.includes("- **MacMini**：状态：tracked"));
   assert.equal(statusDesc.includes("ghp_123456789012345678901234567890123456"), false);
+});
+
+test("Run model and effort autocomplete match node agent capabilities, stay optional, and fail closed", async (t) => {
+  const { h, mock, send } = await setup(t);
+
+  const longOver100Id = "codebuddy-oversized-model-" + "x".repeat(85);
+  const extraCodebuddyModels = Array.from({ length: 26 }, (_, i) => ({
+    id: `cb-extra-${String(i + 1).padStart(2, "0")}`,
+    label: `Extra Model ${i + 1}`,
+    efforts: []
+  }));
+
+  await upsertNodeHello(h.db, "macmini", {
+    version: "0.5.0",
+    os: "darwin",
+    arch: "arm64",
+    max_concurrency: 4,
+    capabilities: {
+      aliases: {
+        hydrogen: "gemini-4-hydrogen-high",
+        carbon: "gemini-4-carbon-high",
+        flash: "deepseek-v4.1-flash"
+      },
+      agents: {
+        agy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "gemini-4-hydrogen",
+          default_effort: "high",
+          models: [
+            { id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "medium", "high"], default_effort: "high" },
+            { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"], default_effort: "high" },
+            { id: "gemini-pro-orchestrator", label: "Orchestrator", efforts: [] }
+          ]
+        },
+        codebuddy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "deepseek-v4.1-flash",
+          models: [
+            { id: "hy4std", label: "Hy4", efforts: ["high"], default_effort: "high" },
+            { id: "deepseek-v4.1-flash", label: "DeepSeek-V4.1-Flash", efforts: ["low", "high", "max"], default_effort: "high" },
+            { id: "space-bunny", label: "Space-Bunny", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: "max" },
+            { id: "deepseek-v4-pro", label: "DeepSeek-V4-Pro", efforts: [] },
+            { id: longOver100Id, label: "Too Long ID", efforts: ["high"] },
+            ...extraCodebuddyModels
+          ]
+        },
+        "disabled-agent": {
+          enabled: false,
+          available: true,
+          protocol: "cli",
+          default_model: "m1",
+          models: [{ id: "m1", label: "M1", efforts: ["low"] }]
+        }
+      }
+    },
+    workspaces: [{ key: "demo", path: "/Users/demo/workspace/demo" }]
+  });
+
+  // 1) Model autocomplete for codebuddy: empty query pins default model first, skips >100-char ID, caps at 25.
+  const cbModelsEmpty = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: "codebuddy", model: { value: "", focused: true } }) })
+  );
+  const cbChoices = cbModelsEmpty.json.data.choices;
+  assert.equal(cbChoices.length, 25);
+  assert.equal(cbChoices[0].value, "deepseek-v4.1-flash");
+  assert.ok(cbChoices[0].name.endsWith(" · 默认"));
+  assert.ok(cbChoices.every((c) => c.value.length <= 100 && c.value !== longOver100Id));
+
+  // Alias & substring search for agy / codebuddy models
+  const agyModelAlias = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: "agy", model: { value: "carbon", focused: true } }) })
+  );
+  assert.deepEqual(
+    agyModelAlias.json.data.choices.map((c) => c.value),
+    ["gemini-4-carbon"]
+  );
+
+  const cbModelAlias = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: "codebuddy", model: { value: "flash", focused: true } }) })
+  );
+  assert.equal(cbModelAlias.json.data.choices[0].value, "deepseek-v4.1-flash");
+
+  // 2) Effort autocomplete: tracks selected model's tiers, falls back to agent default_model when omitted, returns [] when unsupported.
+  const cbEffortSpaceBunny = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, {
+      data: command("run", { node: "macmini", agent: "codebuddy", model: "space-bunny", effort: { value: "", focused: true } })
+    })
+  );
+  assert.deepEqual(
+    cbEffortSpaceBunny.json.data.choices,
+    [
+      { name: "low", value: "low" },
+      { name: "medium", value: "medium" },
+      { name: "high", value: "high" },
+      { name: "xhigh", value: "xhigh" },
+      { name: "max · 默认", value: "max" }
+    ]
+  );
+
+  const agyEffortDefaultModel = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, {
+      data: command("run", { node: "macmini", agent: "agy", effort: { value: "", focused: true } })
+    })
+  );
+  assert.deepEqual(
+    agyEffortDefaultModel.json.data.choices,
+    [
+      { name: "low", value: "low" },
+      { name: "medium", value: "medium" },
+      { name: "high · 默认", value: "high" },
+      { name: "xhigh", value: "xhigh" }
+    ]
+  );
+
+  const cbEffortTyped = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 4, {
+      data: command("run", { node: "macmini", agent: "codebuddy", model: "space-bunny", effort: { value: "hi", focused: true } })
+    })
+  );
+  assert.deepEqual(
+    cbEffortTyped.json.data.choices.map((c) => c.value),
+    ["high", "xhigh"]
+  );
+
+  for (const [agent, model] of [
+    ["agy", "gemini-pro-orchestrator"],
+    ["codebuddy", "deepseek-v4-pro"]
+  ]) {
+    const emptyEffort = await send(
+      APP_ADMIN,
+      interaction(APP_ADMIN, 4, {
+        data: command("run", { node: "macmini", agent, model, effort: { value: "", focused: true } })
+      })
+    );
+    assert.deepEqual(emptyEffort.json.data.choices, [], `${agent}:${model} has no effort tiers`);
+  }
+
+  // 3) Fail-closed visibility & allowlist guards on model/effort autocomplete
+  for (const [appId, payload] of [
+    [APP_CLIENT, interaction(APP_CLIENT, 4, { data: command("run", { node: "mbp", agent: "agy", model: { value: "", focused: true } }) })],
+    [APP_CLIENT, interaction(APP_CLIENT, 4, { data: command("run", { node: "mbp", agent: "agy", effort: { value: "", focused: true } }) })],
+    [APP_ADMIN, interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: "disabled-agent", model: { value: "", focused: true } }) })],
+    [APP_ADMIN, interaction(APP_ADMIN, 4, { data: command("run", { node: "macmini", agent: "undeclared", effort: { value: "", focused: true } }) })]
+  ]) {
+    const res = await send(appId, payload);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { type: 8, data: { choices: [] } });
+  }
+
+  // 4) Optional submission (omitting model & effort), explicit selection, and invalid effort rejection at draft creation
+  const optionalCmd = interaction(APP_ADMIN, 2, {
+    data: command("run", { node: "macmini", workdir: "demo", agent: "codebuddy", prompt: "run with defaults" })
+  });
+  await send(APP_ADMIN, optionalCmd);
+  await send(APP_ADMIN, interaction(APP_ADMIN, 3, { data: { custom_id: `ahub:v1:run:${optionalCmd.id}:confirm` } }));
+  const optionalRun = h.db.sqlite.prepare("SELECT agent, model, effort FROM runs WHERE idempotency_key = ?").get(`run:discord:${optionalCmd.id}`);
+  assert.deepEqual({ ...optionalRun }, { agent: "codebuddy", model: "", effort: "" });
+
+  const explicitCmd = interaction(APP_ADMIN, 2, {
+    data: command("run", {
+      node: "macmini",
+      workdir: "demo",
+      agent: "codebuddy",
+      model: "deepseek-v4.1-flash",
+      effort: "max",
+      prompt: "run with explicit model and effort"
+    })
+  });
+  await send(APP_ADMIN, explicitCmd);
+  await send(APP_ADMIN, interaction(APP_ADMIN, 3, { data: { custom_id: `ahub:v1:run:${explicitCmd.id}:confirm` } }));
+  const explicitRun = h.db.sqlite.prepare("SELECT agent, model, effort FROM runs WHERE idempotency_key = ?").get(`run:discord:${explicitCmd.id}`);
+  assert.deepEqual({ ...explicitRun }, { agent: "codebuddy", model: "deepseek-v4.1-flash", effort: "max" });
+
+  const draftsBeforeBad = h.count("SELECT COUNT(*) AS n FROM discord_run_drafts");
+  const badEffortRes = await send(
+    APP_ADMIN,
+    interaction(APP_ADMIN, 2, {
+      data: command("run", {
+        node: "macmini",
+        workdir: "demo",
+        agent: "codebuddy",
+        effort: "turbo",
+        prompt: "invalid effort"
+      })
+    })
+  );
+  assert.equal(badEffortRes.json.type, 4);
+  assert.equal(badEffortRes.json.data.flags, 64);
+  assert.match(badEffortRes.json.data.content, /Unsupported effort 'turbo'/);
+  assert.equal(h.count("SELECT COUNT(*) AS n FROM discord_run_drafts"), draftsBeforeBad);
 });

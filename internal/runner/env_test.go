@@ -85,6 +85,11 @@ func TestBuildBaseSanitizedEnvCaseInsensitiveAndClaudeConfigDir(t *testing.T) {
 	t.Setenv("SystemRoot", `C:\Windows`)
 	t.Setenv("ComSpec", `C:\Windows\System32\cmd.exe`)
 	t.Setenv("CLAUDE_CONFIG_DIR", "/tmp/custom-claude-dir")
+	t.Setenv("CODEBUDDY_CONFIG_DIR", "/tmp/custom-codebuddy-dir")
+	t.Setenv("PI_CODING_AGENT_DIR", "/tmp/custom-pi-dir")
+	t.Setenv("CODEBUDDY_API_KEY", "cb-secret-key-must-be-stripped")
+	t.Setenv("CODEBUDDY_AUTH_TOKEN", "cb-secret-token-must-be-stripped")
+	t.Setenv("CODEBUDDY_IS_SANDBOX", "1")
 	t.Setenv("xdg_cache_home", "/tmp/xdg-cache")
 	t.Setenv("ahub_token", "ahub_nod_lowercase_secret")
 	t.Setenv("Ahub_Result_File", "/tmp/mixed-case-result.json")
@@ -113,6 +118,17 @@ func TestBuildBaseSanitizedEnvCaseInsensitiveAndClaudeConfigDir(t *testing.T) {
 	}
 	if exact["CLAUDE_CONFIG_DIR"] != "/tmp/custom-claude-dir" {
 		t.Fatalf("expected CLAUDE_CONFIG_DIR preserved, got %q", exact["CLAUDE_CONFIG_DIR"])
+	}
+	if exact["CODEBUDDY_CONFIG_DIR"] != "/tmp/custom-codebuddy-dir" {
+		t.Fatalf("expected CODEBUDDY_CONFIG_DIR preserved, got %q", exact["CODEBUDDY_CONFIG_DIR"])
+	}
+	if exact["PI_CODING_AGENT_DIR"] != "/tmp/custom-pi-dir" {
+		t.Fatalf("expected PI_CODING_AGENT_DIR preserved, got %q", exact["PI_CODING_AGENT_DIR"])
+	}
+	for _, secretKey := range []string{"codebuddy_api_key", "codebuddy_auth_token", "codebuddy_is_sandbox"} {
+		if _, leaked := lower[secretKey]; leaked {
+			t.Fatalf("expected %s stripped from base sanitized env", secretKey)
+		}
 	}
 	if exact["xdg_cache_home"] != "/tmp/xdg-cache" {
 		t.Fatalf("expected case-insensitive XDG_* prefix preserved, got %q", exact["xdg_cache_home"])

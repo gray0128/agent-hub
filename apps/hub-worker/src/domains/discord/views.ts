@@ -1,4 +1,11 @@
-import { ACTIVE_RUN_STATUSES, NODE_ID_RE } from "@ahub/contracts";
+import {
+  ACTIVE_RUN_STATUSES,
+  AGENT_NAME_RE,
+  NODE_ID_RE,
+  resolveAgentCatalog,
+  resolveAliasedModelId,
+  resolveEffortState
+} from "@ahub/contracts";
 import { isNodeVisibleToPrincipal } from "../../auth";
 import { redactSecrets } from "../../redact";
 import { getAllowedAgentsForNode } from "../../shared/db-helpers";
@@ -15,7 +22,7 @@ import {
   type DiscordMessage,
   formatMarkdownForDiscord
 } from "../../shared/notify-formatting";
-import type { AuthPrincipal, Env, RunRecord, WorkspaceEntry } from "../../types";
+import type { AuthPrincipal, Env, NodeRecord, RunRecord, WorkspaceEntry } from "../../types";
 import { listNativeEvents } from "../native-activity/repo";
 import { getNodeById, listNodes } from "../nodes/repo";
 import { getRunById, listRuns } from "../runs/repo";
@@ -296,6 +303,125 @@ function rankWorkspaces(
   return scored.slice(0, 25).map((item) => item.ws);
 }
 
+const DEFAULT_CHOICE_SUFFIX = " · 默认";
+const DISCORD_CHOICE_VALUE_MAX = 100;
+
+function formatDefaultChoiceName(base: string, isDefault: boolean): string {
+  if (!isDefault) return truncateChars(base, 100);
+  return `${truncateChars(base, 100 - DEFAULT_CHOICE_SUFFIX.length)}${DEFAULT_CHOICE_SUFFIX}`;
+}
+
+function modelMatchTier(candidates: ReadonlyArray<string>, q: string): number {
+  let best = -1;
+  for (const raw of candidates) {
+    const lower = raw.toLowerCase();
+    if (!lower) continue;
+    if (lower === q) return 0;
+    if (lower.startsWith(q)) {
+      best = best < 0 || 1 < best ? 1 : best;
+    } else if (lower.includes(q)) {
+      best = best < 0 || 2 < best ? 2 : best;
+    }
+  }
+  return best;
+}
+
+export function rankModelChoices(node: NodeRecord, agent: string, typed: string): Choice[] {
+  const catalog = resolveAgentCatalog(node, agent);
+  const models =
+    catalog.models.length > 0
+      ? catalog.models
+      : catalog.defaultModel
+        ? [{ id: catalog.defaultModel, label: catalog.defaultModel, efforts: [] }]
+        : [];
+  if (models.length === 0) return [];
+
+  const defaultModelId = resolveAliasedModelId(node, catalog.defaultModel, models);
+  const aliasesByModelId = new Map<string, string[]>();
+  const aliases = node.capabilities.aliases;
+  if (aliases && typeof aliases === "object") {
+    for (const [alias, target] of Object.entries(aliases)) {
+      if (typeof target !== "string" || !target.trim()) continue;
+      const resolvedTarget = resolveAliasedModelId(node, target, models);
+      const list = aliasesByModelId.get(resolvedTarget);
+      if (list) {
+        list.push(alias);
+      } else {
+        aliasesByModelId.set(resolvedTarget, [alias]);
+      }
+    }
+  }
+
+  const q = typed.toLowerCase();
+  const scored: Array<{
+    id: string;
+    label: string;
+    tier: number;
+    isDefault: boolean;
+    index: number;
+  }> = [];
+
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i]!;
+    if (m.id.length > DISCORD_CHOICE_VALUE_MAX) continue;
+    const isDefault = defaultModelId !== "" && m.id === defaultModelId;
+    const tier =
+      q === "" ? 0 : modelMatchTier([m.id, m.label, ...(aliasesByModelId.get(m.id) ?? [])], q);
+    if (tier < 0) continue;
+    scored.push({
+      id: m.id,
+      label: m.label,
+      tier,
+      isDefault,
+      index: i
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return a.index - b.index;
+  });
+
+  return scored.slice(0, 25).map((item) => {
+    const base = item.label && item.label !== item.id ? `${item.label} (${item.id})` : item.id;
+    return { name: formatDefaultChoiceName(base, item.isDefault), value: item.id };
+  });
+}
+
+export function rankEffortChoices(
+  node: NodeRecord,
+  agent: string,
+  model: string,
+  typed: string
+): Choice[] {
+  const effortState = resolveEffortState(node, agent, model);
+  if (!effortState.supportsEffort || effortState.efforts.length === 0) return [];
+  return effortState.efforts
+    .filter((eff) => matches(typed, eff))
+    .slice(0, 25)
+    .map((eff) => choice(formatDefaultChoiceName(eff, eff === effortState.defaultEffort), eff));
+}
+
+async function loadNodeForAllowedAgent(
+  call: DiscordViewContext,
+  options: Map<string, InteractionOption>
+): Promise<{ node: NodeRecord; agent: string } | null> {
+  const nodeId = stringOption(options, "node");
+  const agent = stringOption(options, "agent");
+  if (!nodeId || !NODE_ID_RE.test(nodeId) || !isNodeVisibleToPrincipal(call.principal, nodeId)) {
+    return null;
+  }
+  if (!agent || !AGENT_NAME_RE.test(agent)) {
+    return null;
+  }
+  const node = await getNodeById(call.env.DB, nodeId);
+  if (!node || !getAllowedAgentsForNode(node).includes(agent)) {
+    return null;
+  }
+  return { node, agent };
+}
+
 export async function autocompleteChoices(
   call: DiscordViewContext,
   sub: DiscordSubcommand | null
@@ -333,6 +459,17 @@ export async function autocompleteChoices(
         const proto = node.capabilities.agents?.[name]?.protocol ?? "cli";
         return choice(`${name} · ${proto}`, name);
       });
+  }
+  if (sub.name === "run" && focused.name === "model") {
+    const target = await loadNodeForAllowedAgent(call, sub.options);
+    if (!target) return [];
+    return rankModelChoices(target.node, target.agent, typed);
+  }
+  if (sub.name === "run" && focused.name === "effort") {
+    const target = await loadNodeForAllowedAgent(call, sub.options);
+    if (!target) return [];
+    const model = stringOption(sub.options, "model") ?? "";
+    return rankEffortChoices(target.node, target.agent, model, typed);
   }
   if (focused.name === "run_id") {
     const allowed =

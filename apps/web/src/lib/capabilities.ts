@@ -1,4 +1,12 @@
-import { AGENT_NAME_RE, EFFORT_LEVELS, KNOWN_BUILTIN_AGENTS } from "@ahub/contracts";
+import {
+  AGENT_NAME_RE,
+  KNOWN_BUILTIN_AGENTS,
+  resolveAgentCatalog,
+  resolveAliasedModelId,
+  resolveEffortState,
+  type ResolvedAgentCatalog,
+  type ResolvedEffortState
+} from "@ahub/contracts";
 import type { ComposerDraft } from "@/stores/workbench-store";
 import type {
   AgentCapability,
@@ -6,14 +14,20 @@ import type {
   AgentProtocol,
   BoardTopic,
   EffortLevel,
-  ModelCapability,
   NodeRecord
 } from "@/types";
+
+export {
+  resolveAgentCatalog,
+  resolveAliasedModelId,
+  resolveEffortState,
+  type ResolvedAgentCatalog,
+  type ResolvedEffortState
+};
 
 const KNOWN_BUILTIN_ORDER = new Map<string, number>(
   KNOWN_BUILTIN_AGENTS.map((name, idx) => [name, idx])
 );
-const VALID_EFFORTS = new Set<string>(EFFORT_LEVELS.filter((e) => e !== ""));
 
 function compareAgentNames(a: string, b: string): number {
   const idxA = KNOWN_BUILTIN_ORDER.get(a);
@@ -22,11 +36,6 @@ function compareAgentNames(a: string, b: string): number {
   if (idxA !== undefined) return -1;
   if (idxB !== undefined) return 1;
   return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function normalizeEffort(raw: unknown): EffortLevel {
-  if (typeof raw !== "string" || raw === "") return "";
-  return EFFORT_LEVELS.find((level) => level === raw) ?? "";
 }
 
 function collectValidAgentEntries(
@@ -44,21 +53,6 @@ function collectValidAgentEntries(
         typeof entry[1] === "object"
     )
     .sort(([a], [b]) => compareAgentNames(a, b));
-}
-
-export interface ResolvedAgentCatalog {
-  status: "pending" | "ready" | "fallback";
-  protocol?: AgentProtocol;
-  models: ModelCapability[];
-  defaultModel: string;
-  defaultEffort: EffortLevel;
-  allowManual: boolean;
-}
-
-export interface ResolvedEffortState {
-  supportsEffort: boolean;
-  efforts: EffortLevel[];
-  defaultEffort: EffortLevel;
 }
 
 export function getAgentProtocol(
@@ -100,58 +94,6 @@ export function getAvailableAgents(node?: NodeRecord | null): AgentName[] {
   return getAvailableAgentEntries(node).map(([name]) => name);
 }
 
-export function resolveAgentCatalog(
-  node: NodeRecord | null | undefined,
-  agent: AgentName
-): ResolvedAgentCatalog {
-  const cap: AgentCapability | undefined = agent
-    ? node?.capabilities?.agents?.[agent]
-    : undefined;
-  const models = Array.isArray(cap?.models) ? cap.models : [];
-  const status = cap?.catalog_status ?? (models.length > 0 ? "ready" : "fallback");
-  const defaultModel = cap?.default_model?.trim() ?? "";
-  const defaultEffort = normalizeEffort(cap?.default_effort);
-  const protocol = cap?.protocol === "acp" || cap?.protocol === "cli" ? cap.protocol : undefined;
-  const allowManual = !node || node.status === "offline" || status !== "ready" || models.length === 0;
-
-  return {
-    status,
-    protocol,
-    models,
-    defaultModel,
-    defaultEffort,
-    allowManual
-  };
-}
-
-function resolveAliasedModelId(
-  node: NodeRecord | null | undefined,
-  modelId: string,
-  models: ModelCapability[]
-): string {
-  const trimmed = modelId.trim();
-  if (!trimmed) return "";
-  if (models.some((m) => m.id === trimmed)) return trimmed;
-
-  const aliases = node?.capabilities?.aliases;
-  if (!aliases || typeof aliases !== "object") return trimmed;
-
-  const aliasTarget = aliases[trimmed.toLowerCase()] ?? aliases[trimmed];
-  if (typeof aliasTarget !== "string" || !aliasTarget.trim()) return trimmed;
-  const target = aliasTarget.trim();
-  if (models.some((m) => m.id === target)) return target;
-
-  const lastDash = target.lastIndexOf("-");
-  if (lastDash > 0) {
-    const stem = target.slice(0, lastDash);
-    const suffix = target.slice(lastDash + 1).toLowerCase();
-    if (VALID_EFFORTS.has(suffix) && models.some((m) => m.id === stem)) {
-      return stem;
-    }
-  }
-  return trimmed;
-}
-
 export function resolveInitialComposerModelAndEffort(
   node: NodeRecord | null | undefined,
   agent: AgentName
@@ -174,73 +116,11 @@ export function resolveInitialComposerModelAndEffort(
   };
 }
 
-export function resolveEffortState(
-  node: NodeRecord | null | undefined,
-  agent: AgentName,
-  modelId: string
-): ResolvedEffortState {
-  if (!agent) {
-    return {
-      supportsEffort: false,
-      efforts: [],
-      defaultEffort: ""
-    };
-  }
-  const catalog = resolveAgentCatalog(node, agent);
-  const explicitModel = modelId.trim();
-  const rawId = explicitModel || catalog.defaultModel;
-  const lookupId = resolveAliasedModelId(node, rawId, catalog.models);
-  const matched = lookupId ? catalog.models.find((m) => m.id === lookupId) : undefined;
-
-  if (matched) {
-    const efforts = Array.isArray(matched.efforts)
-      ? Array.from(
-          new Set(
-            matched.efforts
-              .map((e) => normalizeEffort(e))
-              .filter((e): e is EffortLevel => e !== "")
-          )
-        )
-      : [];
-    if (efforts.length === 0) {
-      return {
-        supportsEffort: false,
-        efforts: [],
-        defaultEffort: ""
-      };
-    }
-    const matchedDefault = normalizeEffort(matched.default_effort);
-    const preferred =
-      (matchedDefault && efforts.includes(matchedDefault) && matchedDefault) ||
-      (catalog.defaultEffort && efforts.includes(catalog.defaultEffort) && catalog.defaultEffort) ||
-      efforts[0] ||
-      "";
-    return {
-      supportsEffort: true,
-      efforts,
-      defaultEffort: preferred
-    };
-  }
-
-  if (catalog.defaultEffort && (catalog.models.length === 0 || explicitModel === "")) {
-    return {
-      supportsEffort: true,
-      efforts: [catalog.defaultEffort],
-      defaultEffort: catalog.defaultEffort
-    };
-  }
-
-  return {
-    supportsEffort: false,
-    efforts: [],
-    defaultEffort: ""
-  };
-}
-
 export function reconcileComposerDraft(
   composer: ComposerDraft,
   node: NodeRecord | null | undefined,
-  isReplyMode: boolean
+  isReplyMode: boolean,
+  allowCustomModel = false
 ): Partial<ComposerDraft> | null {
   let nextAgent = composer.agent;
   let nextModel = composer.model;
@@ -263,8 +143,10 @@ export function reconcileComposerDraft(
   const catalog = resolveAgentCatalog(node, nextAgent);
   if (catalog.models.length > 0 && nextModel.trim() !== "") {
     const resolvedModel = resolveAliasedModelId(node, nextModel, catalog.models);
-    if (resolvedModel !== nextModel && catalog.models.some((m) => m.id === resolvedModel)) {
+    if (catalog.models.some((m) => m.id === resolvedModel)) {
       nextModel = resolvedModel;
+    } else if (!allowCustomModel && catalog.status === "ready") {
+      nextModel = "";
     }
   }
 

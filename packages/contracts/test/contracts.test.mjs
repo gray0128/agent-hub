@@ -68,3 +68,104 @@ test("contracts runtime regexes, caps, and attention derivation honor boundary i
   );
   assert.equal(staleState, "stale");
 });
+
+test("contracts agent constants and capability resolution resolve aliases and efforts deterministically", () => {
+  assert.ok(contracts.KNOWN_BUILTIN_AGENTS.includes("codebuddy"));
+  assert.ok(contracts.KNOWN_NATIVE_EVENT_AGENTS.includes("codebuddy"));
+
+  const node = {
+    status: "online",
+    capabilities: {
+      aliases: {
+        carbon: "gemini-4-carbon-high",
+        ds: "deepseek-v4.1-flash"
+      },
+      agents: {
+        agy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "carbon",
+          default_effort: "high",
+          models: [
+            {
+              id: "gemini-4-carbon",
+              label: "Gemini 4 Carbon",
+              efforts: ["low", "medium", "high"],
+              default_effort: "high"
+            },
+            {
+              id: "gemini-pro-orchestrator",
+              label: "Orchestrator",
+              efforts: []
+            }
+          ]
+        },
+        codebuddy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "deepseek-v4.1-flash",
+          models: [
+            {
+              id: "deepseek-v4.1-flash",
+              label: "DeepSeek-V4.1-Flash",
+              efforts: ["low", "high", "max"],
+              default_effort: "high"
+            },
+            {
+              id: "deepseek-v4-pro",
+              label: "DeepSeek-V4-Pro",
+              efforts: []
+            }
+          ]
+        },
+        bare: {
+          enabled: true,
+          available: true
+        }
+      }
+    }
+  };
+
+  const agyCatalog = contracts.resolveAgentCatalog(node, "agy");
+  assert.equal(agyCatalog.defaultModel, "carbon");
+  assert.equal(contracts.resolveAliasedModelId(node, "carbon", agyCatalog.models), "gemini-4-carbon");
+  assert.equal(contracts.resolveAliasedModelId(node, "carbon@medium", agyCatalog.models), "gemini-4-carbon");
+  assert.equal(
+    contracts.resolveAliasedModelId(node, "gemini-4-carbon-low", agyCatalog.models),
+    "gemini-4-carbon"
+  );
+  assert.equal(
+    contracts.resolveAliasedModelId(node, "ds", contracts.resolveAgentCatalog(node, "codebuddy").models),
+    "deepseek-v4.1-flash"
+  );
+
+  assert.deepEqual(contracts.resolveEffortState(node, "agy", ""), {
+    supportsEffort: true,
+    efforts: ["low", "medium", "high"],
+    defaultEffort: "high"
+  });
+  assert.deepEqual(contracts.resolveEffortState(node, "agy", "gemini-pro-orchestrator"), {
+    supportsEffort: false,
+    efforts: [],
+    defaultEffort: ""
+  });
+  assert.deepEqual(contracts.resolveEffortState(node, "codebuddy", "deepseek-v4.1-flash"), {
+    supportsEffort: true,
+    efforts: ["low", "high", "max"],
+    defaultEffort: "high"
+  });
+  assert.deepEqual(contracts.resolveEffortState(node, "codebuddy", "unlisted-model"), {
+    supportsEffort: false,
+    efforts: [],
+    defaultEffort: ""
+  });
+  assert.deepEqual(contracts.resolveEffortState(node, "bare", ""), {
+    supportsEffort: false,
+    efforts: [],
+    defaultEffort: ""
+  });
+});

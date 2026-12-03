@@ -242,7 +242,7 @@
 
 - **结果映射**：领域函数返回 `409 INVALID_STATE_TRANSITION` 或 `404 NOT_FOUND` 时，把原卡片更新为「已由其他入口处理」并移除动作按钮，不视为错误；返回 `403 FORBIDDEN_SCOPE` 时卡片不变，追加 `flags: 64`「当前 Bot 绑定的 Key 无权执行此动作」；其他 `HubError` 追加 `flags: 64` 提示 `error.code` 与脱敏后的 `error.message`。
 - **只读子命令输出**：`status` 无参数时列出最近 `10` 条可见任务，带 `run_id` 时优先展示脱敏且经 Discord 可读化处理（GFM 表格转为条目、`file://` 本地链接去路径）的完整 `output_md`（按行边界截断至 `<= 3500` 字符，无 `output_md` 时回退 `summary` / `prompt` / `workdir`）与 Web 链接；`nodes` 列出可见节点的在线状态、`active_runs_count / max_concurrency` 与默认 Agent；`inbox` 列出最多 `5` 项待办（每项一行动作按钮，`admin` 包含协同板 `open` 提问、`needs_approval` 任务与 `open` 原生互动三类，`client` 仅包含本 Key 可见的 `needs_approval` 任务），超出部分以一个指向 `${HUB_PUBLIC_URL}/?workspace=inbox` 的 Link Button 汇总。
-- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符，单次返回最多 `25` 项）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`——空输入时优先置顶该节点最近活跃过的工作区（`admin` 综合 `threads` 与 `native_events`，`client` 仅取本 Key 创建的 `runs`），其余按忽略大小写字典序补齐至 `25` 项；输入筛选文本时按「`key` 精确 > `key` 前缀 > `key` 子串 > `path` 子串」排序，同级内按最近活跃倒序与忽略大小写字典序排列；`agent` 从所选 `node` 的 `capabilities.agents` 动态枚举已启用项（匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，离线节点回退最近持久化能力，按输入前缀与字典序筛选；确认派单时仍由 `createRun` 执行 Fail-Closed 白名单权威校验）；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
+- **自动补全数据源**（均按 `discord_app` 主体可见性过滤，`choices[].name <= 100` 字符，单次返回最多 `25` 项）：`node` 取 `listNodes`；`workdir` 取所选 `node` 选项对应节点 `workspaces_json` 的 `key` 与 `path`——空输入时优先置顶该节点最近活跃过的工作区（`admin` 综合 `threads` 与 `native_events`，`client` 仅取本 Key 创建的 `runs`），其余按忽略大小写字典序补齐至 `25` 项；输入筛选文本时按「`key` 精确 > `key` 前缀 > `key` 子串 > `path` 子串」排序，同级内按最近活跃倒序与忽略大小写字典序排列；`agent` 从所选 `node` 的 `capabilities.agents` 动态枚举已启用项（匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`，离线节点回退最近持久化能力，按输入前缀与字典序筛选；确认派单时仍由 `createRun` 执行 Fail-Closed 白名单权威校验）；`model` 仅在所选 `node` 可见且 `agent` 命中该节点 `getAllowedAgentsForNode` 白名单时返回，数据源为所选节点 `capabilities.agents[agent].models`（若 `models` 为空且 `default_model` 非空则回退单条 `default_model`），跳过超过 Discord 选择项 `value` 100 字符上限的模型 ID，空输入时默认模型置顶（标注 ` · 默认`）其余保持节点目录顺序，非空输入时按「`id` / `label` / 匹配该模型的 `capabilities.aliases` 精确 > 前缀 > 子串」排序（截断最多 `25` 项，展示名格式 `Label (id)` 或 `id`）；`effort` 同样对所选 `node` 与允许 `agent` 执行 Fail-Closed 校验，通过共享 `resolveEffortState(node, agent, model)`（`model` 留空时回退该 Agent 的 `default_model`）计算支持档位，当目标模型未声明推理档位时返回 `[]`，否则按规范顺序过滤匹配项并标注默认档位 ` · 默认`；`model` 与 `effort` 均保持可选（留空遵循节点默认），若提交非 `EFFORT_LEVELS` 的非法 `effort` 值则在创建草稿阶段立即拒绝；`status` 的 `run_id` 取最近任务，`cancel` 的 `run_id` 只取 `waiting` / `queued` / `claimed` / `running` / `needs_approval`，`retry` 的 `run_id` 只取 `failed` / `cancelled`；标签格式为「节点 · 项目 · 状态 · 摘要前 40 字」。
 
 #### 2.8.4 命令注册载荷
 
@@ -264,8 +264,8 @@
           { "type": 3, "name": "workdir", "description": "工作区（输入关键字筛选，默认按活跃置顶，最多 25 项）", "required": true, "autocomplete": true },
           { "type": 3, "name": "agent", "description": "Agent（按目标节点 capabilities.agents 动态补全）", "required": true, "autocomplete": true, "max_length": 32 },
           { "type": 3, "name": "prompt", "description": "指令；省略时打开输入框", "max_length": 4000 },
-          { "type": 3, "name": "model", "description": "模型", "max_length": 128 },
-          { "type": 3, "name": "effort", "description": "推理强度", "max_length": 32 }
+          { "type": 3, "name": "model", "description": "模型（按所选节点与 Agent 动态补全，留空跟随默认）", "autocomplete": true, "max_length": 128 },
+          { "type": 3, "name": "effort", "description": "推理强度（按所选模型支持档位动态补全，留空跟随默认）", "autocomplete": true, "max_length": 32 }
         ]
       },
       { "type": 1, "name": "status", "description": "查看任务",

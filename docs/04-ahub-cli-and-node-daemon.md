@@ -175,14 +175,14 @@ type Driver interface {
 }
 ```
 
-- **`Probe`**：在单飞异步探测窗口内（单命令限时 `4s`、基于 `BuildBaseSanitizedEnv` 剥离 `AHUB_TOKEN` 并绑定进程组超时强杀）返回归一化 `api.AgentCapability`（含 `enabled`、`available`、`protocol`、`default_model`、`default_effort`、`catalog_status` 与 `models[]`）。
+- **`Probe`**：在异步并发探测窗口内（单命令限时 `15s`、基于 `BuildBaseSanitizedEnv` 剥离 `AHUB_TOKEN` 并绑定进程组超时强杀）返回归一化 `api.AgentCapability`（含 `enabled`、`available`、`protocol`、`default_model`、`default_effort`、`catalog_status` 与 `models[]`）。
 - **`Execute`**：接收强类型 `RunSpec`（包含 `RunRecord`、节点配置、Agent 配置、净化环境变量与本次任务独立的 `AHUB_RESULT_FILE` 沙箱路径）与 `EventSink`（事件/状态回调），单调计时并返回结构化 `Result`。
 
 #### 4.2.1 模块化 `CLIDriver` 拆分与 `stdin` Prompt 迁移
 
-`CLIDriver` 将原单体 `adapters.go` 拆分为公共执行底座与按 Agent 独立的适配器模块（`cli_agy.go`、`cli_codex.go`、`cli_claude.go`、`cli_pi.go`、`cli_omp.go`），每个适配器独立封装命令构造、模型/强度映射与本家输出协议解析，彻底消除跨引擎的无类型共享启发式 NDJSON 分发：
+`CLIDriver` 将原单体 `adapters.go` 拆分为公共执行底座与按 Agent 独立的适配器模块（`cli_agy.go`、`cli_codex.go`、`cli_claude.go`、`cli_codebuddy.go`、`cli_pi.go`、`cli_omp.go`），每个适配器独立封装命令构造、模型/强度映射与本家输出协议解析，彻底消除跨引擎的无类型共享启发式 NDJSON 分发：
 
-- **`stdin` Prompt 迁移契约**：凡原生支持从标准输入读取 Prompt 的 CLI 适配器（如 `codex` 通过 `-`、`claude` 通过 `-p --output-format json` 管道读入，以及后续支持 `stdin` 的 CLI 适配器），统一经子进程 `stdin` 管道传入 Prompt 并在写完后立即关闭 `stdin`（EOF），不再把业务正文拼入命令行 `argv`，彻底规避操作系统 `ARG_MAX` 截断与 `ps` 进程表正文暴露风险；仅对尚不支持 `stdin` 的 CLI（如 `agy -p=<prompt>`）保留标志传参。
+- **`stdin` Prompt 迁移契约**：凡原生支持从标准输入读取 Prompt 的 CLI 适配器（如 `codex` 通过 `-`、`claude` 通过 `-p --output-format json`、`codebuddy` 通过 `-p --output-format stream-json` 管道读入，以及后续支持 `stdin` 的 CLI 适配器），统一经子进程 `stdin` 管道传入 Prompt 并在写完后立即关闭 `stdin`（EOF），不再把业务正文拼入命令行 `argv`，彻底规避操作系统 `ARG_MAX` 截断与 `ps` 进程表正文暴露风险；仅对尚不支持 `stdin` 的 CLI（如 `agy -p=<prompt>`）保留标志传参。
 
 | Agent | 适配器文件 | 无头调用命令模板与 Prompt 通道 | 会话续接参数 | 输出解析规则 |
 | --- | --- | --- | --- | --- |
@@ -191,6 +191,7 @@ type Driver interface {
 | `omp` | `cli_omp.go` | `omp --mode=json -p [--auto-approve] --max-time=<t> [--model=<m>] [--thinking=<e>]`（仅 `--no-sandbox` 即 `!sandbox` 时追加 `--auto-approve`；支持 `stdin` 管道传 Prompt，不支持时回退位置参数） | `--resume=<native_session_id>` | 独立按白名单逐行解析 v3 NDJSON 事件流、静默过滤流式 delta 并实时映射精简工具/轮次事件 |
 | `codex` | `cli_codex.go` | `codex exec --json [-m <m>] [-c model_reasoning_effort="<e>"] [-s workspace-write \| --dangerously-bypass-approvals-and-sandbox] -`（Prompt 经 `stdin` 传入） | `codex exec resume --json [-m <m>] [-c model_reasoning_effort="<e>"] [-s workspace-write \| --dangerously-bypass-approvals-and-sandbox] <native_session_id> -`（续聊与首轮保持完全一致的沙箱标志） | 独立解析 `thread.started`（会话 ID）、`item.started`（`command_execution`/`mcp_tool_call`/`file_change`/`web_search` 映射为精简 `tool_use`）、丢弃 `item.updated`（仅在内存更新 `agent_message` 缓冲）、从 `item.completed`（`agent_message`）提取 `output_md`、`turn.completed` 映射精简 `turn_end`、`turn.failed`/`error` 标记失败 |
 | `claude` | `cli_claude.go` | `claude -p --output-format json [--dangerously-skip-permissions] [--model <m>] [--effort <e>]`（Prompt 经 `stdin` 管道传入并关闭 EOF） | `--session-id <id>`（若传 `effort` 且非 `auto`/`off`，同样透传 `--effort <e>`） | 独立解析 `result`（提取正文与 `session_id` 并处理 `is_error`），不与 `codex`/`pi`/`omp` 共享启发式解析分支 |
+| `codebuddy` | `cli_codebuddy.go` | `codebuddy -p --output-format stream-json [--dangerously-skip-permissions] [--model <m>] [--effort <e>]`（仅 `!sandbox` 且 `args` 未覆写权限标志时追加 `--dangerously-skip-permissions`；`auto`/`off` 或 `args` 已覆写时省略 `--effort`；Prompt 经 `stdin` 管道传入并关闭 EOF） | `--resume <native_session_id>` | 独立解析单行 NDJSON：`system/init` 仅首次去重发射 `status(session)` 并提取 `session_id`/`cwd`/`model`；`assistant` `tool_use` 块映射精简 `tool_use`，`text` 块更新 `StreamedText`，忽略 `thinking`；`user` `tool_result` 且 `is_error == true` 上报 `stderr_warn`；`result` 提取 `result` 正文，当 `is_error == true` 或 `subtype` 以 `error` 开头时即使退出码为 `0` 仍标记失败并汇总 `errors[]`，同时发射 `turn_end` 与 `agent_end` |
 
 #### 4.2.2 S1 `ACPDriver` 受控执行面试点（JSON-RPC 2.0 over stdio）
 
@@ -208,21 +209,23 @@ type Driver interface {
 #### 模型简称、本地目录采集与思考强度映射表
 
 - 思考强度支持标准值：`off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`、`auto`（同步兼容 `carbon@high` 合写语法）。
-- `agy` 家族自动展开：支持短别名（`carbon` -> `gemini-4-carbon-<effort>`、`argon` -> `gemini-4-argon-<effort>`、`hydrogen` -> `gemini-4-hydrogen-<effort>`、`flash` -> `gemini-3.8-flash-<effort>`、`opus` -> `claude-opus-5-5-<effort>`、`sonnet` -> `claude-sonnet-5-5-<effort>`）以及完整基础模型 ID（如 `gemini-4-carbon`、`gpt-oss-120b`）按所选 `effort` 展开；若 `default_model` 自带 `-low`/`-medium`/`-high`/`-xhigh`/`-max` 后缀且调用显式指定 `effort`，则替换后缀并保留兼容档位夹逼（除 `gemini-4-hydrogen` 原生支持 `xhigh` 外，已知家族其余型号的 `xhigh`/`max` 自动对齐 `-high`）；对于 `gemini-pro-orchestrator*` 等无档位独立模型，保持原 ID 不追加后缀且不传递 `--effort`。`ahub node init` 初始化及节点省略 `agents.agy.default_model` 时，`agy` 默认模型统一为 `gemini-4-hydrogen-high`（上报 `default_model: "gemini-4-hydrogen"`、`default_effort: "high"`）。
+- `agy` 家族自动展开：支持短别名（`carbon` -> `gemini-4-carbon-<effort>`、`argon` -> `gemini-4-argon-<effort>`、`hydrogen` -> `gemini-4-hydrogen-<effort>`、`neon` -> `gemini-4-neon-<effort>`、`flash` -> `gemini-3.8-flash-<effort>`、`opus` -> `claude-opus-5-5-<effort>`、`sonnet` -> `claude-sonnet-5-5-<effort>`）以及完整基础模型 ID（如 `gemini-4-carbon`、`gpt-oss-120b`）按所选 `effort` 展开；若 `default_model` 自带 `-low`/`-medium`/`-high`/`-xhigh`/`-max` 后缀且调用显式指定 `effort`，则替换后缀并保留兼容档位夹逼（除 `gemini-4-hydrogen` 与 `gemini-4-neon` 原生支持 `xhigh` 外，已知家族其余型号的 `xhigh`/`max` 自动对齐 `-high`）；对于 `gemini-pro-orchestrator*` 等无档位独立模型，保持原 ID 不追加后缀且不传递 `--effort`。`ahub node init` 初始化及节点省略 `agents.agy.default_model` 时，`agy` 默认模型统一为 `gemini-4-hydrogen-high`（上报 `default_model: "gemini-4-hydrogen"`、`default_effort: "high"`）。
 - 节点侧各 Agent 模型目录采集路径：
-  - `agy`：执行 `agy models` 解析账号实时可用型号与显示名，将同源 `-low`/`-medium`/`-high`/`-xhigh`/`-max` 条目聚合为基础模型 ID + 可选 `efforts[]`，保留 `gemini-pro-orchestrator*` 等独立模型（`efforts: []`）。
+  - `agy`：执行 `agy models` 解析账号实时可用型号与显示名，将同源 `-low`/`-medium`/`-high`/`-xhigh`/`-max` 条目聚合为基础模型 ID + 规范梯度排序后的可选 `efforts[]`（`off < minimal < low < medium < high < xhigh < max < ultra < auto`），保留 `gemini-pro-orchestrator*` 等独立模型（`efforts: []`）。
   - `omp`：执行 `omp models --json` 读取已配置 Provider 的 `selector`、`name` 与单模型 `thinking` 数组。
-  - `pi`：执行 `pi --list-models` 解析 `<provider>/<model>` 与 `thinking` 标记（`yes` 对应 `off..max`）。
-  - `codex`：读取 `~/.codex/config.toml`（`model`、`model_reasoning_effort`、`model_catalog_json` 与 `[model_providers.*]`）及 `~/.codex/models_cache.json`（过滤 `visibility == "list"` 条目，提取 `slug`、`display_name`、`default_reasoning_level` 与 `supported_reasoning_levels`），不向外上报任何密钥或鉴权 URL。
-  - `claude`：读取 `~/.claude/settings.json` 中的 `model` 与模型名称环境变量（`ANTHROPIC_MODEL`、`ANTHROPIC_REASONING_MODEL`、`ANTHROPIC_DEFAULT_*_MODEL`），合并 `node.json` 的可选 `agents.claude.models`、`default_model` 与 `opus`/`sonnet`/`haiku` 预设；默认申报 `efforts: ["low", "medium", "high", "max"]`（`default_effort: "high"`），运行命令透传 `--effort <e>`（`auto` / `off` 或被 `agents.claude.args` 手动覆盖时省略）。
+  - `pi`：执行 `pi --list-models` 解析 `<provider>/<model>` 与 `thinking` 标记（`yes` 对应 `off..max`），并仅按白名单读取 `$PI_CODING_AGENT_DIR/settings.json`（默认 `~/.pi/agent/settings.json`）中的 `defaultProvider`、`defaultModel`、`defaultThinkingLevel` 与 `modelThinkingLevels`，将匹配模型的默认强度与全局默认配置同步到能力快照。
+  - `codex`：读取 `~/.codex/config.toml`（`model`、`model_reasoning_effort`、`model_catalog_json` 与 `[model_providers.*]`）及 `~/.codex/models_cache.json`（过滤 `visibility == "list"` 条目，提取 `slug`、`display_name`、`default_reasoning_level` 与 `supported_reasoning_levels`），并将 `config.toml` 显式配置的 `model_reasoning_effort` 同步反映在活动默认模型的 `default_effort` 上（其余模型保留目录各自默认值），不向外上报任何密钥或鉴权 URL。
+  - `claude`：读取 `~/.claude/settings.json` 中的 `model`、`effortLevel` 与模型名称/强度环境变量（`ANTHROPIC_MODEL`、`ANTHROPIC_REASONING_MODEL`、`ANTHROPIC_DEFAULT_*_MODEL`、`CLAUDE_CODE_EFFORT_LEVEL`），合并 `node.json` 的可选 `agents.claude.models`、`default_model` 与 `opus`/`sonnet`/`haiku` 预设；默认申报 `efforts: ["low", "medium", "high", "max"]`（未显式配置时 `default_effort: "high"`），运行命令透传 `--effort <e>`（`auto` / `off` 或被 `agents.claude.args` 手动覆盖时省略）。
+  - `codebuddy`：读取 `$CODEBUDDY_CONFIG_DIR`（默认 `~/.codebuddy`）下 `settings.json`（仅白名单读取 `model` 与可选默认思考强度）及 `local_storage/*.info`（按 CLI Agent 的 `models` 列表过滤，提取 `id`、`name`、`isDefault` 与 `reasoning.supportedEfforts`/`defaultEffort`，并将本地或 `node.json` 覆盖的默认强度同步到对应活动模型条目，绝不读取或上报任何凭据/鉴权字段）；本地缓存缺失时回退在净化环境下限时执行 `codebuddy --help` 解析 `Currently supported: (...)` 模型列表。
+  - 通用 / `CLIDriver.Probe`：合并 `node.json` 的 `default_model`、`default_effort` 与 `models` 后，将最终活动默认模型的显式 `default_effort`（若在 `models[].efforts` 合法集合内）同步至对应 `models[]` 条目的 `default_effort`。
 - `pi` / `omp` 省略 `model` 时保持各自本机默认配置文件选择，也可传 `provider/model` 全称。
 
 ### 4.3 守护生命周期、进程组隔离与系统托管
 
-1. **连接与自愈**：`ahub node serve` 主动建立 `wss://<hub_url>/ws/node`（`DialWebSocket` 升级握手限时 `20s`，`node.hello -> hub.welcome` 首帧握手限时 `15s`），发送 `node.hello` 后立即执行 `POST /api/v1/nodes/:id/claim` 清扫积压任务；本地工作区扫描限时 `5s`（单飞后台协程防泄漏，若因外置盘休眠或 TCC 弹窗超时，先携带已缓存或空工作区列表完成上线并输出告警日志，待后台扫描返回后自动补发 `node.hello` 刷新工作区）；各 Agent 本地模型目录采集采用同类单飞异步探测（单 CLI 命令限时 `4s`、基于 `BuildBaseSanitizedEnv` 剥离 `AHUB_TOKEN` 并在超时后强杀独立进程组，结果缓存 `10m`），首帧 `node.hello` 绝不阻塞在外部 CLI 探测上，待后台目录采集就绪后自动补发 `node.hello` 增量刷新；心跳周期同时执行带 `10s` 超时的底层 WebSocket `Ping/Pong` 探活与 `node.ping` 写校验，超时或写失败立即主动断开进入退避重连；断线时采用 `1s -> 2s -> 4s ...`（上限 `30s` + 随机抖动）指数退避重连，重连成功必定重新扫描队列。
+1. **连接与自愈**：`ahub node serve` 主动建立 `wss://<hub_url>/ws/node`（`DialWebSocket` 升级握手限时 `20s`，`node.hello -> hub.welcome` 首帧握手限时 `15s`），发送 `node.hello` 后立即执行 `POST /api/v1/nodes/:id/claim` 清扫积压任务；本地工作区扫描限时 `5s`（单飞后台协程防泄漏，若因外置盘休眠或 TCC 弹窗超时，先携带已缓存或空工作区列表完成上线并输出告警日志，待后台扫描返回后自动补发 `node.hello` 刷新工作区）；各 Agent 本地模型目录采集采用异步**并发**单飞探测（单 CLI 命令限时 `15s`、基于 `BuildBaseSanitizedEnv` 剥离 `AHUB_TOKEN` 并在超时后强杀独立进程组）：首帧 `node.hello` 绝不阻塞在外部 CLI 探测上，待后台并发采集就绪后自动补发 `node.hello` 增量刷新；若任一已启用 Agent 因超时或冷启动落入 `fallback`，守护端按 `30s` 短间隔自动退避重探直至恢复 `ready`，否则按 `10m` 周期自动重探本地 CLI 与配置文件，仅当能力快照较上次已上报状态发生实际变化时才补发 `node.hello`；心跳周期同时执行带 `10s` 超时的底层 WebSocket `Ping/Pong` 探活与 `node.ping` 写校验，超时或写失败立即主动断开进入退避重连；断线时采用 `1s -> 2s -> 4s ...`（上限 `30s` + 随机抖动）指数退避重连，重连成功必定重新扫描队列。
 2. **本地 `workdir` 互斥与并发**：守护端维护按规范化 `workdir` 键控的本地锁，同一目录同时只允许运行一个任务，不同目录并发度受 `max_concurrency` 控制。
 3. **环境变量隔离、血统注入与 `AHUB_RESULT_FILE` 临时产物通道**：
-   - 拉起子进程时构建干净环境变量列表，仅保留最小运行时集合（`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LC_ALL`、`TMPDIR`、`TERM`、`SSH_AUTH_SOCK`、`XDG_*`）。
+   - 拉起子进程时构建干净环境变量列表，仅保留最小运行时集合（`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LC_ALL`、`TMPDIR`、`TERM`、`SSH_AUTH_SOCK`、`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`CODEBUDDY_CONFIG_DIR`、`PI_CODING_AGENT_DIR`、`XDG_*`）。
    - **严禁**将节点自身的 `AHUB_TOKEN` 透传给子进程；若本机允许子 Agent 发起跨机委派，须在配置文件显式配置低权限 `client` Scope 的 `delegation_token` 写入子进程 `AHUB_TOKEN`。
    - 强制注入：`AHUB_RUN_ID`、`AHUB_THREAD_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH`（子进程调 `ahub run` 时自动携带，供云端拦截递归）。
    - **结构化产物临时通道（`AHUB_RESULT_FILE`）与启动期孤儿清理**：拉起每个受控子进程前，守护端创建独立 `0700` 权限临时目录（`os.MkdirTemp("", "ahub-result-*")`）并生成路径 `filepath.Join(dir, "result.json")`（不预先创建空文件），将 `AHUB_RESULT_FILE=<path>` 注入子进程环境变量（仍剥离 `AHUB_TOKEN`），并注册 `defer os.RemoveAll(dir)` 确保无论正常退出、非零退出、超时还是收到 `hub.abort`（`SIGTERM`/`SIGKILL`）均彻底清理临时目录与文件。同时，`ahub node serve` 启动阶段主动扫描 `os.TempDir()`，清理此前守护进程异常崩溃或宿主机断电遗留的孤儿 `ahub-result-*` 临时目录，防止历史产物残盘。当且仅当子进程拟结算为 `status == "done"` 时检查该路径：若文件存在且大小 `> 65536` 字节（`64 KB`）或内容非合法 JSON，则向 `POST /api/v1/runs/:id/complete` 上报 `result_error`；若文件存在且合法，解析后随 `result` 字段上报；若文件不存在，则同时省略 `result` 与 `result_error`，交由控制面依据 `result_schema_json` 是否存在决定放行或标记 `RESULT_SCHEMA_MISMATCH`。
@@ -244,6 +247,7 @@ type Driver interface {
 | Agent | 官方接入方式 | 已覆盖事件 | 未覆盖 / 已知限制 |
 | --- | --- | --- | --- |
 | `claude` | `~/.claude/settings.json`（`Notification`、`Stop` Hook） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt`）、`turn_summary`（`Stop` `last_assistant_message`；自动跳过 `SubagentStop`/`SubagentEnd` 及含 `agent_id`/`subagent_type`/`parent_session_id` 的子代理事件） | 未读外部全盘历史，依赖 Hook 传入 JSON |
+| `codebuddy` | `~/.codebuddy/settings.json`（`Notification`、`Stop` Hook 调 `ahub native-emit --from-hook codebuddy`） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt`）、`turn_summary`（`Stop` `last_assistant_message`；自动跳过 `SubagentStop`/`SubagentEnd` 及含 `agent_id`/`subagent_type`/`parent_session_id` 的子代理事件） | 未读外部全盘历史，依赖 Hook 传入 JSON |
 | `codex` | `~/.codex/config.toml`（`notify = [...]`） | `turn_summary`（`agent-turn-complete`） | Codex TUI 审批/互动提示不经 `notify` 触发 |
 | `agy` | `~/.gemini/config/hooks.json` 或 `.agents/hooks.json`（`Stop` Hook） | `turn_summary`（跳过 `fullyIdle: false`、`exit_plan_mode` 交接及子代理会话——含 `parentConversationId`、`rootConversationId != conversationId`，或转录流满足 `hasSubagentEntry && !hasUserInput && !hasAskQuestion` 的子代理轨迹，**无论宿主 `Stop` Hook 是否向 `lastUserInput` 回填派发指令均一律按 `subagent_session` 跳过**；结合 `executionId` 与 `(lastStep, lineCount)` 构造幂等键防跨回合碰撞；开启 `include_transcript_summary` 时提取末条回复，若末步调用 `ask_question` 则上报 `interaction_needed`） | 仅靠内置弹窗但未落盘至 Transcript 的非工具交互不触发 `Stop` |
 | `pi` | `~/.pi/agent/extensions/ahub-native-notify.ts` 自动加载扩展 | `turn_summary`（`agent_settled`/`agent_end`）、`interaction_needed`（`ui_prompt_start`） | 无 UI 的 headless `-p` 默认跳过防刷屏 |

@@ -34,6 +34,19 @@ func TestDetectAgentsDefaultsAgyToHydrogenHigh(t *testing.T) {
 	if preserved["acp_pilot"].Protocol != AgentProtocolACP || !preserved["acp_pilot"].Enabled || preserved["acp_pilot"].Command != "opencode" {
 		t.Fatalf("expected custom ACP agent preserved by DetectAgents, got %+v", preserved["acp_pilot"])
 	}
+	if cb, ok := detected["codebuddy"]; !ok || cb.Enabled || cb.Command != "codebuddy" {
+		t.Fatalf("expected missing codebuddy recorded disabled with default command, got ok=%v %+v", ok, cb)
+	}
+
+	withCodeBuddy := DetectAgents(nil, func(cmd string) (string, error) {
+		if cmd == "codebuddy" {
+			return "/opt/homebrew/bin/codebuddy", nil
+		}
+		return "", errors.New("not found")
+	})
+	if cb := withCodeBuddy["codebuddy"]; !cb.Enabled || cb.Command != "codebuddy" {
+		t.Fatalf("expected codebuddy auto-enabled when in PATH, got %+v", cb)
+	}
 }
 
 func TestAgentNameAndProtocolValidation(t *testing.T) {

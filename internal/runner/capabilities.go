@@ -2,6 +2,7 @@ package runner
 
 import (
 	"os/exec"
+	"sort"
 	"strings"
 
 	"github.com/gray0128/agent-hub/internal/api"
@@ -240,10 +241,11 @@ func FallbackModelsForAgent(agent, defaultModel string) []api.ModelCapability {
 func DefaultEffortsForAgentModel(agent, modelID string) ([]string, string) {
 	switch agent {
 	case "agy":
-		if strings.Contains(strings.ToLower(modelID), "orchestrator") {
+		lowerID := strings.ToLower(modelID)
+		if strings.Contains(lowerID, "orchestrator") {
 			return []string{}, ""
 		}
-		if strings.Contains(strings.ToLower(modelID), "hydrogen") {
+		if strings.Contains(lowerID, "hydrogen") || strings.Contains(lowerID, "neon") {
 			return []string{"low", "medium", "high", "xhigh"}, "high"
 		}
 		return []string{"low", "medium", "high"}, "high"
@@ -255,6 +257,8 @@ func DefaultEffortsForAgentModel(agent, modelID string) ([]string, string) {
 		return []string{"low", "medium", "high", "xhigh"}, "medium"
 	case "claude":
 		return []string{"low", "medium", "high", "max"}, "high"
+	case "codebuddy":
+		return []string{"minimal", "low", "medium", "high", "xhigh", "max"}, "high"
 	default:
 		return []string{}, ""
 	}
@@ -271,6 +275,60 @@ func ensureNonNilEffortsSlice(in []api.ModelCapability) []api.ModelCapability {
 		out[i] = m
 	}
 	return out
+}
+
+func effortCanonicalRank(effort string) int {
+	switch effort {
+	case "off":
+		return 0
+	case "minimal":
+		return 1
+	case "low":
+		return 2
+	case "medium":
+		return 3
+	case "high":
+		return 4
+	case "xhigh":
+		return 5
+	case "max":
+		return 6
+	case "ultra":
+		return 7
+	case "auto":
+		return 8
+	default:
+		return 99
+	}
+}
+
+func sortCapabilityEfforts(efforts []string) {
+	if len(efforts) <= 1 {
+		return
+	}
+	sort.SliceStable(efforts, func(i, j int) bool {
+		ri, rj := effortCanonicalRank(efforts[i]), effortCanonicalRank(efforts[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return efforts[i] < efforts[j]
+	})
+}
+
+// ApplyActiveModelDefaultEffort aligns the active default model's per-model DefaultEffort
+// with an explicitly resolved agent-level default effort when that effort is supported.
+func ApplyActiveModelDefaultEffort(models []api.ModelCapability, defModel, defEffort string) {
+	targetModel := strings.TrimSpace(defModel)
+	targetEffort := SanitizeCapabilityEffort(defEffort)
+	if targetModel == "" || targetEffort == "" {
+		return
+	}
+	for i := range models {
+		if models[i].ID == targetModel && sliceContains(models[i].Efforts, targetEffort) {
+			models[i].DefaultEffort = targetEffort
+			return
+		}
+	}
 }
 
 func pickPreferredEffort(efforts []string, preferred ...string) string {

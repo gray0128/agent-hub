@@ -11,6 +11,9 @@ const workbenchStoreMod = await import("../src/stores/workbench-store.ts");
 const { useFleetStore } = await import("../src/stores/fleet-store.ts");
 const { useTaskStore } = await import("../src/stores/task-store.ts");
 const { ConversationPane } = await import("../src/components/workbench/ConversationPane.tsx");
+const { BoardTopicInspector } = await import("../src/components/workbench/BoardTopicInspector.tsx");
+const { InspectorPane } = await import("../src/components/workbench/InspectorPane.tsx");
+const { prefillRunComposerFromTopic } = await import("../src/lib/workbench-actions.ts");
 
 const {
   getAgentProtocol,
@@ -380,6 +383,14 @@ test("Wave 3 A1: buildNativeResumeCommand handles known CLIs and dynamic agents 
   );
   assert.deepEqual(
     buildNativeResumeCommand({
+      agent: "codebuddy",
+      native_session_id: "01a2-cb",
+      workdir: "/Users/dev/demo"
+    }),
+    { command: "cd -- /Users/dev/demo && codebuddy --resume 01a2-cb", supportsSessionFlag: true }
+  );
+  assert.deepEqual(
+    buildNativeResumeCommand({
       agent: "opencode",
       native_session_id: "sess_open_1",
       workdir: "/Users/dev/my repo"
@@ -456,4 +467,217 @@ test("Wave 3 A1: source tree has zero FALLBACK_EFFORTS_BY_AGENT, buildRunCliPrev
   const html = await renderClientHtml(React.createElement(ConversationPane));
   assert.match(html, /data-testid="toggle-run-meta-run_01RENDERACP"/);
   assert.match(html, /data-testid="composer-no-agents-notice"/);
+});
+
+test("Web Task Center options match node capabilities across ConversationPane, BoardTopicInspector, InspectorPane, and prefill", async () => {
+  const readyNode = makeNode({
+    id: "macmini",
+    status: "online",
+    capabilities: {
+      aliases: { neon: "gemini-4-neon-high" },
+      agents: {
+        agy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "neon",
+          default_effort: "high",
+          models: [
+            {
+              id: "gemini-4-neon",
+              label: "Gemini 4 Neon",
+              efforts: ["low", "medium", "high", "xhigh"],
+              default_effort: "high"
+            },
+            {
+              id: "gemini-pro-orchestrator",
+              label: "Orchestrator",
+              efforts: []
+            }
+          ]
+        },
+        codebuddy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "ready",
+          default_model: "deepseek-v4.1-flash",
+          default_effort: "max",
+          models: [
+            {
+              id: "deepseek-v4.1-flash",
+              label: "DeepSeek-V4.1-Flash",
+              efforts: ["low", "high", "max"],
+              default_effort: "max"
+            }
+          ]
+        }
+      }
+    }
+  });
+
+  // 1) reconcileComposerDraft clears invalid stale models when ready catalog is non-manual, while preserving manual mode
+  const baseDraft = {
+    mode: "new",
+    nodeId: "macmini",
+    workdir: "/Users/dev/demo",
+    agent: "agy",
+    model: "stale-nonexistent-model",
+    effort: "xhigh",
+    sandbox: true,
+    notifyTarget: "none",
+    boardTopicId: null,
+    prompt: ""
+  };
+  assert.deepEqual(reconcileComposerDraft(baseDraft, readyNode, false, false), {
+    model: ""
+  });
+  assert.deepEqual(
+    reconcileComposerDraft({ ...baseDraft, effort: "ultra" }, readyNode, false, false),
+    {
+      model: "",
+      effort: "high"
+    }
+  );
+  assert.deepEqual(reconcileComposerDraft(baseDraft, readyNode, false, true), {
+    effort: ""
+  });
+  assert.deepEqual(
+    reconcileComposerDraft({ ...baseDraft, model: "neon", effort: "xhigh" }, readyNode, false, false),
+    { model: "gemini-4-neon" }
+  );
+
+  // 2) ConversationPane hides custom input option when node is online + ready + has models, and normalizes default model display
+  useFleetStore.setState({ nodes: [readyNode], selectedNodeId: "macmini" });
+  useTaskStore.setState({ threads: [], runs: [], selectedThreadId: null, selectedRunId: null });
+  workbenchStoreMod.useWorkbenchStore.setState({
+    centerMode: "controlled",
+    composer: {
+      mode: "new",
+      nodeId: "macmini",
+      workdir: "/Users/dev/demo",
+      agent: "agy",
+      model: "",
+      effort: "",
+      sandbox: true,
+      notifyTarget: "none",
+      boardTopicId: null,
+      prompt: ""
+    }
+  });
+  const readyHtml = await renderClientHtml(React.createElement(ConversationPane));
+  assert.match(readyHtml, /agy · gemini-4-neon · high/);
+  assert.doesNotMatch(readyHtml, /composer-model-custom-input/);
+  const readyCatalog = resolveAgentCatalog(readyNode, "agy");
+  assert.equal(readyCatalog.allowManual, false);
+  assert.equal(capabilitiesMod.resolveAliasedModelId(readyNode, readyCatalog.defaultModel, readyCatalog.models), "gemini-4-neon");
+
+  // Fallback node restores manual model entry option
+  const fallbackNode = makeNode({
+    id: "mbp",
+    workspaces: [{ key: "other", path: "/Users/dev/other" }],
+    capabilities: {
+      agents: {
+        agy: {
+          enabled: true,
+          available: true,
+          protocol: "cli",
+          catalog_status: "fallback",
+          default_model: "gemini-4-hydrogen",
+          default_effort: "high",
+          models: [{ id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"], default_effort: "high" }]
+        }
+      }
+    }
+  });
+  useFleetStore.setState({ nodes: [fallbackNode], selectedNodeId: "mbp" });
+  workbenchStoreMod.useWorkbenchStore.setState({
+    composer: {
+      ...workbenchStoreMod.useWorkbenchStore.getState().composer,
+      nodeId: "mbp",
+      model: "custom-preview-model",
+      effort: ""
+    }
+  });
+  const fallbackHtml = await renderClientHtml(React.createElement(ConversationPane));
+  assert.match(fallbackHtml, /data-testid="composer-model-custom-input"/);
+
+  // 3) BoardTopicInspector quick dispatch includes model and effort selectors synced to node capabilities
+  const topic = {
+    id: "top_01TEST",
+    channel: "proj/demo",
+    title: "Demo topic",
+    status: "todo",
+    pinned: false,
+    sort_order: 100,
+    external_ref: null,
+    last_message_id: null,
+    last_event_cursor: 1,
+    open_question_count: 0,
+    latest_handoff: null,
+    created_at: "2026-12-03T00:00:00.000Z",
+    updated_at: "2026-12-03T00:00:00.000Z"
+  };
+  const inspectorBoardHtml = await renderClientHtml(
+    React.createElement(BoardTopicInspector, {
+      topic,
+      messages: [],
+      updatingTopic: false,
+      linkedRuns: [],
+      linkedRunsLoading: false,
+      nodes: [readyNode],
+      dispatchingRun: false,
+      defaultDispatchOpen: true,
+      onUpdateStatus: () => {},
+      onTogglePin: () => {},
+      onOpenRunInWorkbench: () => {},
+      onQuickDispatchRun: async () => null
+    })
+  );
+  assert.match(inspectorBoardHtml, /data-testid="board-quick-dispatch-model"/);
+  assert.match(inspectorBoardHtml, /data-testid="board-quick-dispatch-effort"/);
+
+  // 4) InspectorPane Tab 4 renders agent capability counts, default model, and default effort
+  useFleetStore.setState({ nodes: [readyNode], selectedNodeId: "macmini" });
+  workbenchStoreMod.useWorkbenchStore.setState({ activeTab: "control" });
+  const controlHtml = await renderClientHtml(React.createElement(InspectorPane));
+  assert.match(controlHtml, /data-testid="inspector-agent-cap-codebuddy"/);
+  assert.match(controlHtml, /deepseek-v4\.1-flash@max/);
+  assert.match(controlHtml, /1 模型/);
+
+  // 5) prefillRunComposerFromTopic clears old model/effort when switching nodes
+  useFleetStore.setState({ nodes: [readyNode, fallbackNode], selectedNodeId: "mbp" });
+  workbenchStoreMod.useWorkbenchStore.setState({
+    composer: {
+      mode: "new",
+      nodeId: "mbp",
+      workdir: "/Users/dev/demo",
+      agent: "agy",
+      model: "gemini-4-hydrogen",
+      effort: "xhigh",
+      sandbox: true,
+      notifyTarget: "none",
+      boardTopicId: null,
+      prompt: ""
+    }
+  });
+  prefillRunComposerFromTopic({
+    ...topic,
+    latest_handoff: {
+      id: "msg_1",
+      topic_id: topic.id,
+      kind: "handoff",
+      source_node: "macmini",
+      actor_profile: "dev",
+      actor_scope: "admin",
+      text_md: "handoff",
+      data: { repo: "demo" },
+      created_at: "2026-12-03T00:00:00.000Z"
+    }
+  });
+  const afterPrefill = workbenchStoreMod.useWorkbenchStore.getState().composer;
+  assert.equal(afterPrefill.nodeId, "macmini");
+  assert.equal(afterPrefill.model, "");
+  assert.equal(afterPrefill.effort, "");
 });

@@ -875,3 +875,86 @@ func TestNativeEmitFiltersSubagentsTaskCompleteEventsAndDisambiguatesAgyTurns(t 
 		t.Fatalf("unexpected emitted interaction_needed event: %+v", received[2])
 	}
 }
+
+func TestNativeEmitCodeBuddyHook(t *testing.T) {
+	var received []api.NativeEventRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.NativeEventRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		received = append(received, req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(api.NativeEventResponse{
+			OK: true,
+			Event: api.NativeEventRecord{
+				ID:           "evt_cb_hook",
+				NodeID:       "macmini",
+				EventID:      req.EventID,
+				Agent:        req.Agent,
+				EventKind:    req.EventKind,
+				NotifyStatus: "queued",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	allowedRoot := filepath.Join(t.TempDir(), "workspace")
+	demoDir := filepath.Join(allowedRoot, "demo")
+	if err := os.MkdirAll(demoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeTempNodeConfig(t, config.NodeConfig{
+		NodeID: "macmini",
+		HubURL: srv.URL,
+		Token:  "ahub_nod_cb_token",
+		NativeNotify: &config.NativeNotifyConfig{
+			Enabled:      true,
+			AllowedRoots: []string{allowedRoot},
+		},
+	})
+
+	t.Setenv("AHUB_RUN_ID", "")
+	t.Setenv("AHUB_DEPTH", "")
+	t.Setenv("AHUB_TOKEN", "")
+	t.Setenv("AHUB_URL", "")
+
+	// 1. Notification -> interaction_needed + redaction
+	cbNotif := `{"session_id":"cb_s1","cwd":` + jsonQuote(demoDir) + `,"hook_event_name":"Notification","notification_type":"permission_prompt","title":"Need approval","message":"Confirm run with token ahub_cli_secretcb1"}`
+	code, out := captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "codebuddy"}, cbNotif)
+	if code != 0 {
+		t.Fatalf("codebuddy Notification failed: code=%d out=%s", code, out)
+	}
+
+	// 2. idle_prompt -> skipped
+	cbIdle := `{"session_id":"cb_s1","cwd":` + jsonQuote(demoDir) + `,"hook_event_name":"Notification","notification_type":"idle_prompt","message":"Waiting"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "codebuddy"}, cbIdle)
+	if code != 0 || !strings.Contains(out, "idle_prompt") {
+		t.Fatalf("expected codebuddy idle_prompt skip, got code=%d out=%s", code, out)
+	}
+
+	// 3. SubagentStop -> skipped
+	cbSub := `{"session_id":"cb_sub","cwd":` + jsonQuote(demoDir) + `,"hook_event_name":"SubagentStop","last_assistant_message":"sub done"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "codebuddy"}, cbSub)
+	if code != 0 || !strings.Contains(out, "subagent_session") {
+		t.Fatalf("expected codebuddy subagent skip, got code=%d out=%s", code, out)
+	}
+
+	// 4. Stop -> turn_summary
+	cbStop := `{"session_id":"cb_s1","cwd":` + jsonQuote(demoDir) + `,"hook_event_name":"Stop","last_assistant_message":"CodeBuddy finished refactor"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "codebuddy"}, cbStop)
+	if code != 0 {
+		t.Fatalf("codebuddy Stop failed: code=%d out=%s", code, out)
+	}
+
+	if len(received) != 2 {
+		t.Fatalf("expected 2 emitted codebuddy events, got %d: %+v", len(received), received)
+	}
+	if received[0].Agent != "codebuddy" || received[0].Source != "codebuddy-hook" || received[0].EventKind != "interaction_needed" || strings.Contains(received[0].Summary, "secretcb1") {
+		t.Fatalf("unexpected codebuddy Notification event: %+v", received[0])
+	}
+	if received[1].Agent != "codebuddy" || received[1].Source != "codebuddy-hook" || received[1].EventKind != "turn_summary" || received[1].Summary != "CodeBuddy finished refactor" {
+		t.Fatalf("unexpected codebuddy Stop event: %+v", received[1])
+	}
+}

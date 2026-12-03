@@ -8,7 +8,7 @@ export const AUTH_PRINCIPAL_KINDS = [
 ] as const;
 
 /** Default built-in CLI agents shipped by ahub; dynamic agents are admitted via AGENT_NAME_RE + node capabilities.agents. */
-export const KNOWN_BUILTIN_AGENTS = ["agy", "pi", "omp", "codex", "claude"] as const;
+export const KNOWN_BUILTIN_AGENTS = ["agy", "pi", "omp", "codex", "claude", "codebuddy"] as const;
 export const AGENT_NAMES = KNOWN_BUILTIN_AGENTS;
 export const KNOWN_NATIVE_EVENT_AGENTS = [
   "agy",
@@ -16,6 +16,7 @@ export const KNOWN_NATIVE_EVENT_AGENTS = [
   "omp",
   "codex",
   "claude",
+  "codebuddy",
   "grok"
 ] as const;
 export const NATIVE_EVENT_AGENT_NAMES = KNOWN_NATIVE_EVENT_AGENTS;

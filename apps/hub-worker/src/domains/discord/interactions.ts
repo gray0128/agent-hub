@@ -1,3 +1,4 @@
+import { EFFORT_LEVELS } from "@ahub/contracts";
 import { isDiscordAppValid, principalFromKeyRow, requireScope } from "../../auth";
 import {
   performAckNativeEvent,
@@ -51,6 +52,7 @@ const TEXT_CANCEL_CONFIRM =
   "确认取消任务？系统将立即向目标节点发送进程组终止信号（SIGTERM），已产生的本地文件改动不会自动回滚。";
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 const NO_MENTIONS = { parse: [] as string[] };
+const ALLOWED_EFFORTS = new Set<string>(EFFORT_LEVELS.filter((e) => e !== ""));
 
 interface Interaction {
   id: string;
@@ -351,6 +353,10 @@ function draftShapeError(options: Map<string, InteractionOption>): string | null
     const v = stringOption(options, name);
     if (required && v === undefined) return `BAD_REQUEST: '${name}' is required.`;
     if (v !== undefined && v.length > max) return `BAD_REQUEST: '${name}' exceeds ${max} characters.`;
+  }
+  const effort = stringOption(options, "effort");
+  if (effort !== undefined && !ALLOWED_EFFORTS.has(effort)) {
+    return `BAD_REQUEST: Unsupported effort '${effort}'.`;
   }
   return null;
 }

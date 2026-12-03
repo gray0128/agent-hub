@@ -37,6 +37,7 @@ import {
   getAvailableAgents,
   reconcileComposerDraft,
   resolveAgentCatalog,
+  resolveAliasedModelId,
   resolveEffortState,
   resolveInitialComposerModelAndEffort
 } from "@/lib/capabilities";
@@ -256,15 +257,39 @@ const ConversationComposer = memo(function ConversationComposer({
     () => resolveEffortState(targetNode, composer.agent, composer.model),
     [targetNode, composer.agent, composer.model]
   );
+  const displayDefaultModel = useMemo(
+    () =>
+      catalog.defaultModel
+        ? resolveAliasedModelId(targetNode, catalog.defaultModel, catalog.models)
+        : "",
+    [targetNode, catalog.defaultModel, catalog.models]
+  );
   const hasAvailableAgents = availableAgents.length > 0;
   const canSubmit = !submitting && Boolean(composer.prompt.trim()) && (isReplyMode || Boolean(composer.agent));
 
   useEffect(() => {
-    const patch = reconcileComposerDraft(composer, targetNode, isReplyMode);
+    if (!catalog.allowManual && customModelMode) {
+      setCustomModelMode(false);
+    }
+    const patch = reconcileComposerDraft(
+      composer,
+      targetNode,
+      isReplyMode,
+      catalog.allowManual && customModelMode
+    );
     if (patch) {
       onPatchComposer(patch);
     }
-  }, [composer.agent, composer.model, composer.effort, targetNode, isReplyMode, onPatchComposer]);
+  }, [
+    composer.agent,
+    composer.model,
+    composer.effort,
+    targetNode,
+    isReplyMode,
+    catalog.allowManual,
+    customModelMode,
+    onPatchComposer
+  ]);
 
   useEffect(() => {
     if (!hasThreadRuns || composer.mode === "new" || composer.prompt.trim() !== "") {
@@ -277,8 +302,8 @@ const ConversationComposer = memo(function ConversationComposer({
 
   const modelInCatalog = catalog.models.some((m) => m.id === composer.model);
   const showCustomModelInput =
-    customModelMode ||
-    (catalog.status !== "pending" && composer.model !== "" && !modelInCatalog);
+    catalog.allowManual &&
+    (customModelMode || (catalog.status !== "pending" && composer.model !== "" && !modelInCatalog));
   const modelSelectValue = composer.model ? composer.model : DEFAULT_OPTION_VALUE;
   const effortSelectValue = !effortState.supportsEffort
     ? DEFAULT_OPTION_VALUE
@@ -546,7 +571,7 @@ const ConversationComposer = memo(function ConversationComposer({
         {/* Mobile compact parameter toggle (< 640px) */}
         <div className="mb-2 flex items-center justify-between gap-2 sm:hidden">
           <span className="truncate font-mono text-[11px] text-muted-foreground">
-            {composer.agent || "无可用 Agent"} · {composer.model || catalog.defaultModel || "default"} ·{" "}
+            {composer.agent || "无可用 Agent"} · {composer.model || displayDefaultModel || "default"} ·{" "}
             {composer.effort || effortState.defaultEffort || (effortState.supportsEffort ? "auto" : "无档位")} ·{" "}
             {NOTIFY_LABELS[composer.notifyTarget]}
           </span>
@@ -628,7 +653,7 @@ const ConversationComposer = memo(function ConversationComposer({
                   data-testid="composer-model-custom-input"
                   value={composer.model}
                   onChange={(e) => onPatchComposer({ model: e.target.value })}
-                  placeholder={catalog.defaultModel ? `默认: ${catalog.defaultModel}` : "输入模型 ID"}
+                  placeholder={displayDefaultModel ? `默认: ${displayDefaultModel}` : "输入模型 ID"}
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -641,7 +666,11 @@ const ConversationComposer = memo(function ConversationComposer({
                   size="sm"
                   onClick={() => {
                     setCustomModelMode(false);
-                    onPatchComposer({ model: catalog.defaultModel || "" });
+                    const nextEffState = resolveEffortState(targetNode, composer.agent, "");
+                    onPatchComposer({
+                      model: "",
+                      effort: nextEffState.supportsEffort ? composer.effort : ""
+                    });
                   }}
                   className="min-h-11 sm:min-h-0 sm:h-8 shrink-0 px-2.5 text-xs sm:text-[11px]"
                 >
@@ -653,7 +682,9 @@ const ConversationComposer = memo(function ConversationComposer({
                 value={modelSelectValue}
                 onValueChange={(v) => {
                   if (v === CUSTOM_OPTION_VALUE) {
-                    setCustomModelMode(true);
+                    if (catalog.allowManual) {
+                      setCustomModelMode(true);
+                    }
                     return;
                   }
                   setCustomModelMode(false);
@@ -673,7 +704,7 @@ const ConversationComposer = memo(function ConversationComposer({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-model-option-default">
-                    {catalog.defaultModel ? `跟随默认 (${catalog.defaultModel})` : "跟随节点默认"}
+                    {displayDefaultModel ? `跟随默认 (${displayDefaultModel})` : "跟随节点默认"}
                   </SelectItem>
                   {catalog.models.map((m) => (
                     <SelectItem key={m.id} value={m.id} data-testid={`composer-model-option-${m.id}`}>
@@ -683,9 +714,11 @@ const ConversationComposer = memo(function ConversationComposer({
                   {composer.model !== "" && !modelInCatalog ? (
                     <SelectItem value={composer.model}>{composer.model}</SelectItem>
                   ) : null}
-                  <SelectItem value={CUSTOM_OPTION_VALUE} data-testid="composer-model-option-custom">
-                    手动输入模型...
-                  </SelectItem>
+                  {catalog.allowManual ? (
+                    <SelectItem value={CUSTOM_OPTION_VALUE} data-testid="composer-model-option-custom">
+                      手动输入模型...
+                    </SelectItem>
+                  ) : null}
                 </SelectContent>
               </Select>
             )}

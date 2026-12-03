@@ -302,11 +302,11 @@ func DetectProjectRoots() []string {
 }
 
 func DetectAgents(existing map[string]AgentConfig, lookPath func(string) (string, error)) map[string]AgentConfig {
-	out := make(map[string]AgentConfig, len(existing)+5)
+	out := make(map[string]AgentConfig, len(existing)+6)
 	for k, v := range existing {
 		out[k] = v
 	}
-	known := []string{"agy", "pi", "omp", "codex", "claude"}
+	known := []string{"agy", "pi", "omp", "codex", "claude", "codebuddy"}
 	for _, name := range known {
 		prev := out[name]
 		cmd := strings.TrimSpace(prev.Command)

@@ -317,6 +317,7 @@ func ParseAgyModelsOutput(raw string) []api.ModelCapability {
 	for _, id := range order {
 		entry := grouped[id]
 		if len(entry.Efforts) > 0 {
+			sortCapabilityEfforts(entry.Efforts)
 			entry.DefaultEffort = pickPreferredEffort(entry.Efforts, "high", "medium")
 		}
 		out = append(out, *entry)

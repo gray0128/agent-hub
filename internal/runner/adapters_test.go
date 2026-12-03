@@ -1161,8 +1161,8 @@ func TestSplitCLIAdaptersStdinPromptDeliveryAndGenericAdapter(t *testing.T) {
 	t.Parallel()
 	longSecretPrompt := "multiline prompt\nline 2\n" + strings.Repeat("p", 4096)
 
-	// 1. Verify stdin-capable adapters (codex, claude, pi, omp, generic custom) put prompt on stdin and NOT in argv.
-	for _, agentName := range []string{"codex", "claude", "pi", "omp", "custom_cli-1"} {
+	// 1. Verify stdin-capable adapters (codex, claude, codebuddy, pi, omp, generic custom) put prompt on stdin and NOT in argv.
+	for _, agentName := range []string{"codex", "claude", "codebuddy", "pi", "omp", "custom_cli-1"} {
 		t.Run("stdin_off_argv_"+agentName, func(t *testing.T) {
 			_, args, stdinPrompt, err := BuildCommandSpec(api.RunRecord{
 				Agent:   agentName,
@@ -1215,6 +1215,12 @@ func TestSplitCLIAdaptersStdinPromptDeliveryAndGenericAdapter(t *testing.T) {
 			stdoutCmd:   `printf '{"type":"result","session_id":"cl_sess_1","result":"claude stdin ok"}\n'`,
 			wantOutput:  "claude stdin ok",
 			wantSession: "cl_sess_1",
+		},
+		{
+			agent:       "codebuddy",
+			stdoutCmd:   `printf '{"type":"system","subtype":"init","session_id":"cb_sess_1","model":"deepseek-v4.1-flash"}\n{"type":"result","subtype":"success","is_error":false,"session_id":"cb_sess_1","result":"codebuddy stdin ok"}\n'`,
+			wantOutput:  "codebuddy stdin ok",
+			wantSession: "cb_sess_1",
 		},
 		{
 			agent:       "pi",
@@ -1283,7 +1289,7 @@ func TestSplitCLIAdaptersStdinPromptDeliveryAndGenericAdapter(t *testing.T) {
 }
 
 func TestCLIDriverApprovalLifecycleAcrossAdapters(t *testing.T) {
-	for _, agent := range []string{"pi", "omp", "codex", "claude", "custom-cli"} {
+	for _, agent := range []string{"pi", "omp", "codex", "claude", "codebuddy", "custom-cli"} {
 		t.Run(agent, func(t *testing.T) {
 			adapter := cliAdapterFor(agent)
 			if adapter == nil {
@@ -1370,4 +1376,182 @@ func TestTruncateStrLinkAndBacktickSafe(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildCommandSpecCodeBuddy(t *testing.T) {
+	sess := "cb-sess-42"
+
+	bin, args, stdinPrompt, err := BuildCommandSpec(api.RunRecord{
+		Agent:   "codebuddy",
+		Model:   "deepseek-v4.1-flash",
+		Effort:  "high",
+		Sandbox: true,
+		Prompt:  "inspect codebase",
+	}, config.AgentConfig{Command: "codebuddy"})
+	if err != nil {
+		t.Fatalf("codebuddy fresh spec err: %v", err)
+	}
+	if bin != "codebuddy" || stdinPrompt != "inspect codebase" {
+		t.Fatalf("unexpected bin=%q stdin=%q", bin, stdinPrompt)
+	}
+	if got := strings.Join(args, " "); got != `-p --output-format stream-json --model deepseek-v4.1-flash --effort high` {
+		t.Fatalf("unexpected fresh codebuddy sandboxed args: %q", got)
+	}
+
+	_, resumeArgs, _, err := BuildCommandSpec(api.RunRecord{
+		Agent:           "codebuddy",
+		Model:           "space-bunny",
+		Effort:          "max",
+		Sandbox:         false,
+		NativeSessionID: &sess,
+		Prompt:          "continue task",
+	}, config.AgentConfig{Command: "codebuddy"})
+	if err != nil {
+		t.Fatalf("codebuddy resume spec err: %v", err)
+	}
+	if got := strings.Join(resumeArgs, " "); got != `-p --output-format stream-json --dangerously-skip-permissions --model space-bunny --effort max --resume cb-sess-42` {
+		t.Fatalf("unexpected resume codebuddy unsandboxed args: %q", got)
+	}
+
+	_, overrideArgs, _, err := BuildCommandSpec(api.RunRecord{
+		Agent:   "codebuddy",
+		Model:   "deepseek-v4.1-flash",
+		Effort:  "high",
+		Sandbox: false,
+		Prompt:  "override flags",
+	}, config.AgentConfig{
+		Command: "codebuddy",
+		Args:    []string{"--permission-mode=acceptEdits", "--effort=low"},
+	})
+	if err != nil {
+		t.Fatalf("codebuddy override spec err: %v", err)
+	}
+	joinedOverride := strings.Join(overrideArgs, " ")
+	if strings.Contains(joinedOverride, "--dangerously-skip-permissions") {
+		t.Fatalf("expected --permission-mode override to suppress --dangerously-skip-permissions, got %q", joinedOverride)
+	}
+	if strings.Count(joinedOverride, "--effort") != 1 || !strings.Contains(joinedOverride, "--effort=low") {
+		t.Fatalf("expected --effort= override to suppress duplicate --effort, got %q", joinedOverride)
+	}
+
+	for _, omittedEffort := range []string{"auto", "off", ""} {
+		_, argsOmit, _, err := BuildCommandSpec(api.RunRecord{
+			Agent:   "codebuddy",
+			Model:   "deepseek-v4.1-flash",
+			Effort:  omittedEffort,
+			Sandbox: true,
+			Prompt:  "omit effort",
+		}, config.AgentConfig{Command: "codebuddy"})
+		if err != nil {
+			t.Fatalf("codebuddy omit effort %q err: %v", omittedEffort, err)
+		}
+		if strings.Contains(strings.Join(argsOmit, " "), "--effort") {
+			t.Fatalf("expected effort=%q to omit --effort flag, got %v", omittedEffort, argsOmit)
+		}
+	}
+}
+
+func TestExecuteRunCodeBuddyStreamJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	t.Run("success_stream_deduplicates_init_and_maps_events", func(t *testing.T) {
+		t.Parallel()
+		ndjsonPath := filepath.Join(tmpDir, "cb-success.jsonl")
+		lines := []string{
+			`{"type":"system","subtype":"init","session_id":"01a2-cb-1","cwd":"/tmp/demo","model":"deepseek-v4.1-flash"}`,
+			`{"type":"system","subtype":"status","status":null,"session_id":"01a2-cb-1"}`,
+			`{"type":"assistant","session_id":"01a2-cb-1","message":{"role":"assistant","model":"deepseek-v4.1-flash","content":[{"type":"thinking","text":"internal plan"},{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"echo hi"}}]}}`,
+			`{"type":"user","session_id":"01a2-cb-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"Error: command denied","is_error":true}]}}`,
+			`{"type":"assistant","session_id":"01a2-cb-1","message":{"role":"assistant","model":"deepseek-v4.1-flash","content":[{"type":"text","text":"DONE"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"result":"DONE","session_id":"01a2-cb-1","usage":{"input_tokens":100,"output_tokens":5}}`,
+			`{"type":"system","subtype":"init","session_id":"01a2-cb-1","cwd":"/tmp/demo","model":"deepseek-v4.1-flash"}`,
+		}
+		if err := os.WriteFile(ndjsonPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := filepath.Join(tmpDir, "fake-cb-ok")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\ncat >/dev/null\ncat \""+ndjsonPath+"\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var events []capturedEvent
+		res := ExecuteRun(
+			context.Background(),
+			api.RunRecord{ID: "run_cb_ok", Agent: "codebuddy", Workdir: tmpDir, Prompt: "run", TimeoutSec: 15},
+			&config.NodeConfig{HubURL: "https://ahub.bobocai.win"},
+			config.AgentConfig{Command: fakeBin},
+			Callbacks{
+				OnEvent: func(kind string, payload map[string]interface{}) {
+					mu.Lock()
+					events = append(events, capturedEvent{kind: kind, payload: payload})
+					mu.Unlock()
+				},
+			},
+		)
+
+		if res.Status != "done" || res.OutputMD != "DONE" || res.NativeSessionID != "01a2-cb-1" || res.ResolvedModel != "deepseek-v4.1-flash" {
+			t.Fatalf("unexpected codebuddy result: %+v", res)
+		}
+
+		sessionCount := 0
+		var sawTool, sawWarn, sawTurnEnd, sawAgentEnd bool
+		for _, ev := range events {
+			if ev.kind == "status" && ev.payload["stage"] == "session" {
+				sessionCount++
+			}
+			if ev.kind == "tool_use" && ev.payload["tool"] == "Bash" && ev.payload["command"] == "echo hi" {
+				sawTool = true
+			}
+			if ev.kind == "stderr_warn" && strings.Contains(fmt.Sprint(ev.payload["line"]), "Error: command denied") {
+				sawWarn = true
+			}
+			if ev.kind == "turn_end" {
+				sawTurnEnd = true
+			}
+			if ev.kind == "status" && ev.payload["stage"] == "agent_end" {
+				sawAgentEnd = true
+			}
+		}
+		if sessionCount != 1 {
+			t.Fatalf("expected trailing duplicate system/init deduplicated to 1 session event, got %d (%+v)", sessionCount, events)
+		}
+		if !sawTool || !sawWarn || !sawTurnEnd || !sawAgentEnd {
+			t.Fatalf("missing expected codebuddy events (tool=%v warn=%v turn=%v end=%v): %+v", sawTool, sawWarn, sawTurnEnd, sawAgentEnd, events)
+		}
+	})
+
+	t.Run("zero_exit_with_is_error_result_fails_with_errors_array", func(t *testing.T) {
+		t.Parallel()
+		ndjsonPath := filepath.Join(tmpDir, "cb-err.jsonl")
+		lines := []string{
+			`{"type":"system","subtype":"init","session_id":"01a2-cb-err","cwd":"/tmp/demo"}`,
+			`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"01a2-cb-err","errors":["400 model [bad-model] service info not found"]}`,
+		}
+		if err := os.WriteFile(ndjsonPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fakeBin := filepath.Join(tmpDir, "fake-cb-err")
+		if err := os.WriteFile(fakeBin, []byte("#!/usr/bin/env bash\ncat >/dev/null\ncat \""+ndjsonPath+"\"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		res := ExecuteRun(
+			context.Background(),
+			api.RunRecord{ID: "run_cb_err", Agent: "codebuddy", Workdir: tmpDir, Prompt: "run", TimeoutSec: 15},
+			&config.NodeConfig{HubURL: "https://ahub.bobocai.win"},
+			config.AgentConfig{Command: fakeBin},
+			Callbacks{},
+		)
+		if res.Status != "failed" || res.ErrorCode != "AGENT_ERROR" {
+			t.Fatalf("expected failed/AGENT_ERROR on exit 0 with is_error=true, got %+v", res)
+		}
+		if !strings.Contains(res.ErrorMessage, "bad-model") {
+			t.Fatalf("expected ErrorMessage from errors[], got %q", res.ErrorMessage)
+		}
+	})
 }

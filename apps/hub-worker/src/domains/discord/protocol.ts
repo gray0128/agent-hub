@@ -283,8 +283,20 @@ export function buildDiscordCommands(commandName: string): unknown[] {
               max_length: 32
             },
             { type: 3, name: "prompt", description: "指令；省略时打开输入框", max_length: 4000 },
-            { type: 3, name: "model", description: "模型", max_length: 128 },
-            { type: 3, name: "effort", description: "推理强度", max_length: 32 }
+            {
+              type: 3,
+              name: "model",
+              description: "模型（按所选节点与 Agent 动态补全，留空跟随默认）",
+              autocomplete: true,
+              max_length: 128
+            },
+            {
+              type: 3,
+              name: "effort",
+              description: "推理强度（按所选模型支持档位动态补全，留空跟随默认）",
+              autocomplete: true,
+              max_length: 32
+            }
           ]
         },
         { type: 1, name: "status", description: "查看任务", options: [runIdOption(false)] },

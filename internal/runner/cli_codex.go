@@ -366,10 +366,16 @@ func LoadCodexModels(cfg config.AgentConfig) ([]api.ModelCapability, string, str
 	}
 
 	out = SanitizeModelCapabilities(out)
-	if len(out) == 0 {
-		return []api.ModelCapability{}, TruncateUTF16Units(tomlModel, MaxCapabilityDefaultModelLen), SanitizeCapabilityEffort(tomlEffort), false
+	normEffort := SanitizeCapabilityEffort(tomlEffort)
+	if tomlModel != "" && normEffort != "" {
+		ApplyActiveModelDefaultEffort(out, tomlModel, normEffort)
+	} else if cfgDefModel != "" && normEffort != "" {
+		ApplyActiveModelDefaultEffort(out, cfgDefModel, normEffort)
 	}
-	return out, TruncateUTF16Units(tomlModel, MaxCapabilityDefaultModelLen), SanitizeCapabilityEffort(tomlEffort), true
+	if len(out) == 0 {
+		return []api.ModelCapability{}, TruncateUTF16Units(tomlModel, MaxCapabilityDefaultModelLen), normEffort, false
+	}
+	return out, TruncateUTF16Units(tomlModel, MaxCapabilityDefaultModelLen), normEffort, true
 }
 
 func parseCodexConfigTOML(path string) (model, reasoningEffort, catalogJSON string) {

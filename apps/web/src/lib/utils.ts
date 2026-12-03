@@ -61,6 +61,8 @@ export function buildNativeResumeCommand(
   switch (ev.agent) {
     case "claude":
       return { command: `${prefix}claude --resume ${shellQuote(sid)}`, supportsSessionFlag: true };
+    case "codebuddy":
+      return { command: `${prefix}codebuddy --resume ${shellQuote(sid)}`, supportsSessionFlag: true };
     case "agy":
       return {
         command: `${prefix}agy --conversation ${shellQuote(sid)}`,

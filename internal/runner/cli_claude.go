@@ -56,8 +56,7 @@ func (claudeCLIAdapter) BuildCommand(run api.RunRecord, agentCfg config.AgentCon
 }
 
 func (claudeCLIAdapter) ProbeCatalog(_ context.Context, _ string, _ []string, cfg config.AgentConfig) ([]api.ModelCapability, string, string, bool) {
-	models, defModel, ok := LoadClaudeModels(cfg)
-	return models, defModel, "", ok
+	return LoadClaudeModelsWithEffort(cfg)
 }
 
 type claudeOutputParser struct{}
@@ -182,11 +181,17 @@ func hasClaudeEffortOverride(args []string) bool {
 
 // LoadClaudeModels reads whitelisted model settings from ~/.claude/settings.json without exposing secrets.
 func LoadClaudeModels(cfg config.AgentConfig) ([]api.ModelCapability, string, bool) {
+	models, defModel, _, ok := LoadClaudeModelsWithEffort(cfg)
+	return models, defModel, ok
+}
+
+// LoadClaudeModelsWithEffort reads whitelisted model and effort settings from ~/.claude/settings.json without exposing secrets.
+func LoadClaudeModelsWithEffort(cfg config.AgentConfig) ([]api.ModelCapability, string, string, bool) {
 	claudeDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
 	if claudeDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
-			return []api.ModelCapability{}, "", false
+			return []api.ModelCapability{}, "", "", false
 		}
 		claudeDir = filepath.Join(home, ".claude")
 	} else {
@@ -195,15 +200,16 @@ func LoadClaudeModels(cfg config.AgentConfig) ([]api.ModelCapability, string, bo
 
 	raw, err := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
 	if err != nil {
-		return []api.ModelCapability{}, "", false
+		return []api.ModelCapability{}, "", "", false
 	}
 
 	var settings struct {
-		Model string            `json:"model"`
-		Env   map[string]string `json:"env"`
+		Model       string            `json:"model"`
+		EffortLevel string            `json:"effortLevel"`
+		Env         map[string]string `json:"env"`
 	}
 	if err := json.Unmarshal(raw, &settings); err != nil {
-		return []api.ModelCapability{}, "", false
+		return []api.ModelCapability{}, "", "", false
 	}
 
 	seen := make(map[string]struct{})
@@ -234,18 +240,28 @@ func LoadClaudeModels(cfg config.AgentConfig) ([]api.ModelCapability, string, bo
 		defaultModel = candidates[0]
 	}
 
+	claudeEfforts := []string{"low", "medium", "high", "max"}
+	cfgEffort := SanitizeCapabilityEffort(firstNonEmptyStr(settings.Env["CLAUDE_CODE_EFFORT_LEVEL"], settings.EffortLevel))
+	if !sliceContains(claudeEfforts, cfgEffort) {
+		cfgEffort = ""
+	}
+	modelDefEffort := "high"
+	if cfgEffort != "" {
+		modelDefEffort = cfgEffort
+	}
+
 	out := make([]api.ModelCapability, 0, len(candidates))
 	for _, id := range candidates {
 		out = append(out, api.ModelCapability{
 			ID:            id,
 			Label:         id,
-			Efforts:       []string{"low", "medium", "high", "max"},
-			DefaultEffort: "high",
+			Efforts:       append([]string(nil), claudeEfforts...),
+			DefaultEffort: modelDefEffort,
 		})
 	}
 	out = SanitizeModelCapabilities(out)
 	if len(out) == 0 && len(cfg.Models) == 0 {
-		return []api.ModelCapability{}, TruncateUTF16Units(defaultModel, MaxCapabilityDefaultModelLen), false
+		return []api.ModelCapability{}, TruncateUTF16Units(defaultModel, MaxCapabilityDefaultModelLen), cfgEffort, false
 	}
-	return out, TruncateUTF16Units(defaultModel, MaxCapabilityDefaultModelLen), len(out) > 0
+	return out, TruncateUTF16Units(defaultModel, MaxCapabilityDefaultModelLen), cfgEffort, len(out) > 0
 }

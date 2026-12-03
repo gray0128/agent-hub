@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/gray0128/agent-hub/internal/api"
@@ -10,8 +12,9 @@ import (
 )
 
 const (
-	defaultCatalogProbeTimeout = 4 * time.Second
-	defaultCatalogCacheTTL     = 10 * time.Minute
+	defaultCatalogProbeTimeout  = 15 * time.Second
+	defaultCatalogCacheTTL      = 10 * time.Minute
+	defaultCatalogFallbackRetry = 30 * time.Second
 )
 
 func defaultCapabilitiesAliases() map[string]string {
@@ -19,6 +22,7 @@ func defaultCapabilitiesAliases() map[string]string {
 		"carbon":   "gemini-4-carbon-high",
 		"argon":    "gemini-4-argon-high",
 		"hydrogen": "gemini-4-hydrogen-high",
+		"neon":     "gemini-4-neon-high",
 		"flash":    "gemini-3.8-flash-high",
 		"opus":     "claude-opus-5-5-high",
 		"sonnet":   "claude-sonnet-5-5-high",
@@ -67,6 +71,9 @@ func (d *Daemon) probeCapabilities() map[string]interface{} {
 			if defEffort != "" {
 				entry.DefaultEffort = defEffort
 			}
+			if entry.DefaultModel != "" && entry.DefaultEffort != "" {
+				runner.ApplyActiveModelDefaultEffort(entry.Models, entry.DefaultModel, entry.DefaultEffort)
+			}
 			agents[name] = runner.SanitizeAgentCapability(entry)
 			continue
 		}
@@ -88,7 +95,48 @@ func (d *Daemon) probeCapabilities() map[string]interface{} {
 	}
 }
 
+func hasFallbackAgentCap(caps map[string]api.AgentCapability) bool {
+	for _, cap := range caps {
+		if cap.CatalogStatus == "fallback" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) runCatalogRefreshLoop(ctx context.Context) {
+	hasFallback := d.refreshModelCatalogsOnce(ctx, false)
+	for {
+		ttl := d.catalogCacheTTL
+		if ttl <= 0 {
+			ttl = defaultCatalogCacheTTL
+		}
+		wait := ttl
+		if hasFallback {
+			retry := d.catalogFallbackRetry
+			if retry <= 0 {
+				retry = defaultCatalogFallbackRetry
+			}
+			if retry < wait {
+				wait = retry
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			hasFallback = d.refreshModelCatalogsOnce(ctx, true)
+		}
+	}
+}
+
 func (d *Daemon) refreshModelCatalogsAsync(ctx context.Context) {
+	_ = d.refreshModelCatalogsOnce(ctx, false)
+}
+
+func (d *Daemon) refreshModelCatalogsOnce(ctx context.Context, force bool) bool {
 	ttl := d.catalogCacheTTL
 	if ttl <= 0 {
 		ttl = defaultCatalogCacheTTL
@@ -99,10 +147,13 @@ func (d *Daemon) refreshModelCatalogsAsync(ctx context.Context) {
 	}
 
 	d.mu.Lock()
-	if d.capRefreshInFlight || (len(d.cachedAgentCaps) > 0 && time.Since(d.cachedCapsAt) < ttl) {
+	if d.capRefreshInFlight || (!force && len(d.cachedAgentCaps) > 0 && time.Since(d.cachedCapsAt) < ttl && !hasFallbackAgentCap(d.cachedAgentCaps)) {
+		hasFB := hasFallbackAgentCap(d.cachedAgentCaps)
 		d.mu.Unlock()
-		return
+		return hasFB
 	}
+	prevCaps := cloneAgentCapsMap(d.cachedAgentCaps)
+	hadCached := len(d.cachedAgentCaps) > 0
 	d.capRefreshInFlight = true
 	d.mu.Unlock()
 
@@ -112,27 +163,51 @@ func (d *Daemon) refreshModelCatalogsAsync(ctx context.Context) {
 		d.mu.Unlock()
 	}()
 
-	probed := make(map[string]api.AgentCapability, len(d.cfg.Agents))
-
+	type probeTarget struct {
+		name string
+		cfg  config.AgentConfig
+	}
+	targets := make([]probeTarget, 0, len(d.cfg.Agents))
 	for name, cfg := range d.cfg.Agents {
-		if ctx.Err() != nil {
-			return
-		}
 		if !config.IsValidAgentName(name) || !cfg.Enabled || !runner.LookupAgentAvailable(name, cfg) {
 			continue
 		}
-		probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
-		cap, _ := runner.DriverFor(name, cfg).Probe(probeCtx, cfg)
-		cancelProbe()
-		if cap.Protocol == "" {
-			cap.Protocol = cfg.EffectiveProtocol()
-		}
-		probed[name] = runner.SanitizeAgentCapability(cap)
+		targets = append(targets, probeTarget{name: name, cfg: cfg})
+	}
+	if len(targets) == 0 {
+		return false
 	}
 
-	if ctx.Err() != nil {
-		return
+	probed := make(map[string]api.AgentCapability, len(targets))
+	var probeMu sync.Mutex
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(name string, cfg config.AgentConfig) {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
+			cap, _ := runner.DriverFor(name, cfg).Probe(probeCtx, cfg)
+			cancelProbe()
+			if cap.Protocol == "" {
+				cap.Protocol = cfg.EffectiveProtocol()
+			}
+			sanitized := runner.SanitizeAgentCapability(cap)
+			probeMu.Lock()
+			probed[name] = sanitized
+			probeMu.Unlock()
+		}(target.name, target.cfg)
 	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return false
+	}
+
+	hasFallback := hasFallbackAgentCap(probed)
+	changed := !hadCached || !reflect.DeepEqual(prevCaps, probed)
 
 	d.mu.Lock()
 	d.cachedAgentCaps = probed
@@ -142,9 +217,10 @@ func (d *Daemon) refreshModelCatalogsAsync(ctx context.Context) {
 	ws := cloneWorkspaces(d.cachedWorkspaces)
 	d.mu.Unlock()
 
-	if len(probed) > 0 && conn != nil && nonce != "" {
+	if changed && len(probed) > 0 && conn != nil && nonce != "" {
 		d.sendHelloRefresh(conn, nonce, ws)
 	}
+	return hasFallback
 }
 
 func cloneAgentCapability(in api.AgentCapability) api.AgentCapability {

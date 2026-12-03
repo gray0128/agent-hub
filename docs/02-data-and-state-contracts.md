@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS native_events (
   workdir TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL DEFAULT '',
   summary TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT '',                  -- claude-hook / codex-notify / agy-hook / pi-ext / omp-ext / grok-hook / cli
+  source TEXT NOT NULL DEFAULT '',                  -- claude-hook / codebuddy-hook / codex-notify / agy-hook / pi-ext / omp-ext / grok-hook / cli
   notify_key_id TEXT REFERENCES api_keys(id) ON DELETE SET NULL,
   notify_status TEXT NOT NULL DEFAULT 'none'
     CHECK (notify_status IN ('none', 'queued', 'sent', 'failed', 'skipped')),

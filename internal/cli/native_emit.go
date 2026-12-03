@@ -29,7 +29,7 @@ func runNativeEmit(g globalOpts, args []string) int {
 	var fromHook, cfgPath, agentFlag, kindFlag, eventIDFlag, sessionIDFlag, workdirFlag, titleFlag, summaryFlag, sourceFlag string
 	var includeTranscriptSummary bool
 
-	fs.StringVar(&fromHook, "from-hook", "cli", "official hook adapter: claude|codex|agy|pi|omp|grok|cli")
+	fs.StringVar(&fromHook, "from-hook", "cli", "official hook adapter: claude|codebuddy|codex|agy|pi|omp|grok|cli")
 	fs.StringVar(&cfgPath, "config", "", "node.json config path")
 	fs.StringVar(&agentFlag, "agent", "", "agent name (^[a-z0-9][a-z0-9_-]{0,31}$)")
 	fs.StringVar(&kindFlag, "kind", "", "event kind (interaction_needed|turn_summary|progress)")
@@ -78,6 +78,15 @@ func runNativeEmit(g globalOpts, args []string) int {
 			return failErr(g.JSON, err)
 		}
 		req, skipReason, err = parseClaudeHookEvent(raw, effectiveRoots)
+		if err != nil {
+			return failUsage(g.JSON, err.Error())
+		}
+	case "codebuddy":
+		raw, err := readStdinBounded(1 << 20)
+		if err != nil {
+			return failErr(g.JSON, err)
+		}
+		req, skipReason, err = parseCodeBuddyHookEvent(raw, effectiveRoots)
 		if err != nil {
 			return failUsage(g.JSON, err.Error())
 		}
@@ -359,6 +368,14 @@ func countRegularFileLinesBounded(p string, maxBytes int64) int {
 }
 
 func parseClaudeHookEvent(raw string, effectiveRoots []string) (*api.NativeEventRequest, string, error) {
+	return parseClaudeStyleHookEvent(raw, effectiveRoots, "claude", "claude-hook", "Claude 需要确认", "Claude 会话总结")
+}
+
+func parseCodeBuddyHookEvent(raw string, effectiveRoots []string) (*api.NativeEventRequest, string, error) {
+	return parseClaudeStyleHookEvent(raw, effectiveRoots, "codebuddy", "codebuddy-hook", "CodeBuddy 需要确认", "CodeBuddy 会话总结")
+}
+
+func parseClaudeStyleHookEvent(raw string, effectiveRoots []string, agent, source, defaultNotifTitle, defaultStopTitle string) (*api.NativeEventRequest, string, error) {
 	var payload struct {
 		SessionID            string `json:"session_id"`
 		CWD                  string `json:"cwd"`
@@ -374,7 +391,7 @@ func parseClaudeHookEvent(raw string, effectiveRoots []string) (*api.NativeEvent
 		TranscriptPath       string `json:"transcript_path"`
 	}
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return nil, "", fmt.Errorf("invalid claude hook json: %w", err)
+		return nil, "", fmt.Errorf("invalid %s hook json: %w", agent, err)
 	}
 	if payload.StopHookActive {
 		return nil, "stop_hook_active", nil
@@ -387,7 +404,7 @@ func parseClaudeHookEvent(raw string, effectiveRoots []string) (*api.NativeEvent
 		return nil, "subagent_session", nil
 	}
 	if payload.HookEventName != "Notification" && payload.HookEventName != "Stop" {
-		return nil, "unsupported_claude_hook_event", nil
+		return nil, "unsupported_" + agent + "_hook_event", nil
 	}
 	if !isWorkdirAllowedForNativeNotify(payload.CWD, effectiveRoots) {
 		return nil, "workdir_outside_allowed_roots", nil
@@ -405,14 +422,14 @@ func parseClaudeHookEvent(raw string, effectiveRoots []string) (*api.NativeEvent
 			return nil, "empty_notification", nil
 		}
 		return &api.NativeEventRequest{
-			EventID:         deterministicEventID("claude", payload.SessionID, "Notification", payload.NotificationType, turnMarker, summary),
-			Agent:           "claude",
+			EventID:         deterministicEventID(agent, payload.SessionID, "Notification", payload.NotificationType, turnMarker, summary),
+			Agent:           agent,
 			EventKind:       "interaction_needed",
 			NativeSessionID: strings.TrimSpace(payload.SessionID),
 			Workdir:         strings.TrimSpace(payload.CWD),
-			Title:           firstNonEmpty(payload.Title, "Claude 需要确认"),
+			Title:           firstNonEmpty(payload.Title, defaultNotifTitle),
 			Summary:         summary,
-			Source:          "claude-hook",
+			Source:          source,
 		}, "", nil
 	case "Stop":
 		summary := strings.TrimSpace(payload.LastAssistantMessage)
@@ -420,17 +437,17 @@ func parseClaudeHookEvent(raw string, effectiveRoots []string) (*api.NativeEvent
 			return nil, "empty_stop_message", nil
 		}
 		return &api.NativeEventRequest{
-			EventID:         deterministicEventID("claude", payload.SessionID, "Stop", turnMarker, summary),
-			Agent:           "claude",
+			EventID:         deterministicEventID(agent, payload.SessionID, "Stop", turnMarker, summary),
+			Agent:           agent,
 			EventKind:       "turn_summary",
 			NativeSessionID: strings.TrimSpace(payload.SessionID),
 			Workdir:         strings.TrimSpace(payload.CWD),
-			Title:           "Claude 会话总结",
+			Title:           defaultStopTitle,
 			Summary:         summary,
-			Source:          "claude-hook",
+			Source:          source,
 		}, "", nil
 	default:
-		return nil, "unsupported_claude_hook_event", nil
+		return nil, "unsupported_" + agent + "_hook_event", nil
 	}
 }
 

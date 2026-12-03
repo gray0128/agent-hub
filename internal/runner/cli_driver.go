@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultProbeCommandTimeout = 4 * time.Second
+	defaultProbeCommandTimeout = 15 * time.Second
 	maxRawStdoutCaptureBytes   = 64 * 1024
 	maxRawStderrCaptureBytes   = maxRawStdoutCaptureBytes
 )
@@ -90,6 +90,8 @@ func cliAdapterFor(agentName string) cliAdapter {
 		return codexCLIAdapter{}
 	case "claude":
 		return claudeCLIAdapter{}
+	case "codebuddy":
+		return codebuddyCLIAdapter{}
 	case "pi":
 		return piCLIAdapter{}
 	case "omp":
@@ -240,7 +242,9 @@ func (d *CLIDriver) Probe(ctx context.Context, cfg config.AgentConfig) (api.Agen
 	if defModel == "" && len(models) > 0 {
 		defModel = models[0].ID
 	}
-	if defEffort == "" && defModel != "" {
+	if defEffort != "" && defModel != "" {
+		ApplyActiveModelDefaultEffort(models, defModel, defEffort)
+	} else if defEffort == "" && defModel != "" {
 		for _, m := range models {
 			if m.ID == defModel && m.DefaultEffort != "" {
 				defEffort = m.DefaultEffort

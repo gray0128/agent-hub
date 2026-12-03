@@ -43,6 +43,7 @@ type Daemon struct {
 	workspaceScanFn      func(roots, skipDirs []string) []api.WorkspaceEntry
 	catalogProbeTimeout  time.Duration
 	catalogCacheTTL      time.Duration
+	catalogFallbackRetry time.Duration
 	orphanResultTempDir  string
 	orphanResultMaxAge   time.Duration
 
@@ -85,6 +86,7 @@ func New(cfg *config.NodeConfig, token, version string) *Daemon {
 		workspaceScanFn:      ScanWorkspaces,
 		catalogProbeTimeout:  defaultCatalogProbeTimeout,
 		catalogCacheTTL:      defaultCatalogCacheTTL,
+		catalogFallbackRetry: defaultCatalogFallbackRetry,
 		activeDirs:           make(map[string]struct{}),
 		activeRuns:           make(map[string]context.CancelFunc),
 		cachedAgentCaps:      make(map[string]api.AgentCapability),
@@ -413,7 +415,7 @@ func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
-	go d.refreshModelCatalogsAsync(sessionCtx)
+	go d.runCatalogRefreshLoop(sessionCtx)
 	pingErrCh := make(chan error, 1)
 
 	go func() {

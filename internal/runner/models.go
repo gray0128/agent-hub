@@ -39,6 +39,8 @@ func resolveKnownAgyFamily(raw string) (base string, supportsXHigh bool, known b
 		return "gemini-4-argon", false, true
 	case "hydrogen", "gemini-4-hydrogen":
 		return "gemini-4-hydrogen", true, true
+	case "neon", "gemini-4-neon":
+		return "gemini-4-neon", true, true
 	case "flash", "gemini-3.8-flash":
 		return "gemini-3.8-flash", false, true
 	case "opus", "claude-opus-5-5":

@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/gray0128/agent-hub/internal/api"
@@ -51,7 +53,103 @@ func (piCLIAdapter) ProbeCatalog(ctx context.Context, bin string, env []string, 
 		return nil, "", "", false
 	}
 	parsed := ParsePiListModelsOutput(string(out))
-	return parsed, "", "", len(parsed) > 0
+	if len(parsed) == 0 {
+		return parsed, "", "", false
+	}
+	settingsModel, settingsEffort, perModelEfforts := LoadPiSettingsDefaults()
+	cfgModel := matchPiCatalogModel(parsed, settingsModel)
+	cfgEffort := settingsEffort
+	if cfgModel != "" && cfgEffort != "" {
+		ApplyActiveModelDefaultEffort(parsed, cfgModel, cfgEffort)
+	}
+	for i := range parsed {
+		if perEff, ok := perModelEfforts[parsed[i].ID]; ok && sliceContains(parsed[i].Efforts, perEff) {
+			parsed[i].DefaultEffort = perEff
+			if parsed[i].ID == cfgModel {
+				cfgEffort = perEff
+			}
+		}
+	}
+	return parsed, cfgModel, cfgEffort, true
+}
+
+func matchPiCatalogModel(models []api.ModelCapability, candidate string) string {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || len(models) == 0 {
+		return ""
+	}
+	for _, m := range models {
+		if m.ID == trimmed {
+			return m.ID
+		}
+	}
+	bare := trimmed
+	if !strings.Contains(bare, "/") {
+		suffix := "/" + bare
+		var matched string
+		count := 0
+		for _, m := range models {
+			if strings.HasSuffix(m.ID, suffix) {
+				matched = m.ID
+				count++
+			}
+		}
+		if count == 1 {
+			return matched
+		}
+	}
+	return ""
+}
+
+// LoadPiSettingsDefaults reads whitelisted model and thinking defaults from ~/.pi/agent/settings.json without exposing secrets.
+func LoadPiSettingsDefaults() (defaultModel, defaultEffort string, perModelEfforts map[string]string) {
+	piDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
+	if piDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", "", nil
+		}
+		piDir = filepath.Join(home, ".pi", "agent")
+	} else {
+		piDir = config.ExpandPath(piDir)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(piDir, "settings.json"))
+	if err != nil {
+		return "", "", nil
+	}
+
+	var settings struct {
+		DefaultProvider      string            `json:"defaultProvider"`
+		DefaultModel         string            `json:"defaultModel"`
+		DefaultThinkingLevel string            `json:"defaultThinkingLevel"`
+		ModelThinkingLevels  map[string]string `json:"modelThinkingLevels"`
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return "", "", nil
+	}
+
+	prov := strings.TrimSpace(settings.DefaultProvider)
+	mod := strings.TrimSpace(settings.DefaultModel)
+	if mod != "" {
+		if prov != "" && !strings.Contains(mod, "/") {
+			defaultModel = prov + "/" + mod
+		} else {
+			defaultModel = mod
+		}
+	}
+	defaultEffort = SanitizeCapabilityEffort(settings.DefaultThinkingLevel)
+	if len(settings.ModelThinkingLevels) > 0 {
+		perModelEfforts = make(map[string]string, len(settings.ModelThinkingLevels))
+		for k, v := range settings.ModelThinkingLevels {
+			id := strings.TrimSpace(k)
+			eff := SanitizeCapabilityEffort(v)
+			if id != "" && eff != "" {
+				perModelEfforts[id] = eff
+			}
+		}
+	}
+	return defaultModel, defaultEffort, perModelEfforts
 }
 
 // piV3OutputParser parses Pi/OMP v3 NDJSON event streams using typed structs and strict noise filtering.

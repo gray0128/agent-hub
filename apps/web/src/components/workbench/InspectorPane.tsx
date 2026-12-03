@@ -1045,29 +1045,51 @@ export function InspectorPane({ inDrawer = false }: InspectorPaneProps) {
                 <div className="flex items-center justify-between gap-2 border-b border-border pb-2.5 text-xs">
                   <span className="shrink-0 text-muted-foreground">可用 Agent</span>
                   <div className="flex flex-wrap justify-end gap-1">
-                    {agentCapabilities.map(([agentName, cfg]) => (
-                      <Badge
-                        key={agentName}
-                        variant="outline"
-                        className="font-mono text-[10px] gap-1"
-                        title={
-                          [
-                            cfg.protocol ? `协议: ${cfg.protocol.toUpperCase()}` : null,
-                            cfg.default_model ? `默认模型: ${cfg.default_model}` : null
-                          ]
-                            .filter(Boolean)
-                            .join(" · ") || undefined
-                        }
-                      >
-                        <span>{agentName}</span>
-                        {cfg.protocol === "acp" ? (
-                          <span className="rounded-[2px] border border-border/80 bg-muted px-1 text-[9px] uppercase tracking-wider text-muted-foreground">
-                            ACP
+                    {agentCapabilities.map(([agentName, cfg]) => {
+                      const modelCount = Array.isArray(cfg.models) ? cfg.models.length : 0;
+                      const catalogStatusLabel =
+                        cfg.catalog_status === "pending"
+                          ? "探测中"
+                          : cfg.catalog_status === "fallback"
+                            ? "回退目录"
+                            : "";
+                      return (
+                        <Badge
+                          key={agentName}
+                          variant="outline"
+                          data-testid={`inspector-agent-cap-${agentName}`}
+                          className="font-mono text-[10px] gap-1 tabular-nums"
+                          title={
+                            [
+                              cfg.protocol ? `协议: ${cfg.protocol.toUpperCase()}` : null,
+                              cfg.default_model ? `默认模型: ${cfg.default_model}` : null,
+                              cfg.default_effort ? `默认强度: ${cfg.default_effort}` : null,
+                              `可选模型: ${modelCount}`,
+                              cfg.catalog_status ? `目录状态: ${cfg.catalog_status}` : null
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || undefined
+                          }
+                        >
+                          <span>{agentName}</span>
+                          {cfg.protocol === "acp" ? (
+                            <span className="rounded-[2px] border border-border/80 bg-muted px-1 text-[9px] uppercase tracking-wider text-muted-foreground">
+                              ACP
+                            </span>
+                          ) : null}
+                          {cfg.default_model ? (
+                            <span className="text-muted-foreground">
+                              {cfg.default_model}
+                              {cfg.default_effort ? `@${cfg.default_effort}` : ""}
+                            </span>
+                          ) : null}
+                          <span className="text-muted-foreground">
+                            {modelCount} 模型
+                            {catalogStatusLabel ? ` · ${catalogStatusLabel}` : ""}
                           </span>
-                        ) : null}
-                        {cfg.default_model ? ` (${cfg.default_model})` : ""}
-                      </Badge>
-                    ))}
+                        </Badge>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}

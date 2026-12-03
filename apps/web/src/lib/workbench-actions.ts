@@ -200,7 +200,7 @@ export function pickWorkspace(nodeId: string, workdir: string): void {
   });
   wb.setMobileLeftOpen(false);
   wb.setMobileRightOpen(false);
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
     window.requestAnimationFrame(() => {
       document.getElementById("prompt-input")?.focus();
     });
@@ -216,13 +216,19 @@ export function startNewThread(): void {
   wb.setComposerNotice(null);
   const targetNode =
     fleet.nodes.find((n) => n.id === (wb.composer.nodeId || fleet.selectedNodeId)) ?? fleet.nodes[0];
+  const sameNode = Boolean(targetNode && targetNode.id === wb.composer.nodeId);
+  const available = getAvailableAgents(targetNode);
+  const nextAgent = available.includes(wb.composer.agent)
+    ? wb.composer.agent
+    : (available[0] ?? "");
   wb.patchComposer({
     mode: "new",
     nodeId: targetNode?.id ?? "",
-    workdir: wb.composer.workdir || targetNode?.workspaces?.[0]?.path || ""
+    workdir: wb.composer.workdir || targetNode?.workspaces?.[0]?.path || "",
+    ...(sameNode ? {} : { agent: nextAgent, model: "", effort: "" })
   });
   wb.setMobileLeftOpen(false);
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
     window.requestAnimationFrame(() => {
       document.getElementById("prompt-input")?.focus();
     });
@@ -430,7 +436,7 @@ export function createControlledRunFromNative(
   );
   wb.setMobileLeftOpen(false);
   wb.setMobileRightOpen(false);
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
     window.requestAnimationFrame(() => {
       document.getElementById("prompt-input")?.focus();
     });
@@ -895,13 +901,19 @@ export function prefillRunComposerFromTopic(topic: BoardTopic): void {
   wb.setBoardMobileRightOpen(false);
   wb.setMobileLeftOpen(false);
   wb.setMobileRightOpen(false);
+  const sameNode = Boolean(targetNode && targetNode.id === wb.composer.nodeId);
+  const available = getAvailableAgents(targetNode);
+  const nextAgent = available.includes(wb.composer.agent)
+    ? wb.composer.agent
+    : (available[0] ?? "");
   wb.patchComposer({
     mode: "new",
     nodeId: targetNode?.id ?? wb.composer.nodeId,
     workdir: sameNodeCurrentWorkdir || resolved.workdir,
-    boardTopicId: topic.id
+    boardTopicId: topic.id,
+    ...(sameNode ? {} : { agent: nextAgent, model: "", effort: "" })
   });
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
     window.requestAnimationFrame(() => {
       document.getElementById("prompt-input")?.focus();
     });

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, GitBranch, Pin, PinOff, Plus, Send, Terminal } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -14,7 +15,10 @@ import {
   getAgentProtocol,
   getAvailableAgents,
   matchWorkspacePathForTopic,
-  resolveBoardTopicDispatchTarget
+  resolveAgentCatalog,
+  resolveAliasedModelId,
+  resolveBoardTopicDispatchTarget,
+  resolveEffortState
 } from "@/lib/capabilities";
 import { formatBlockedReason, formatTimestamp } from "@/lib/utils";
 import type { BoardViewMode } from "@/stores/board-store";
@@ -24,6 +28,7 @@ import type {
   BoardTopic,
   BoardTopicStatus,
   CreateRunPayload,
+  EffortLevel,
   NodeRecord,
   RunRecord
 } from "@/types";
@@ -46,7 +51,11 @@ export interface BoardTopicInspectorProps {
   onOpenRunInWorkbench: (runId: string, threadId?: string | null) => void;
   onQuickDispatchRun: (payload: CreateRunPayload) => Promise<RunRecord | null>;
   onPrefillRunComposerFromTopic?: (topic: BoardTopic) => void;
+  defaultDispatchOpen?: boolean;
 }
+
+const DISPATCH_DEFAULT_OPTION = "__default__";
+const DISPATCH_CUSTOM_OPTION = "__custom__";
 
 export function computeQuickDispatchScheduledAt(
   delaySec: number,
@@ -90,12 +99,16 @@ export function BoardTopicInspector({
   onTogglePin,
   onOpenRunInWorkbench,
   onQuickDispatchRun,
-  onPrefillRunComposerFromTopic
+  onPrefillRunComposerFromTopic,
+  defaultDispatchOpen = false
 }: BoardTopicInspectorProps) {
-  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [dispatchOpen, setDispatchOpen] = useState(defaultDispatchOpen);
   const [dispatchNodeId, setDispatchNodeId] = useState("");
   const [dispatchWorkdir, setDispatchWorkdir] = useState("");
   const [dispatchAgent, setDispatchAgent] = useState<AgentName>("");
+  const [dispatchModel, setDispatchModel] = useState("");
+  const [dispatchEffort, setDispatchEffort] = useState<EffortLevel>("");
+  const [dispatchCustomModelMode, setDispatchCustomModelMode] = useState(false);
   const [dispatchDelaySec, setDispatchDelaySec] = useState<"0" | "60" | "300" | "1800">("0");
   const [dispatchPrompt, setDispatchPrompt] = useState("");
 
@@ -123,9 +136,17 @@ export function BoardTopicInspector({
       if (resolved.node) {
         appliedTopicMatchKeyRef.current = topicMatchKey;
         const avail = getAvailableAgents(resolved.node);
+        const nextAgent = avail.includes(dispatchAgent) ? dispatchAgent : (avail[0] ?? "");
+        const bindingChanged =
+          resolved.node.id !== dispatchNodeId || nextAgent !== dispatchAgent;
         setDispatchNodeId(resolved.node.id);
         setDispatchWorkdir(resolved.workdir);
-        setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "")));
+        setDispatchAgent(nextAgent);
+        if (bindingChanged) {
+          setDispatchModel("");
+          setDispatchEffort("");
+          setDispatchCustomModelMode(false);
+        }
       }
       return;
     }
@@ -139,13 +160,24 @@ export function BoardTopicInspector({
         matchWorkspacePathForTopic(activeNode, topic) ?? activeNode.workspaces[0]?.path ?? ""
       );
       setDispatchAgent((prev) => (avail.includes(prev) ? prev : (avail[0] ?? "")));
+      setDispatchModel("");
+      setDispatchEffort("");
+      setDispatchCustomModelMode(false);
       return;
     }
     const activeAvail = getAvailableAgents(activeNode);
     if (activeAvail.length === 0) {
-      if (dispatchAgent !== "") setDispatchAgent("");
+      if (dispatchAgent !== "") {
+        setDispatchAgent("");
+        setDispatchModel("");
+        setDispatchEffort("");
+        setDispatchCustomModelMode(false);
+      }
     } else if (!activeAvail.includes(dispatchAgent)) {
       setDispatchAgent(activeAvail[0]);
+      setDispatchModel("");
+      setDispatchEffort("");
+      setDispatchCustomModelMode(false);
     }
     if (!dispatchWorkdir && activeNode.workspaces.length > 0) {
       setDispatchWorkdir(
@@ -163,6 +195,75 @@ export function BoardTopicInspector({
     () => getAvailableAgents(selectedDispatchNode),
     [selectedDispatchNode]
   );
+  const dispatchCatalog = useMemo(
+    () => resolveAgentCatalog(selectedDispatchNode, dispatchAgent),
+    [selectedDispatchNode, dispatchAgent]
+  );
+  const dispatchEffortState = useMemo(
+    () => resolveEffortState(selectedDispatchNode, dispatchAgent, dispatchModel),
+    [selectedDispatchNode, dispatchAgent, dispatchModel]
+  );
+  const dispatchDefaultModel = useMemo(
+    () =>
+      dispatchCatalog.defaultModel
+        ? resolveAliasedModelId(
+            selectedDispatchNode,
+            dispatchCatalog.defaultModel,
+            dispatchCatalog.models
+          )
+        : "",
+    [selectedDispatchNode, dispatchCatalog.defaultModel, dispatchCatalog.models]
+  );
+
+  useEffect(() => {
+    if (!dispatchCatalog.allowManual && dispatchCustomModelMode) {
+      setDispatchCustomModelMode(false);
+    }
+    let nextModel = dispatchModel;
+    if (dispatchCatalog.models.length > 0 && nextModel.trim() !== "") {
+      const resolvedModel = resolveAliasedModelId(
+        selectedDispatchNode,
+        nextModel,
+        dispatchCatalog.models
+      );
+      if (dispatchCatalog.models.some((m) => m.id === resolvedModel)) {
+        if (resolvedModel !== nextModel) {
+          nextModel = resolvedModel;
+          setDispatchModel(resolvedModel);
+        }
+      } else if (!(dispatchCatalog.allowManual && dispatchCustomModelMode) && dispatchCatalog.status === "ready") {
+        nextModel = "";
+        setDispatchModel("");
+      }
+    }
+    const nextEffState = resolveEffortState(selectedDispatchNode, dispatchAgent, nextModel);
+    if (!nextEffState.supportsEffort) {
+      if (dispatchEffort !== "") setDispatchEffort("");
+    } else if (dispatchEffort !== "" && !nextEffState.efforts.includes(dispatchEffort)) {
+      setDispatchEffort(nextEffState.defaultEffort || nextEffState.efforts[0] || "");
+    }
+  }, [
+    selectedDispatchNode,
+    dispatchAgent,
+    dispatchModel,
+    dispatchEffort,
+    dispatchCatalog.allowManual,
+    dispatchCatalog.models,
+    dispatchCatalog.status,
+    dispatchCustomModelMode
+  ]);
+
+  const dispatchModelInCatalog = dispatchCatalog.models.some((m) => m.id === dispatchModel);
+  const showDispatchCustomModelInput =
+    dispatchCatalog.allowManual &&
+    (dispatchCustomModelMode ||
+      (dispatchCatalog.status !== "pending" && dispatchModel !== "" && !dispatchModelInCatalog));
+  const dispatchModelSelectValue = dispatchModel ? dispatchModel : DISPATCH_DEFAULT_OPTION;
+  const dispatchEffortSelectValue = !dispatchEffortState.supportsEffort
+    ? DISPATCH_DEFAULT_OPTION
+    : dispatchEffort && dispatchEffortState.efforts.includes(dispatchEffort)
+      ? dispatchEffort
+      : DISPATCH_DEFAULT_OPTION;
 
   async function handleQuickDispatchSubmit() {
     if (
@@ -180,12 +281,17 @@ export function BoardTopicInspector({
       node_id: selectedDispatchNode.id,
       workdir: dispatchWorkdir.trim(),
       agent: dispatchAgent,
+      ...(dispatchModel.trim() ? { model: dispatchModel.trim() } : {}),
+      ...(dispatchEffort ? { effort: dispatchEffort } : {}),
       prompt: dispatchPrompt.trim(),
       board_topic_id: topic.id,
       ...(scheduledAt ? { scheduled_at: scheduledAt } : {})
     });
     if (created) {
       setDispatchPrompt("");
+      setDispatchModel("");
+      setDispatchEffort("");
+      setDispatchCustomModelMode(false);
       setDispatchDelaySec("0");
       setDispatchOpen(false);
     }
@@ -546,6 +652,9 @@ export function BoardTopicInspector({
                               ? dispatchAgent
                               : (nextAgents[0] ?? "")
                           );
+                          setDispatchModel("");
+                          setDispatchEffort("");
+                          setDispatchCustomModelMode(false);
                         }}
                       >
                         <SelectTrigger aria-label="快捷派发节点" data-testid="board-quick-dispatch-node">
@@ -581,7 +690,12 @@ export function BoardTopicInspector({
                       <Select
                         disabled={dispatchAgents.length === 0}
                         value={dispatchAgent || undefined}
-                        onValueChange={(v) => setDispatchAgent(v)}
+                        onValueChange={(v) => {
+                          setDispatchAgent(v);
+                          setDispatchModel("");
+                          setDispatchEffort("");
+                          setDispatchCustomModelMode(false);
+                        }}
                       >
                         <SelectTrigger
                           aria-label="快捷派发 Agent"
@@ -627,6 +741,159 @@ export function BoardTopicInspector({
                           <SelectItem value="1800">30 分钟后唤醒</SelectItem>
                         </SelectContent>
                       </Select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div className="min-w-0">
+                        {showDispatchCustomModelInput ? (
+                          <div className="flex items-center gap-1">
+                            <Input
+                              aria-label="快捷派发自定义模型"
+                              data-testid="board-quick-dispatch-model-custom"
+                              value={dispatchModel}
+                              onChange={(e) => setDispatchModel(e.target.value)}
+                              placeholder={
+                                dispatchDefaultModel ? `默认: ${dispatchDefaultModel}` : "输入模型 ID"
+                              }
+                              autoComplete="off"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              className="font-mono"
+                            />
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => {
+                                setDispatchCustomModelMode(false);
+                                setDispatchModel("");
+                                setDispatchEffort("");
+                              }}
+                              className="min-h-11 md:min-h-0 md:h-8 shrink-0 px-2 text-xs md:text-[11px]"
+                            >
+                              列表
+                            </Button>
+                          </div>
+                        ) : (
+                          <Select
+                            disabled={dispatchAgents.length === 0}
+                            value={dispatchModelSelectValue}
+                            onValueChange={(v) => {
+                              if (v === DISPATCH_CUSTOM_OPTION) {
+                                if (dispatchCatalog.allowManual) {
+                                  setDispatchCustomModelMode(true);
+                                }
+                                return;
+                              }
+                              setDispatchCustomModelMode(false);
+                              const nextModel = v === DISPATCH_DEFAULT_OPTION ? "" : v;
+                              const nextEffState = resolveEffortState(
+                                selectedDispatchNode,
+                                dispatchAgent,
+                                nextModel
+                              );
+                              let nextEffort = dispatchEffort;
+                              if (!nextEffState.supportsEffort) {
+                                nextEffort = "";
+                              } else if (
+                                nextEffort !== "" &&
+                                !nextEffState.efforts.includes(nextEffort)
+                              ) {
+                                nextEffort =
+                                  nextEffState.defaultEffort || nextEffState.efforts[0] || "";
+                              }
+                              setDispatchModel(nextModel);
+                              setDispatchEffort(nextEffort);
+                            }}
+                          >
+                            <SelectTrigger
+                              aria-label="快捷派发模型"
+                              data-testid="board-quick-dispatch-model"
+                              disabled={dispatchAgents.length === 0}
+                            >
+                              <SelectValue placeholder="跟随节点默认" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem
+                                value={DISPATCH_DEFAULT_OPTION}
+                                data-testid="board-quick-dispatch-model-default"
+                              >
+                                {dispatchDefaultModel
+                                  ? `跟随默认 (${dispatchDefaultModel})`
+                                  : "跟随节点默认"}
+                              </SelectItem>
+                              {dispatchCatalog.models.map((m) => (
+                                <SelectItem
+                                  key={m.id}
+                                  value={m.id}
+                                  data-testid={`board-quick-dispatch-model-option-${m.id}`}
+                                >
+                                  {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
+                                </SelectItem>
+                              ))}
+                              {dispatchModel !== "" && !dispatchModelInCatalog ? (
+                                <SelectItem value={dispatchModel}>{dispatchModel}</SelectItem>
+                              ) : null}
+                              {dispatchCatalog.allowManual ? (
+                                <SelectItem
+                                  value={DISPATCH_CUSTOM_OPTION}
+                                  data-testid="board-quick-dispatch-model-option-custom"
+                                >
+                                  手动输入模型...
+                                </SelectItem>
+                              ) : null}
+                            </SelectContent>
+                          </Select>
+                        )}
+                      </div>
+
+                      <div className="min-w-0">
+                        <Select
+                          disabled={!dispatchEffortState.supportsEffort}
+                          value={dispatchEffortSelectValue}
+                          onValueChange={(v) =>
+                            setDispatchEffort(
+                              v === DISPATCH_DEFAULT_OPTION
+                                ? ""
+                                : (dispatchEffortState.efforts.find((item) => item === v) ?? "")
+                            )
+                          }
+                        >
+                          <SelectTrigger
+                            aria-label="快捷派发推理强度"
+                            data-testid="board-quick-dispatch-effort"
+                            disabled={!dispatchEffortState.supportsEffort}
+                          >
+                            <SelectValue
+                              placeholder={
+                                !dispatchEffortState.supportsEffort ? "无推理档位" : "默认 / 自动"
+                              }
+                            />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem
+                              value={DISPATCH_DEFAULT_OPTION}
+                              data-testid="board-quick-dispatch-effort-default"
+                            >
+                              {!dispatchEffortState.supportsEffort
+                                ? "当前模型无推理档位"
+                                : dispatchEffortState.defaultEffort
+                                  ? `跟随默认 (${dispatchEffortState.defaultEffort})`
+                                  : "默认 / 自动"}
+                            </SelectItem>
+                            {dispatchEffortState.efforts.map((eff) => (
+                              <SelectItem
+                                key={eff}
+                                value={eff}
+                                data-testid={`board-quick-dispatch-effort-option-${eff}`}
+                              >
+                                {eff}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
                     </div>
 
                     {selectedDispatchNode && dispatchAgents.length === 0 ? (
