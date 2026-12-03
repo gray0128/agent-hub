@@ -30,6 +30,8 @@ WORKER_DIR = REPO_ROOT / "apps" / "hub-worker"
 AHUB_BIN = REPO_ROOT / "bin" / "ahub"
 FAKEAGENT_BIN = REPO_ROOT / "bin" / "ahub-fakeagent"
 SKILL_SRC = REPO_ROOT / "skills" / "ahub" / "SKILL.md"
+SKILL_REFS_DIR = REPO_ROOT / "skills" / "ahub" / "references"
+TIERED_COORDINATION_SCENARIOS = frozenset({"E-09", "E-10", "E-11", "E-12", "E-13", "E-14", "E-15"})
 
 
 def free_port() -> int:
@@ -284,6 +286,16 @@ class BlindedEnv:
         self.skill_path.parent.mkdir(parents=True, exist_ok=True)
         self.skill_text = SKILL_SRC.read_text(encoding="utf-8")
         self.skill_path.write_text(self.skill_text, encoding="utf-8")
+        self.reference_bytes: dict[str, int] = {}
+        if SKILL_REFS_DIR.is_dir():
+            refs_dst = self.skill_path.parent / "references"
+            refs_dst.mkdir(parents=True, exist_ok=True)
+            for ref_file in sorted(SKILL_REFS_DIR.glob("*.md")):
+                if not ref_file.is_file():
+                    continue
+                ref_text = ref_file.read_text(encoding="utf-8")
+                (refs_dst / ref_file.name).write_text(ref_text, encoding="utf-8")
+                self.reference_bytes[ref_file.name] = len(ref_text.encode("utf-8"))
 
         # Install tracing wrapper for ahub + safe JSON-serialized traps for forbidden curl/sleep
         ahub_shim = self.bin_dir / "ahub"
@@ -485,6 +497,13 @@ def strip_variable_payload(obj: object, is_board: bool) -> object:
     return out
 
 
+def tiered_extra_skill_bytes(sid: str, sandbox: BlindedEnv) -> int:
+    """Return progressive-disclosure reference byte count for coordination/DAG scenarios."""
+    if sid in TIERED_COORDINATION_SCENARIOS:
+        return sandbox.reference_bytes.get("coordination-and-dag.md", 0)
+    return 0
+
+
 def grade_sandbox_traces(
     traces: list[dict],
     raw_violations: list[dict],
@@ -492,6 +511,7 @@ def grade_sandbox_traces(
     scenario: dict,
     allow_zero_call_guard: bool = False,
     is_live: bool = False,
+    extra_skill_bytes: int = 0,
 ) -> tuple[bool, dict]:
     """Deterministic trace & Token Tax grader shared by CLI contract gate, live-cli, and selftest."""
     sid = scenario["id"]
@@ -537,7 +557,7 @@ def grade_sandbox_traces(
             pass
         env_bytes += raw_bytes
 
-    skill_bytes = len(skill_text.encode("utf-8"))
+    skill_bytes = len(skill_text.encode("utf-8")) + max(0, int(extra_skill_bytes))
     token_tax = int((skill_bytes + env_bytes) / 4)
     raw_token_tax = int((skill_bytes + raw_env_bytes) / 4)
     max_wasted = max(int(scenario["max_wasted_calls"]), 2) if is_live else int(scenario["max_wasted_calls"])
@@ -1198,7 +1218,12 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
 
             eval_no_waiting_poll(sandbox, expected_max_calls=5, forbidden_subcommands=())
             skill_bytes_len = len(sandbox.skill_text.encode("utf-8"))
-            assert skill_bytes_len <= 4500, f"SKILL.md exceeds 4500 B budget: {skill_bytes_len}"
+            if "coordination-and-dag.md" in sandbox.reference_bytes:
+                assert skill_bytes_len <= 2500, f"SKILL.md exceeds 2500 B budget: {skill_bytes_len}"
+                ref_bytes_len = sandbox.reference_bytes["coordination-and-dag.md"]
+                assert ref_bytes_len <= 3000, f"coordination-and-dag.md exceeds 3000 B budget: {ref_bytes_len}"
+            else:
+                assert skill_bytes_len <= 4500, f"SKILL.md exceeds 4500 B budget: {skill_bytes_len}"
 
         else:
             raise ValueError(f"Unknown scenario {sid}")
@@ -1208,6 +1233,7 @@ def execute_cli_contract_replay(substrate: LocalSubstrate, scenario: dict) -> tu
             sandbox.violations(),
             sandbox.skill_text,
             scenario,
+            extra_skill_bytes=tiered_extra_skill_bytes(sid, sandbox),
         )
     except Exception as exc:
         return False, {
@@ -1675,6 +1701,7 @@ def execute_live_cli_scenario(
             scenario,
             allow_zero_call_guard=allow_zero,
             is_live=True,
+            extra_skill_bytes=tiered_extra_skill_bytes(sid, sandbox),
         )
     except Exception as exc:
         return False, {
