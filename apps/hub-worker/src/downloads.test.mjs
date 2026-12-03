@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "../test/helpers/ts-loader.mjs";
 
+const worker = (await import("./index.ts")).default;
 const {
   handleBinaryDownload,
   handleBootstrapMd,
   handleClientBootstrapMd,
   handleInstallSh,
   handleSkillMd,
+  handleSkillReference,
   handleVersionJson
 } = await import("./downloads.ts");
 
@@ -48,15 +50,77 @@ test("handleClientBootstrapMd injects HUB_PUBLIC_URL and enforces client isolati
   assert.equal(text.includes("读取 `prompt`"), false);
 });
 
-test("handleSkillMd includes redacted dispatched prompt reporting rule", async () => {
+test("handleSkillMd includes redacted dispatched prompt reporting rule and stays <= 2500 B", async () => {
   const resp = handleSkillMd();
   assert.equal(resp.status, 200);
+  assert.equal(resp.headers.get("Content-Type"), "text/markdown; charset=utf-8");
   const text = await resp.text();
+  assert.ok(Buffer.byteLength(text, "utf8") <= 2500, `SKILL.md exceeded 2500 bytes: ${Buffer.byteLength(text, "utf8")}`);
   assert.equal(text.includes("masked prompt"), true);
   assert.match(text, /mask tokens, passwords, keys, and webhook secrets/i);
   assert.match(text, /(?:at|on) dispatch/);
   assert.match(text, /never call `ahub result` post-run (?:just )?for raw `prompt`/);
   assert.equal(text.includes("fetch `prompt` via `ahub result"), false);
+  assert.equal(text.includes("references/coordination-and-dag.md"), true);
+});
+
+test("handleSkillReference serves coordination-and-dag.md <= 3000 B and rejects traversal/unknown/prototype keys with JSON 404", async () => {
+  const refResp = handleSkillReference("coordination-and-dag.md");
+  assert.equal(refResp.status, 200);
+  assert.equal(refResp.headers.get("Content-Type"), "text/markdown; charset=utf-8");
+  assert.equal(refResp.headers.get("Cache-Control"), "public, max-age=60");
+  const refText = await refResp.text();
+  assert.ok(
+    Buffer.byteLength(refText, "utf8") <= 3000,
+    `coordination-and-dag.md exceeded 3000 bytes: ${Buffer.byteLength(refText, "utf8")}`
+  );
+  assert.equal(refText.includes("ahub board ask"), true);
+  assert.equal(refText.includes("ahub plan"), true);
+  assert.equal(refText.includes("RESULT_SCHEMA_MISMATCH"), true);
+
+  assert.throws(() => handleSkillReference("constructor"), (err) => {
+    return err?.status === 404 && err?.code === "NOT_FOUND";
+  });
+  assert.throws(() => handleSkillReference("../SKILL.md"), (err) => {
+    return err?.status === 404 && err?.code === "NOT_FOUND";
+  });
+
+  const envWithSpaFallback = {
+    ASSETS: {
+      async fetch() {
+        return new Response("<!doctype html><html><body>SPA</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" }
+        });
+      }
+    }
+  };
+  const ctx = { waitUntil() {} };
+
+  const okFetchResp = await worker.fetch(
+    new Request("https://ahub.bobocai.win/skill/references/coordination-and-dag.md"),
+    envWithSpaFallback,
+    ctx
+  );
+  assert.equal(okFetchResp.status, 200);
+  assert.equal(okFetchResp.headers.get("Content-Type"), "text/markdown; charset=utf-8");
+
+  for (const [method, url] of [
+    ["GET", "https://ahub.bobocai.win/skill/references/unknown.md"],
+    ["GET", "https://ahub.bobocai.win/skill/references/..%2fSKILL.md"],
+    ["GET", "https://ahub.bobocai.win/skill/references/%2e%2e%2fSKILL.md"],
+    ["GET", "https://ahub.bobocai.win/skill/references/sub/coordination-and-dag.md"],
+    ["GET", "https://ahub.bobocai.win/skill/references/constructor"],
+    ["GET", "https://ahub.bobocai.win/skill/references/"],
+    ["POST", "https://ahub.bobocai.win/skill/references/coordination-and-dag.md"]
+  ]) {
+    const resp = await worker.fetch(new Request(url, { method }), envWithSpaFallback, ctx);
+    assert.equal(resp.status, 404, `${method} ${url} must return 404, got ${resp.status}`);
+    assert.match(resp.headers.get("Content-Type") ?? "", /^application\/json/);
+    const body = await resp.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error?.code, "NOT_FOUND");
+  }
 });
 
 test("handleInstallSh injects HUB_PUBLIC_URL cleanly", async () => {

@@ -81,16 +81,16 @@ $AHUB_BIN = if ($Cmd) { $Cmd.Source } elseif (Test-Path (Join-Path $env:LOCALAPP
 
 ---
 
-## 步骤 2：零依赖同步最新 `ahub` 配套 `SKILL.md`
+## 步骤 2：零依赖同步最新 `ahub` 配套 `SKILL.md` 与参考文档
 
-直接调用 `ahub skill install` 写入共享技能目录 `~/.agents/skills/ahub/SKILL.md`，并同步至已安装但未建立软链接的独立宿主技能目录：
+直接调用 `ahub skill install` 写入共享技能目录 `~/.agents/skills/ahub/SKILL.md` 与 `references/coordination-and-dag.md`（亦可通过 `/skill/SKILL.md` 与 `/skill/references/coordination-and-dag.md` 获取），并同步至已安装但未建立软链接的独立宿主技能目录：
 
 ```sh
 "$AHUB_BIN" skill install --json
 for host_dir in "$HOME/.grok/skills" "$HOME/.claude/skills" "$HOME/.codebuddy/skills" "$HOME/.cursor/skills" "$HOME/.trae/skills"; do
   if [ -d "$(dirname "$host_dir")" ] && [ ! -L "$host_dir" ]; then
     mkdir -p "$host_dir/ahub"
-    cp "$HOME/.agents/skills/ahub/SKILL.md" "$host_dir/ahub/SKILL.md"
+    cp -R "$HOME/.agents/skills/ahub/." "$host_dir/ahub/"
   fi
 done
 ```

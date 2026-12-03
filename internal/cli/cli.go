@@ -951,17 +951,30 @@ func runSkill(g globalOpts, args []string) int {
 		} else {
 			dir = config.ExpandPath(dir)
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		refs, err := skills.ReferenceFiles()
+		if err != nil {
+			return failErr(g.JSON, err)
+		}
+		refsDir := filepath.Join(dir, "references")
+		if err := os.MkdirAll(refsDir, 0o755); err != nil {
 			return failErr(g.JSON, err)
 		}
 		dest := filepath.Join(dir, "SKILL.md")
 		if err := os.WriteFile(dest, []byte(skills.AhubSkillMD), 0o644); err != nil {
 			return failErr(g.JSON, err)
 		}
+		refPaths := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			refDest := filepath.Join(refsDir, ref.Name)
+			if err := os.WriteFile(refDest, []byte(ref.Content), 0o644); err != nil {
+				return failErr(g.JSON, err)
+			}
+			refPaths = append(refPaths, refDest)
+		}
 		if g.JSON {
-			writeJSON(map[string]interface{}{"ok": true, "path": dest})
+			writeJSON(map[string]interface{}{"ok": true, "path": dest, "references": refPaths})
 		} else {
-			fmt.Printf("Installed skill to %s\n", dest)
+			fmt.Printf("Installed skill to %s (%d reference(s))\n", dest, len(refPaths))
 		}
 		return api.ExitOK
 	default:

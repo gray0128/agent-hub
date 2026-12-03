@@ -45,14 +45,14 @@ fi
 
 ## 步骤 2：同步并读取最新跨机调度 `SKILL.md`
 
-执行 `ahub skill install` 写入 `~/.agents/skills/ahub/SKILL.md`，并同步至已安装但未建立软链接的宿主技能目录（若 `.grok` 存在或当前在 Grok Bot 环境，同步写入 `~/.grok/skills/ahub/SKILL.md`），随后通读 `~/.agents/skills/ahub/SKILL.md`：
+执行 `ahub skill install` 写入 `~/.agents/skills/ahub/SKILL.md` 与 `references/coordination-and-dag.md`（对应控制面公开端点 `/skill/SKILL.md` 与 `/skill/references/coordination-and-dag.md`），并同步至已安装但未建立软链接的宿主技能目录（若 `.grok` 存在或当前在 Grok Bot 环境，同步写入 `~/.grok/skills/ahub/`），随后通读 `~/.agents/skills/ahub/SKILL.md`（涉及 `board`、`plan`、`retry` 或 `--result-schema` 时按需读取 `references/coordination-and-dag.md`）：
 
 ```sh
 "$AHUB_BIN" skill install --json
 for host_dir in "$HOME/.grok/skills" "$HOME/.claude/skills" "$HOME/.codebuddy/skills" "$HOME/.cursor/skills" "$HOME/.trae/skills"; do
   if [ -d "$(dirname "$host_dir")" ] && [ ! -L "$host_dir" ]; then
     mkdir -p "$host_dir/ahub"
-    cp "$HOME/.agents/skills/ahub/SKILL.md" "$host_dir/ahub/SKILL.md"
+    cp -R "$HOME/.agents/skills/ahub/." "$host_dir/ahub/"
   fi
 done
 ```

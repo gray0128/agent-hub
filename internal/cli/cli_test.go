@@ -18,6 +18,7 @@ import (
 	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
 	"github.com/gray0128/agent-hub/internal/daemon"
+	"github.com/gray0128/agent-hub/skills"
 )
 
 func TestExtractGlobalFlagsAndFlexibleParse(t *testing.T) {
@@ -950,5 +951,53 @@ func TestJSONSubcommandsEmitSingleValidErrorJSONOnFlagParseFailure(t *testing.T)
 				t.Fatalf("unexpected ErrorEnvelope: %+v", env)
 			}
 		})
+	}
+}
+
+func TestSkillInstallWritesCoreAndReferenceFiles(t *testing.T) {
+	targetDir := filepath.Join(t.TempDir(), "ahub-skill")
+	code, out := captureExecute(t, []string{"--json", "skill", "install", "--dir", targetDir}, "")
+	if code != api.ExitOK {
+		t.Fatalf("skill install failed: exit=%d out=%s", code, out)
+	}
+
+	var resp struct {
+		OK         bool     `json:"ok"`
+		Path       string   `json:"path"`
+		References []string `json:"references"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("invalid skill install JSON: %v (out=%s)", err, out)
+	}
+	wantSkillPath := filepath.Join(targetDir, "SKILL.md")
+	wantRefPath := filepath.Join(targetDir, "references", "coordination-and-dag.md")
+	if !resp.OK || resp.Path != wantSkillPath {
+		t.Fatalf("unexpected skill install response: %+v", resp)
+	}
+	if len(resp.References) != 1 || resp.References[0] != wantRefPath {
+		t.Fatalf("unexpected references list: %+v (want [%s])", resp.References, wantRefPath)
+	}
+
+	gotSkill, err := os.ReadFile(wantSkillPath)
+	if err != nil {
+		t.Fatalf("read installed SKILL.md: %v", err)
+	}
+	if string(gotSkill) != skills.AhubSkillMD {
+		t.Fatalf("installed SKILL.md mismatch")
+	}
+
+	refs, err := skills.ReferenceFiles()
+	if err != nil {
+		t.Fatalf("skills.ReferenceFiles: %v", err)
+	}
+	if len(refs) != 1 || refs[0].Name != "coordination-and-dag.md" {
+		t.Fatalf("unexpected embedded references: %+v", refs)
+	}
+	gotRef, err := os.ReadFile(wantRefPath)
+	if err != nil {
+		t.Fatalf("read installed coordination-and-dag.md: %v", err)
+	}
+	if string(gotRef) != refs[0].Content {
+		t.Fatalf("installed coordination-and-dag.md mismatch")
 	}
 }

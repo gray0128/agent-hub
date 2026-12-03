@@ -150,7 +150,7 @@ export function OnboardingDialog({
   const clientBootstrapPrompt = buildClientBootstrapEnvPrompt(hubOrigin);
   const grokRoutinePrompt = buildGrokRoutinePrompt(hubOrigin);
   const installCmd = `curl -fsSL ${hubOrigin}/dl/install.sh | AHUB_URL=${hubOrigin} sh && ~/.local/bin/ahub skill install && printf '%s' '${effectiveNodeToken}' | ~/.local/bin/ahub node init --id ${safeNodeName} --url ${hubOrigin} --token-stdin && ~/.local/bin/ahub node service install --activate`;
-  const skillCmd = `mkdir -p ~/.agents/skills/ahub && curl -fsSL ${hubOrigin}/skill/SKILL.md -o ~/.agents/skills/ahub/SKILL.md`;
+  const skillCmd = `mkdir -p ~/.agents/skills/ahub/references && curl -fsSL ${hubOrigin}/skill/SKILL.md -o ~/.agents/skills/ahub/SKILL.md && curl -fsSL ${hubOrigin}/skill/references/coordination-and-dag.md -o ~/.agents/skills/ahub/references/coordination-and-dag.md`;
 
   async function handleIssueNodeKey() {
     if (!hasSession || !canIssueKeys) {

@@ -707,17 +707,46 @@ func TestWaitWaitingTimeoutAndRunsFiltersAndSkillBudget(t *testing.T) {
 		t.Fatalf("sanitizeRunRecord did not clear empty pointers: %+v", san)
 	}
 
-	// 5. Embedded SKILL.md byte budget & Slice 2/3 coverage guard
-	if len(skills.AhubSkillMD) > 4500 {
-		t.Fatalf("skills/ahub/SKILL.md exceeds 4500 bytes: got %d", len(skills.AhubSkillMD))
+	// 5. Embedded SKILL.md & progressive-disclosure reference byte budgets + token coverage guard
+	if len(skills.AhubSkillMD) > 2500 {
+		t.Fatalf("skills/ahub/SKILL.md exceeds 2500 bytes: got %d", len(skills.AhubSkillMD))
 	}
 	for _, required := range []string{
-		"ahub plan", "ahub retry", "--after", "--in", "--topic", "--as",
-		"DEPENDENCY_CYCLE_DETECTED", "INVALID_STATE_TRANSITION", "ahub board ask", "ahub native-emit",
-		"--label", "--result-schema", "--data", "AHUB_RESULT_FILE", "RESULT_SCHEMA_MISMATCH",
+		"ahub nodes --online --json", "ahub run", "--thread", "--notify grok",
+		"ahub wait", "ahub result", "ahub resolve", "ahub cancel",
+		"ahub runs", "ahub threads", "ahub activity", "ahub native-emit",
+		"AHUB_DEPTH >= 1", "references/coordination-and-dag.md",
 	} {
 		if !strings.Contains(skills.AhubSkillMD, required) {
 			t.Fatalf("skills/ahub/SKILL.md missing required token %q", required)
+		}
+	}
+
+	refs, err := skills.ReferenceFiles()
+	if err != nil {
+		t.Fatalf("skills.ReferenceFiles failed: %v", err)
+	}
+	var coordRef string
+	for _, ref := range refs {
+		if ref.Name == "coordination-and-dag.md" {
+			coordRef = ref.Content
+			break
+		}
+	}
+	if coordRef == "" {
+		t.Fatalf("skills/ahub/references/coordination-and-dag.md missing from embedded references: %+v", refs)
+	}
+	if len(coordRef) > 3000 {
+		t.Fatalf("skills/ahub/references/coordination-and-dag.md exceeds 3000 bytes: got %d", len(coordRef))
+	}
+	for _, required := range []string{
+		"ahub board post", "ahub board read", "ahub board ask", "ahub board wait", "error.next[]",
+		"ahub plan", "ahub retry", "--after", "--in", "--topic", "--as",
+		"DEPENDENCY_CYCLE_DETECTED", "INVALID_STATE_TRANSITION",
+		"--label", "--result-schema", "--data", "AHUB_RESULT_FILE", "RESULT_SCHEMA_MISMATCH",
+	} {
+		if !strings.Contains(coordRef, required) {
+			t.Fatalf("skills/ahub/references/coordination-and-dag.md missing required token %q", required)
 		}
 	}
 }

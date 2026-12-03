@@ -1,3 +1,4 @@
+import coordinationAndDagMd from "../../../skills/ahub/references/coordination-and-dag.md";
 import skillMd from "../../../skills/ahub/SKILL.md";
 import bootstrapMdTemplate from "./bootstrap.md";
 import clientBootstrapMdTemplate from "./client-bootstrap.md";
@@ -6,6 +7,7 @@ import { type Env, HubError } from "./types";
 import { nowIso } from "./ulid";
 
 const DEFAULT_RELEASE_BASE = "https://github.com/gray0128/agent-hub/releases/latest/download";
+const SKILL_REFERENCES = new Map<string, string>([["coordination-and-dag.md", coordinationAndDagMd]]);
 
 function resolveHubUrl(request: Request, env: Env): string {
   const origin = new URL(request.url).origin;
@@ -26,6 +28,20 @@ function renderBootstrapMarkdown(request: Request, env: Env, template: string): 
 
 export function handleSkillMd(): Response {
   return new Response(skillMd, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "public, max-age=60"
+    }
+  });
+}
+
+export function handleSkillReference(name: string): Response {
+  const content = SKILL_REFERENCES.get(name);
+  if (content === undefined) {
+    throw new HubError(404, "NOT_FOUND", `Unknown skill reference '${name}'.`);
+  }
+  return new Response(content, {
     status: 200,
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",

@@ -31,6 +31,7 @@ import {
   handleClientBootstrapMd,
   handleInstallSh,
   handleSkillMd,
+  handleSkillReference,
   handleVersionJson
 } from "./downloads";
 import { NodeHub } from "./node-hub";
@@ -104,6 +105,20 @@ export default {
       // Public bootstrap & skill distribution endpoints
       if (request.method === "GET" && pathname === "/skill/SKILL.md") {
         return handleSkillMd();
+      }
+      if (pathname.startsWith("/skill/references/")) {
+        const rawRefName = pathname.slice("/skill/references/".length);
+        const decodedRefName = rawRefName ? decodePathSegment(rawRefName) : "";
+        if (
+          request.method !== "GET" ||
+          !decodedRefName ||
+          rawRefName.includes("/") ||
+          decodedRefName.includes("/") ||
+          decodedRefName.includes("..")
+        ) {
+          throw new HubError(404, "NOT_FOUND", `Skill reference route ${request.method} ${pathname} not found.`);
+        }
+        return handleSkillReference(decodedRefName);
       }
       if (request.method === "GET" && pathname === "/dl/bootstrap.md") {
         return handleBootstrapMd(request, env);
