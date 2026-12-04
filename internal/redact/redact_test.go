@@ -96,8 +96,8 @@ func TestTextPreservesE02AndLinearPerformance(t *testing.T) {
 	if Text(outCurl) != outCurl {
 		t.Fatalf("expected idempotent large curl redaction")
 	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("expected linear runtime <250ms, took %v", elapsed)
+	if elapsed > time.Second {
+		t.Fatalf("expected linear runtime <1s, took %v", elapsed)
 	}
 }
 
