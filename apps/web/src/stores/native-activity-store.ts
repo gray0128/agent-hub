@@ -5,6 +5,7 @@ import type {
   DeliverySourceKind,
   NativeEventView,
   NotificationDeliveryRecord,
+  NotifyChannelRecord,
   PushConfigRecord,
   WebPushSubscriptionRecord
 } from "@/types";
@@ -109,6 +110,7 @@ export interface NativeActivityState {
   deliveriesBySourceKey: Record<string, NotificationDeliveryRecord[]>;
   pushConfig: PushConfigRecord | null;
   subscriptions: WebPushSubscriptionRecord[];
+  notifyChannels: NotifyChannelRecord[];
   localEndpointShaPrefix: string | null;
   inPageFallbackEnabled: boolean;
   hydrateNativeEvents: (events: NativeEventView[], openCount?: number) => void;
@@ -118,6 +120,7 @@ export interface NativeActivityState {
   upsertDelivery: (delivery: NotificationDeliveryRecord) => void;
   setPushConfig: (config: PushConfigRecord | null) => void;
   setSubscriptions: (subscriptions: WebPushSubscriptionRecord[]) => void;
+  setNotifyChannels: (channels: NotifyChannelRecord[]) => void;
   setLocalEndpointShaPrefix: (prefix: string | null) => void;
   setInPageFallbackEnabled: (enabled: boolean) => void;
   selectSession: (sessionKey: string | null) => void;
@@ -141,6 +144,7 @@ export const useNativeActivityStore = create<NativeActivityState>((set) => ({
   deliveriesBySourceKey: {},
   pushConfig: null,
   subscriptions: [],
+  notifyChannels: [],
   localEndpointShaPrefix: null,
   inPageFallbackEnabled: readInPageFallbackPref(),
 
@@ -281,6 +285,7 @@ export const useNativeActivityStore = create<NativeActivityState>((set) => ({
 
   setPushConfig: (pushConfig) => set({ pushConfig }),
   setSubscriptions: (subscriptions) => set({ subscriptions }),
+  setNotifyChannels: (notifyChannels) => set({ notifyChannels }),
   setLocalEndpointShaPrefix: (localEndpointShaPrefix) => set({ localEndpointShaPrefix }),
   setInPageFallbackEnabled: (inPageFallbackEnabled) => {
     writeInPageFallbackPref(inPageFallbackEnabled);
@@ -300,6 +305,7 @@ export const useNativeActivityStore = create<NativeActivityState>((set) => ({
       selectedEventId: null,
       deliveriesBySourceKey: {},
       pushConfig: null,
-      subscriptions: []
+      subscriptions: [],
+      notifyChannels: []
     })
 }));

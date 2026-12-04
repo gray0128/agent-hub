@@ -214,7 +214,7 @@ export interface CreateRunPayload {
   actor_profile?: string;
   labels?: Record<string, string>;
   result_schema?: Record<string, unknown>;
-  notify?: { target: NotifyTarget; events?: NotifyEvent[] };
+  notify?: { target: NotifyTarget; channel_id?: string; events?: NotifyEvent[] };
 }
 
 export interface PlanNodeSpec {
@@ -234,7 +234,7 @@ export interface PlanNodeSpec {
   priority_order?: number;
   labels?: Record<string, string>;
   result_schema?: Record<string, unknown>;
-  notify?: { target?: NotifyTarget; events?: NotifyEvent[] };
+  notify?: { target?: NotifyTarget; channel_id?: string; events?: NotifyEvent[] };
 }
 
 export interface CreatePlanPayload {

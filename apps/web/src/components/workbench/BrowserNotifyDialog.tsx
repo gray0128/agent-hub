@@ -101,6 +101,7 @@ export function BrowserNotifyDialog() {
       ]);
       if (channelsRes.status === "fulfilled") {
         setChannels(channelsRes.value.channels);
+        useNativeActivityStore.getState().setNotifyChannels(channelsRes.value.channels);
       }
       if (appsRes.status === "fulfilled") {
         setDiscordApps(appsRes.value.apps);
@@ -639,7 +640,10 @@ export function BrowserNotifyDialog() {
                 channels={channels}
                 discordApps={discordApps}
                 loading={channelsLoading}
-                onChannelsChange={setChannels}
+                onChannelsChange={(nextChannels) => {
+                  setChannels(nextChannels);
+                  useNativeActivityStore.getState().setNotifyChannels(nextChannels);
+                }}
                 onRefresh={() => {
                   void refreshChannels();
                 }}

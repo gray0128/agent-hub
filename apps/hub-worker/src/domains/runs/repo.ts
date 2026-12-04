@@ -55,6 +55,7 @@ import {
 } from "../../types";
 import { postSystemRunHandoffToBoard, type SystemRunHandoffResult } from "../board/repo";
 import {
+  assertExplicitNotifyChannelAllowed,
   enqueueDiscordCardSync,
   enqueueRunNotificationIfNeeded,
   getDeliveriesSummaryMap
@@ -605,6 +606,7 @@ export async function createRun(
       "Client key is not permitted to disable sandbox (--no-sandbox)."
     );
   }
+  await assertExplicitNotifyChannelAllowed(db, principal, input.notify);
 
   if (headerIdempotencyKey !== undefined) {
     const hdrLen = codePointLength(headerIdempotencyKey);

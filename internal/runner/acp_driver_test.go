@@ -116,6 +116,45 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				os.Exit(0)
 			}
+			if mode == "codebuddy" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"protocolVersion": 1,
+						"agentCapabilities": map[string]interface{}{
+							"loadSession": true,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "agy" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]interface{}{"name": "Antigravity ACP Server", "version": "1.5.24"},
+						"agentCapabilities": map[string]interface{}{
+							"loadSession":         true,
+							"sessionCapabilities": map[string]interface{}{"close": map[string]interface{}{}},
+						},
+					},
+				})
+				continue
+			}
+			if mode == "auth_required" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]interface{}{"name": "AuthRequiredACP", "version": "1.0.0"},
+					},
+				})
+				continue
+			}
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -140,6 +179,88 @@ func TestACPHelperProcess(t *testing.T) {
 
 		case "session/new":
 			activeSessionID = "ses_new_001"
+			if mode == "auth_required" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error":   map[string]interface{}{"code": -32000, "message": "Authentication required"},
+				})
+				continue
+			}
+			if mode == "codebuddy" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"sessionId": activeSessionID,
+						"models": map[string]interface{}{
+							"currentModelId": "deepseek-v4.1-flash",
+							"availableModels": []map[string]interface{}{
+								{"modelId": "deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash", "_meta": map[string]interface{}{"supportsReasoning": true}},
+								{"modelId": "glm-5.4", "name": "GLM-5.4", "_meta": map[string]interface{}{"supportsReasoning": true}},
+								{"modelId": "no-reason", "name": "No Reason", "_meta": map[string]interface{}{"supportsReasoning": false}},
+							},
+						},
+						"configOptions": []map[string]interface{}{
+							{"id": "mode", "name": "Permission Mode", "category": "mode", "type": "select", "currentValue": "fullAccess", "options": []map[string]interface{}{
+								{"value": "default", "name": "Always Ask"},
+								{"value": "fullAccess", "name": "Full Access"},
+							}},
+							{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "deepseek-v4.1-flash", "options": []map[string]interface{}{
+								{"value": "deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash"},
+								{"value": "glm-5.4", "name": "GLM-5.4"},
+								{"value": "no-reason", "name": "No Reason"},
+							}},
+							{"id": "thought_level", "name": "Thought", "category": "thought_level", "type": "select", "currentValue": "enabled", "options": []map[string]interface{}{
+								{"value": "low", "name": "Low"},
+								{"value": "high", "name": "High"},
+								{"value": "max", "name": "Max"},
+								{"value": "enabled", "name": "On"},
+							}},
+							{"id": "sandbox", "name": "Sandbox", "category": "sandbox", "type": "select", "currentValue": "false", "options": []map[string]interface{}{
+								{"value": "true", "name": "Sandbox"},
+								{"value": "false", "name": "Local"},
+							}},
+							{"id": "multitask", "name": "Multitask", "category": "_codebuddy.ai/multitask", "type": "boolean", "currentValue": false},
+						},
+					},
+				})
+				continue
+			}
+			if mode == "agy" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"sessionId": activeSessionID,
+						"models": map[string]interface{}{
+							"currentModelId": "gemini-4-neon-high",
+							"availableModels": []map[string]interface{}{
+								{"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+								{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+								{"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+								{"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
+								{"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+								{"modelId": "gemini-pro-orchestrator", "name": "Orchestrator"},
+							},
+						},
+						"configOptions": []map[string]interface{}{
+							{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": []map[string]interface{}{
+								{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+								{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+								{"value": "gemini-pro-orchestrator", "name": "Orchestrator"},
+							}},
+							{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "type": "select", "currentValue": "high", "options": []map[string]interface{}{
+								{"value": "low", "name": "Low"},
+								{"value": "medium", "name": "Medium"},
+								{"value": "high", "name": "High"},
+								{"value": "xhigh", "name": "Extra"},
+							}},
+						},
+					},
+				})
+				continue
+			}
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -172,6 +293,14 @@ func TestACPHelperProcess(t *testing.T) {
 			})
 
 		case "session/set_config_option":
+			writeLine(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]interface{}{},
+			})
+
+		case "session/close":
+			logEvent(map[string]interface{}{"event": "session_close_received"})
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -712,4 +841,96 @@ func TestACPDriverLiveProbeFromEnv(t *testing.T) {
 	}
 	t.Logf("live ACP probe succeeded: protocolVersion=%d agentInfo=%s/%s loadSession=%v cap=%+v",
 		info.ProtocolVersion, info.AgentName, info.AgentVersion, info.LoadSession, cap)
+}
+
+func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wrapper test skipped on windows")
+	}
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	// 1. CodeBuddy ACP: bool multitask currentValue, session/new catalog + efforts, and sandbox/thought/mode set_config_option
+	cbLog := filepath.Join(tmpDir, "cb.log")
+	cbWrapper := writeACPMockWrapper(t, tmpDir, "codebuddy", cbLog, "")
+	cbDrv := NewACPDriver("codebuddy")
+	cbCap, _, err := cbDrv.ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  cbWrapper,
+	})
+	if err != nil {
+		t.Fatalf("codebuddy ACP probe failed: %v", err)
+	}
+	if !cbCap.Available || cbCap.DefaultModel != "deepseek-v4.1-flash" || len(cbCap.Models) != 3 {
+		t.Fatalf("unexpected codebuddy ACP cap: %+v", cbCap)
+	}
+	if len(cbCap.Models[0].Efforts) != 3 || cbCap.Models[2].ID != "no-reason" || len(cbCap.Models[2].Efforts) != 0 {
+		t.Fatalf("unexpected codebuddy per-model efforts: %+v", cbCap.Models)
+	}
+
+	cbRes := cbDrv.Execute(context.Background(), RunSpec{
+		Run: api.RunRecord{
+			ID:         "run_cb_acp",
+			Agent:      "codebuddy",
+			Workdir:    tmpDir,
+			Model:      "glm-5.4",
+			Effort:     "max",
+			Sandbox:    true,
+			Prompt:     "Verify codebuddy ACP options",
+			TimeoutSec: 15,
+		},
+		AgentName:   "codebuddy",
+		AgentConfig: config.AgentConfig{Enabled: true, Protocol: config.AgentProtocolACP, Command: cbWrapper},
+		Workdir:     tmpDir,
+	}, nil)
+	if cbRes.Status != "done" || cbRes.ResolvedModel != "glm-5.4" || cbRes.ResolvedEffort != "max" {
+		t.Fatalf("unexpected codebuddy ACP exec result: %+v", cbRes)
+	}
+	cbLogText, _ := os.ReadFile(cbLog)
+	for _, wantSub := range []string{
+		`"configId":"model","sessionId":"ses_new_001","value":"glm-5.4"`,
+		`"configId":"thought_level","sessionId":"ses_new_001","value":"max"`,
+		`"configId":"sandbox","sessionId":"ses_new_001","value":"true"`,
+		`"configId":"mode","sessionId":"ses_new_001","value":"default"`,
+	} {
+		if !strings.Contains(string(cbLogText), wantSub) {
+			t.Fatalf("expected codebuddy log to contain %s, log=%s", wantSub, string(cbLogText))
+		}
+	}
+
+	// 2. Agy ACP: expanded stem-effort derivation, session/close during probe, compound default split on execute
+	agyLog := filepath.Join(tmpDir, "agy.log")
+	agyWrapper := writeACPMockWrapper(t, tmpDir, "agy", agyLog, "")
+	agyDrv := NewACPDriver("agy")
+	agyCap, _, err := agyDrv.ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:      true,
+		Protocol:     config.AgentProtocolACP,
+		Command:      agyWrapper,
+		DefaultModel: "gemini-4-neon-high",
+	})
+	if err != nil {
+		t.Fatalf("agy ACP probe failed: %v", err)
+	}
+	if !agyCap.Available || agyCap.DefaultModel != "gemini-4-neon" || agyCap.DefaultEffort != "high" || len(agyCap.Models) != 3 {
+		t.Fatalf("unexpected agy ACP cap: %+v", agyCap)
+	}
+	if len(agyCap.Models[0].Efforts) != 3 || len(agyCap.Models[1].Efforts) != 2 || len(agyCap.Models[2].Efforts) != 0 {
+		t.Fatalf("expected per-model efforts [neon=3, carbon=2, orchestrator=0], got %+v", agyCap.Models)
+	}
+	agyLogText, _ := os.ReadFile(agyLog)
+	if !strings.Contains(string(agyLogText), `"event":"session_close_received"`) {
+		t.Fatalf("expected session/close invoked during agy probe, log=%s", string(agyLogText))
+	}
+
+	// 3. Unauthenticated ACP server (-32000 on session/new) surfaces Available=false fallback
+	authWrapper := writeACPMockWrapper(t, tmpDir, "auth_required", "", "")
+	authCap, _, err := NewACPDriver("qwen").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  authWrapper,
+	})
+	if err == nil || authCap.Available || authCap.CatalogStatus != "fallback" {
+		t.Fatalf("expected -32000 auth error to mark probe unavailable/fallback, got cap=%+v err=%v", authCap, err)
+	}
 }

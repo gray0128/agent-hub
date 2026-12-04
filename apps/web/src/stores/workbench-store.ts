@@ -86,6 +86,7 @@ export interface ComposerDraft {
   effort: EffortLevel;
   sandbox: boolean;
   notifyTarget: NotifyTarget;
+  notifyChannelId?: string;
   boardTopicId: string | null;
   prompt: string;
 }
@@ -280,6 +281,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set) => ({
     effort: "",
     sandbox: true,
     notifyTarget: "none",
+    notifyChannelId: "",
     boardTopicId: null,
     prompt: ""
   },

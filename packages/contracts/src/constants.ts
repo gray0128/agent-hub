@@ -80,7 +80,7 @@ export const RUN_EVENT_KINDS = [
   "system"
 ] as const;
 
-export const NOTIFY_TARGETS = ["none", "grok", "webhook"] as const;
+export const NOTIFY_TARGETS = ["none", "mute", "channel", "grok", "webhook"] as const;
 export const RUN_NOTIFY_EVENTS = ["done", "failed", "cancelled", "needs_approval"] as const;
 export const NOTIFY_STATUSES = ["none", "queued", "sent", "failed"] as const;
 export const NATIVE_EVENT_KINDS = ["interaction_needed", "turn_summary", "progress"] as const;

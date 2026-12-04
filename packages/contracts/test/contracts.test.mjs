@@ -72,6 +72,7 @@ test("contracts runtime regexes, caps, and attention derivation honor boundary i
 test("contracts agent constants and capability resolution resolve aliases and efforts deterministically", () => {
   assert.ok(contracts.KNOWN_BUILTIN_AGENTS.includes("codebuddy"));
   assert.ok(contracts.KNOWN_NATIVE_EVENT_AGENTS.includes("codebuddy"));
+  assert.deepEqual(contracts.NOTIFY_TARGETS, ["none", "mute", "channel", "grok", "webhook"]);
 
   const node = {
     status: "online",

@@ -301,12 +301,24 @@ func DetectProjectRoots() []string {
 	return roots
 }
 
+// DefaultACPArgsForAgent returns the standard ACP stdio subcommand/flag for built-in ACP-capable agents.
+func DefaultACPArgsForAgent(name string) []string {
+	switch strings.TrimSpace(name) {
+	case "codebuddy":
+		return []string{"--acp"}
+	case "agy", "omp", "opencode":
+		return []string{"acp"}
+	default:
+		return nil
+	}
+}
+
 func DetectAgents(existing map[string]AgentConfig, lookPath func(string) (string, error)) map[string]AgentConfig {
-	out := make(map[string]AgentConfig, len(existing)+6)
+	out := make(map[string]AgentConfig, len(existing)+7)
 	for k, v := range existing {
 		out[k] = v
 	}
-	known := []string{"agy", "pi", "omp", "codex", "claude", "codebuddy"}
+	known := []string{"agy", "pi", "omp", "codex", "claude", "codebuddy", "opencode"}
 	for _, name := range known {
 		prev := out[name]
 		cmd := strings.TrimSpace(prev.Command)
@@ -321,6 +333,14 @@ func DetectAgents(existing map[string]AgentConfig, lookPath func(string) (string
 		}
 		prev.Command = cmd
 		prev.Enabled = prev.Enabled || found
+		if strings.TrimSpace(prev.Protocol) == "" {
+			if acpArgs := DefaultACPArgsForAgent(name); len(acpArgs) > 0 {
+				prev.Protocol = AgentProtocolACP
+				if len(prev.Args) == 0 {
+					prev.Args = acpArgs
+				}
+			}
+		}
 		if name == "agy" && strings.TrimSpace(prev.DefaultModel) == "" {
 			prev.DefaultModel = DefaultAgyModel
 		}

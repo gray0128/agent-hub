@@ -28,6 +28,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -66,26 +67,44 @@ import {
   toggleWorkbenchLabelFilter
 } from "@/lib/workbench-actions";
 import { useFleetStore } from "@/stores/fleet-store";
+import { useNativeActivityStore } from "@/stores/native-activity-store";
 import { useTaskStore } from "@/stores/task-store";
 import {
   type ComposerDraft,
   hasAuthenticatedSession,
   useWorkbenchStore
 } from "@/stores/workbench-store";
-import type { RunRecord, ThreadRecord } from "@/types";
+import type { NotifyChannelRecord, RunRecord, ThreadRecord } from "@/types";
 import { CopyButton } from "./CopyButton";
 import { MarkdownContent } from "./MarkdownContent";
 import { RunStatusBadge } from "./StatusBadge";
 
 const DEFAULT_OPTION_VALUE = "__default__";
-const CUSTOM_OPTION_VALUE = "__custom__";
+const CHANNEL_VALUE_PREFIX = "channel:";
+const MANAGE_CHANNELS_VALUE = "__manage_channels__";
 const LONG_OUTPUT_CHARS = 4000;
 const LONG_OUTPUT_LINES = 60;
-const NOTIFY_LABELS: Record<ComposerDraft["notifyTarget"], string> = {
-  none: "不通知",
-  webhook: "Bot Webhook",
-  grok: "Grok"
-};
+
+function formatComposerNotifyLabel(
+  notifyTarget: ComposerDraft["notifyTarget"],
+  notifyChannelId: string | undefined,
+  notifyChannels: readonly NotifyChannelRecord[],
+  authScope: string | null
+): string {
+  if (notifyTarget === "mute") return "不通知";
+  if (notifyTarget === "channel" && notifyChannelId) {
+    const ch = notifyChannels.find((c) => c.id === notifyChannelId && c.enabled);
+    if (ch) {
+      return `${ch.kind === "bark" ? "Bark" : "Discord"} · ${ch.name}`;
+    }
+    return "按路由规则";
+  }
+  if (authScope === "client") {
+    if (notifyTarget === "webhook") return "当前 Key Webhook";
+    if (notifyTarget === "grok") return "Grok Webhook";
+  }
+  return "按路由规则";
+}
 const RESULT_TEXT_ENCODER = new TextEncoder();
 
 function formatStructuredResult(value: unknown): {
@@ -209,16 +228,26 @@ const ConversationComposer = memo(function ConversationComposer({
   hasThreadRuns: boolean;
 }) {
   const nodes = useFleetStore((s) => s.nodes);
-  const { composer, composerNotice, submitting, onPatchComposer, setComposerNotice } =
-    useWorkbenchStore(
-      useShallow((s) => ({
-        composer: s.composer,
-        composerNotice: s.composerNotice,
-        submitting: s.submittingRun,
-        onPatchComposer: s.patchComposer,
-        setComposerNotice: s.setComposerNotice
-      }))
-    );
+  const notifyChannels = useNativeActivityStore((s) => s.notifyChannels);
+  const {
+    authScope,
+    composer,
+    composerNotice,
+    submitting,
+    onPatchComposer,
+    setComposerNotice,
+    openBrowserNotify
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      authScope: s.authScope,
+      composer: s.composer,
+      composerNotice: s.composerNotice,
+      submitting: s.submittingRun,
+      onPatchComposer: s.patchComposer,
+      setComposerNotice: s.setComposerNotice,
+      openBrowserNotify: s.openBrowserNotify
+    }))
+  );
 
   const { setNodeRef: setDropRef, isOver } = useDroppable({
     id: "composer-workdir-dropzone"
@@ -267,6 +296,27 @@ const ConversationComposer = memo(function ConversationComposer({
   const hasAvailableAgents = availableAgents.length > 0;
   const canSubmit = !submitting && Boolean(composer.prompt.trim()) && (isReplyMode || Boolean(composer.agent));
 
+  const enabledNotifyChannels = useMemo(
+    () => notifyChannels.filter((c) => c.enabled),
+    [notifyChannels]
+  );
+
+  useEffect(() => {
+    if (authScope === "admin" && (composer.notifyTarget === "webhook" || composer.notifyTarget === "grok")) {
+      onPatchComposer({ notifyTarget: "none", notifyChannelId: "" });
+      return;
+    }
+    if (composer.notifyTarget === "channel") {
+      const invalidForScope = authScope === "client";
+      const missingChannel =
+        notifyChannels.length > 0 &&
+        !enabledNotifyChannels.some((c) => c.id === composer.notifyChannelId);
+      if (invalidForScope || missingChannel) {
+        onPatchComposer({ notifyTarget: "none", notifyChannelId: "" });
+      }
+    }
+  }, [authScope, composer.notifyChannelId, composer.notifyTarget, enabledNotifyChannels, notifyChannels.length, onPatchComposer]);
+
   useEffect(() => {
     if (!catalog.allowManual && customModelMode) {
       setCustomModelMode(false);
@@ -310,6 +360,71 @@ const ConversationComposer = memo(function ConversationComposer({
     : composer.effort && effortState.efforts.includes(composer.effort)
       ? composer.effort
       : DEFAULT_OPTION_VALUE;
+
+  const workdirOptions = useMemo<SearchableSelectOption[]>(() => {
+    const list: SearchableSelectOption[] = workspaces.map((ws) => ({
+      value: ws.path,
+      label: ws.key,
+      description: ws.path,
+      keywords: `${ws.key} ${ws.path}`,
+      testId: `composer-workdir-option-${ws.key}`
+    }));
+    if (composer.workdir && !workspaces.some((w) => w.path === composer.workdir)) {
+      list.push({
+        value: composer.workdir,
+        label: composer.workdir,
+        keywords: composer.workdir
+      });
+    }
+    return list;
+  }, [composer.workdir, workspaces]);
+
+  const modelOptions = useMemo<SearchableSelectOption[]>(() => {
+    const list: SearchableSelectOption[] = [
+      {
+        value: DEFAULT_OPTION_VALUE,
+        label: displayDefaultModel ? `跟随默认 (${displayDefaultModel})` : "跟随节点默认",
+        keywords: `默认 default ${displayDefaultModel}`,
+        testId: "composer-model-option-default"
+      }
+    ];
+    for (const m of catalog.models) {
+      list.push({
+        value: m.id,
+        label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id,
+        keywords: `${m.label} ${m.id}`,
+        testId: `composer-model-option-${m.id}`
+      });
+    }
+    if (composer.model !== "" && !modelInCatalog) {
+      list.push({
+        value: composer.model,
+        label: composer.model,
+        keywords: composer.model
+      });
+    }
+    return list;
+  }, [catalog.models, composer.model, displayDefaultModel, modelInCatalog]);
+
+  const notifySelectValue =
+    composer.notifyTarget === "channel" &&
+    composer.notifyChannelId &&
+    authScope !== "client" &&
+    enabledNotifyChannels.some((c) => c.id === composer.notifyChannelId)
+      ? `${CHANNEL_VALUE_PREFIX}${composer.notifyChannelId}`
+      : composer.notifyTarget === "mute"
+        ? "mute"
+        : authScope === "client" &&
+            (composer.notifyTarget === "webhook" || composer.notifyTarget === "grok")
+          ? composer.notifyTarget
+          : "none";
+
+  const notifySummaryLabel = formatComposerNotifyLabel(
+    composer.notifyTarget,
+    composer.notifyChannelId,
+    enabledNotifyChannels,
+    authScope
+  );
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key !== "Enter" || e.shiftKey) return;
@@ -545,24 +660,16 @@ const ConversationComposer = memo(function ConversationComposer({
                 <label htmlFor="composer-workdir" className="mb-1 block text-[10px] text-muted-foreground">
                   工作目录
                 </label>
-                <Select
-                  value={composer.workdir || undefined}
+                <SearchableSelect
+                  id="composer-workdir"
+                  ariaLabel="工作目录"
+                  value={composer.workdir}
                   onValueChange={(v) => onPatchComposer({ mode: "new", workdir: v })}
-                >
-                  <SelectTrigger id="composer-workdir" aria-label="工作目录">
-                    <SelectValue placeholder={composer.workdir || "工作目录"} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {workspaces.map((ws) => (
-                      <SelectItem key={ws.path} value={ws.path}>
-                        {ws.key}
-                      </SelectItem>
-                    ))}
-                    {composer.workdir && !workspaces.some((w) => w.path === composer.workdir) ? (
-                      <SelectItem value={composer.workdir}>{composer.workdir}</SelectItem>
-                    ) : null}
-                  </SelectContent>
-                </Select>
+                  options={workdirOptions}
+                  placeholder={composer.workdir || "工作目录"}
+                  searchPlaceholder="搜索工作目录或路径..."
+                  emptyText="无匹配工作目录"
+                />
               </div>
             </div>
           </div>
@@ -573,7 +680,7 @@ const ConversationComposer = memo(function ConversationComposer({
           <span className="truncate font-mono text-[11px] text-muted-foreground">
             {composer.agent || "无可用 Agent"} · {composer.model || displayDefaultModel || "default"} ·{" "}
             {composer.effort || effortState.defaultEffort || (effortState.supportsEffort ? "auto" : "无档位")} ·{" "}
-            {NOTIFY_LABELS[composer.notifyTarget]}
+            {notifySummaryLabel}
           </span>
           <button
             type="button"
@@ -678,15 +785,11 @@ const ConversationComposer = memo(function ConversationComposer({
                 </Button>
               </div>
             ) : (
-              <Select
+              <SearchableSelect
+                id="composer-model"
+                ariaLabel="模型"
                 value={modelSelectValue}
                 onValueChange={(v) => {
-                  if (v === CUSTOM_OPTION_VALUE) {
-                    if (catalog.allowManual) {
-                      setCustomModelMode(true);
-                    }
-                    return;
-                  }
                   setCustomModelMode(false);
                   const nextModel = v === DEFAULT_OPTION_VALUE ? "" : v;
                   const nextEffState = resolveEffortState(targetNode, composer.agent, nextModel);
@@ -698,29 +801,20 @@ const ConversationComposer = memo(function ConversationComposer({
                   }
                   onPatchComposer({ model: nextModel, effort: nextEffort });
                 }}
-              >
-                <SelectTrigger id="composer-model" aria-label="模型">
-                  <SelectValue placeholder="跟随节点默认" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={DEFAULT_OPTION_VALUE} data-testid="composer-model-option-default">
-                    {displayDefaultModel ? `跟随默认 (${displayDefaultModel})` : "跟随节点默认"}
-                  </SelectItem>
-                  {catalog.models.map((m) => (
-                    <SelectItem key={m.id} value={m.id} data-testid={`composer-model-option-${m.id}`}>
-                      {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                    </SelectItem>
-                  ))}
-                  {composer.model !== "" && !modelInCatalog ? (
-                    <SelectItem value={composer.model}>{composer.model}</SelectItem>
-                  ) : null}
-                  {catalog.allowManual ? (
-                    <SelectItem value={CUSTOM_OPTION_VALUE} data-testid="composer-model-option-custom">
-                      手动输入模型...
-                    </SelectItem>
-                  ) : null}
-                </SelectContent>
-              </Select>
+                options={modelOptions}
+                placeholder="跟随节点默认"
+                searchPlaceholder="搜索模型名称或 ID..."
+                emptyText="无匹配模型"
+                footerAction={
+                  catalog.allowManual
+                    ? {
+                        label: "手动输入模型...",
+                        testId: "composer-model-option-custom",
+                        onSelect: () => setCustomModelMode(true)
+                      }
+                    : undefined
+                }
+              />
             )}
           </div>
 
@@ -762,21 +856,63 @@ const ConversationComposer = memo(function ConversationComposer({
 
           <div className="min-w-0">
             <label htmlFor="composer-notify" className="mb-1 block text-[10px] text-muted-foreground">
-              通知通道
+              通知渠道
             </label>
             <Select
-              value={composer.notifyTarget}
-              onValueChange={(v) =>
-                onPatchComposer({ notifyTarget: v as ComposerDraft["notifyTarget"] })
-              }
+              value={notifySelectValue}
+              onValueChange={(v) => {
+                if (v === MANAGE_CHANNELS_VALUE) {
+                  openBrowserNotify("channels");
+                  return;
+                }
+                if (v.startsWith(CHANNEL_VALUE_PREFIX)) {
+                  onPatchComposer({
+                    notifyTarget: "channel",
+                    notifyChannelId: v.slice(CHANNEL_VALUE_PREFIX.length)
+                  });
+                  return;
+                }
+                onPatchComposer({
+                  notifyTarget: v as ComposerDraft["notifyTarget"],
+                  notifyChannelId: ""
+                });
+              }}
             >
-              <SelectTrigger id="composer-notify" aria-label="通知通道">
+              <SelectTrigger id="composer-notify" aria-label="通知渠道">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="none">不通知</SelectItem>
-                <SelectItem value="webhook">Bot Webhook</SelectItem>
-                <SelectItem value="grok">Grok</SelectItem>
+                <SelectItem value="none" data-testid="composer-notify-option-none">
+                  按路由规则
+                </SelectItem>
+                {authScope === "client" ? (
+                  <>
+                    <SelectItem value="webhook" data-testid="composer-notify-option-webhook">
+                      当前 Key Webhook
+                    </SelectItem>
+                    {composer.notifyTarget === "grok" ? (
+                      <SelectItem value="grok">Grok Webhook</SelectItem>
+                    ) : null}
+                  </>
+                ) : (
+                  enabledNotifyChannels.map((ch) => (
+                    <SelectItem
+                      key={ch.id}
+                      value={`${CHANNEL_VALUE_PREFIX}${ch.id}`}
+                      data-testid={`composer-notify-option-${ch.id}`}
+                    >
+                      {ch.kind === "bark" ? "Bark" : "Discord"} · {ch.name}
+                    </SelectItem>
+                  ))
+                )}
+                <SelectItem value="mute" data-testid="composer-notify-option-mute">
+                  不通知
+                </SelectItem>
+                {authScope === "admin" ? (
+                  <SelectItem value={MANAGE_CHANNELS_VALUE} data-testid="composer-notify-option-manage">
+                    配置通知渠道...
+                  </SelectItem>
+                ) : null}
               </SelectContent>
             </Select>
           </div>

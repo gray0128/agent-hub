@@ -1,4 +1,5 @@
 import {
+  CHANNEL_ID_RE,
   NOTIFY_TARGETS as NOTIFY_TARGET_LIST,
   PUSH_EVENT_FILTER_KEYS as PUSH_EVENT_FILTER_KEY_LIST,
   RUN_NOTIFY_EVENTS,
@@ -160,10 +161,26 @@ export function parseNotifyPolicyField(raw: unknown): NotifyPolicy {
     return { target: "none" };
   }
   const nObj = asRecord(raw, "notify");
-  rejectUnknownKeys(nObj, ["target", "events"], "notify");
+  rejectUnknownKeys(nObj, ["target", "channel_id", "events"], "notify");
   const targetRaw = asOptionalString(nObj, "target") ?? "none";
   if (!NOTIFY_TARGETS.has(targetRaw as NotifyTarget)) {
     throw new HubError(400, "BAD_REQUEST", `Invalid notify target '${targetRaw}'.`);
+  }
+  const channelId = asOptionalString(nObj, "channel_id");
+  if (targetRaw === "channel") {
+    if (!channelId || !CHANNEL_ID_RE.test(channelId)) {
+      throw new HubError(
+        400,
+        "BAD_REQUEST",
+        "notify.channel_id must be a valid external channel ID (chn_...) when notify.target is 'channel'."
+      );
+    }
+  } else if (nObj["channel_id"] !== undefined) {
+    throw new HubError(
+      400,
+      "BAD_REQUEST",
+      "notify.channel_id is only allowed when notify.target is 'channel'."
+    );
   }
   let events: NotifyEvent[] | undefined;
   if (nObj["events"] !== undefined) {
@@ -183,7 +200,11 @@ export function parseNotifyPolicyField(raw: unknown): NotifyPolicy {
       }
     }
   }
-  return { target: targetRaw as NotifyTarget, events };
+  return {
+    target: targetRaw as NotifyTarget,
+    ...(targetRaw === "channel" && channelId ? { channel_id: channelId } : {}),
+    ...(events !== undefined ? { events } : {})
+  };
 }
 
 export function parseEventFilter(raw: unknown, fieldName = "event_filter"): PushEventFilterKey[] {
@@ -306,7 +327,13 @@ export function parseNotifyPolicy(raw: string): NotifyPolicy {
   try {
     const parsed = JSON.parse(raw) as NotifyPolicy;
     if (parsed && typeof parsed.target === "string") {
-      return parsed;
+      return {
+        target: parsed.target,
+        ...(typeof parsed.channel_id === "string" && parsed.channel_id
+          ? { channel_id: parsed.channel_id }
+          : {}),
+        ...(Array.isArray(parsed.events) ? { events: parsed.events } : {})
+      };
     }
   } catch {
     // fall through

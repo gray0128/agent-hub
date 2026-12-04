@@ -3,6 +3,7 @@ import { ExternalLink, GitBranch, Pin, PinOff, Plus, Send, Terminal } from "luci
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SearchableSelect, type SearchableSelectOption } from "@/components/ui/searchable-select";
 import {
   Select,
   SelectContent,
@@ -55,7 +56,6 @@ export interface BoardTopicInspectorProps {
 }
 
 const DISPATCH_DEFAULT_OPTION = "__default__";
-const DISPATCH_CUSTOM_OPTION = "__custom__";
 
 export function computeQuickDispatchScheduledAt(
   delaySec: number,
@@ -264,6 +264,50 @@ export function BoardTopicInspector({
     : dispatchEffort && dispatchEffortState.efforts.includes(dispatchEffort)
       ? dispatchEffort
       : DISPATCH_DEFAULT_OPTION;
+
+  const dispatchWorkdirOptions = useMemo<SearchableSelectOption[]>(() => {
+    const list: SearchableSelectOption[] = dispatchWorkspaces.map((ws) => ({
+      value: ws.path,
+      label: ws.key,
+      description: ws.path,
+      keywords: `${ws.key} ${ws.path}`
+    }));
+    if (dispatchWorkdir && !dispatchWorkspaces.some((w) => w.path === dispatchWorkdir)) {
+      list.push({
+        value: dispatchWorkdir,
+        label: dispatchWorkdir,
+        keywords: dispatchWorkdir
+      });
+    }
+    return list;
+  }, [dispatchWorkdir, dispatchWorkspaces]);
+
+  const dispatchModelOptions = useMemo<SearchableSelectOption[]>(() => {
+    const list: SearchableSelectOption[] = [
+      {
+        value: DISPATCH_DEFAULT_OPTION,
+        label: dispatchDefaultModel ? `跟随默认 (${dispatchDefaultModel})` : "跟随节点默认",
+        keywords: `默认 default ${dispatchDefaultModel}`,
+        testId: "board-quick-dispatch-model-default"
+      }
+    ];
+    for (const m of dispatchCatalog.models) {
+      list.push({
+        value: m.id,
+        label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id,
+        keywords: `${m.label} ${m.id}`,
+        testId: `board-quick-dispatch-model-option-${m.id}`
+      });
+    }
+    if (dispatchModel !== "" && !dispatchModelInCatalog) {
+      list.push({
+        value: dispatchModel,
+        label: dispatchModel,
+        keywords: dispatchModel
+      });
+    }
+    return list;
+  }, [dispatchCatalog.models, dispatchDefaultModel, dispatchModel, dispatchModelInCatalog]);
 
   async function handleQuickDispatchSubmit() {
     if (
@@ -669,21 +713,16 @@ export function BoardTopicInspector({
                         </SelectContent>
                       </Select>
 
-                      <Select
-                        value={dispatchWorkdir || undefined}
+                      <SearchableSelect
+                        ariaLabel="快捷派发目录"
+                        testId="board-quick-dispatch-workdir"
+                        value={dispatchWorkdir}
                         onValueChange={setDispatchWorkdir}
-                      >
-                        <SelectTrigger aria-label="快捷派发目录" data-testid="board-quick-dispatch-workdir">
-                          <SelectValue placeholder="工作目录" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {dispatchWorkspaces.map((ws) => (
-                            <SelectItem key={ws.path} value={ws.path}>
-                              {ws.key}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
+                        options={dispatchWorkdirOptions}
+                        placeholder="工作目录"
+                        searchPlaceholder="搜索工作目录或路径..."
+                        emptyText="无匹配工作目录"
+                      />
                     </div>
 
                     <div className="grid grid-cols-2 gap-1.5">
@@ -776,16 +815,12 @@ export function BoardTopicInspector({
                             </Button>
                           </div>
                         ) : (
-                          <Select
+                          <SearchableSelect
+                            ariaLabel="快捷派发模型"
+                            testId="board-quick-dispatch-model"
                             disabled={dispatchAgents.length === 0}
                             value={dispatchModelSelectValue}
                             onValueChange={(v) => {
-                              if (v === DISPATCH_CUSTOM_OPTION) {
-                                if (dispatchCatalog.allowManual) {
-                                  setDispatchCustomModelMode(true);
-                                }
-                                return;
-                              }
                               setDispatchCustomModelMode(false);
                               const nextModel = v === DISPATCH_DEFAULT_OPTION ? "" : v;
                               const nextEffState = resolveEffortState(
@@ -806,45 +841,20 @@ export function BoardTopicInspector({
                               setDispatchModel(nextModel);
                               setDispatchEffort(nextEffort);
                             }}
-                          >
-                            <SelectTrigger
-                              aria-label="快捷派发模型"
-                              data-testid="board-quick-dispatch-model"
-                              disabled={dispatchAgents.length === 0}
-                            >
-                              <SelectValue placeholder="跟随节点默认" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem
-                                value={DISPATCH_DEFAULT_OPTION}
-                                data-testid="board-quick-dispatch-model-default"
-                              >
-                                {dispatchDefaultModel
-                                  ? `跟随默认 (${dispatchDefaultModel})`
-                                  : "跟随节点默认"}
-                              </SelectItem>
-                              {dispatchCatalog.models.map((m) => (
-                                <SelectItem
-                                  key={m.id}
-                                  value={m.id}
-                                  data-testid={`board-quick-dispatch-model-option-${m.id}`}
-                                >
-                                  {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-                                </SelectItem>
-                              ))}
-                              {dispatchModel !== "" && !dispatchModelInCatalog ? (
-                                <SelectItem value={dispatchModel}>{dispatchModel}</SelectItem>
-                              ) : null}
-                              {dispatchCatalog.allowManual ? (
-                                <SelectItem
-                                  value={DISPATCH_CUSTOM_OPTION}
-                                  data-testid="board-quick-dispatch-model-option-custom"
-                                >
-                                  手动输入模型...
-                                </SelectItem>
-                              ) : null}
-                            </SelectContent>
-                          </Select>
+                            options={dispatchModelOptions}
+                            placeholder="跟随节点默认"
+                            searchPlaceholder="搜索模型名称或 ID..."
+                            emptyText="无匹配模型"
+                            footerAction={
+                              dispatchCatalog.allowManual
+                                ? {
+                                    label: "手动输入模型...",
+                                    testId: "board-quick-dispatch-model-option-custom",
+                                    onSelect: () => setDispatchCustomModelMode(true)
+                                  }
+                                : undefined
+                            }
+                          />
                         )}
                       </div>
 

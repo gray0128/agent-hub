@@ -21,6 +21,7 @@ import {
   type RunStatus
 } from "../../types";
 import { getNodeById } from "../nodes/repo";
+import { assertExplicitNotifyChannelAllowed } from "../notifications/repo";
 import {
   assertNoDelegationCycle,
   dependencySetsMatchWithRetryLineage,
@@ -239,6 +240,7 @@ export async function createPlan(
   const resolvedByKey = new Map<string, { workdir: string; projectKey: string }>();
 
   for (const spec of input.nodes) {
+    await assertExplicitNotifyChannelAllowed(db, principal, spec.notify);
     if (principal.scope === "client") {
       ensureNodeAllowedForClient(principal, spec.nodeId);
     }

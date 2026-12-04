@@ -199,8 +199,9 @@ type RunRecord struct {
 }
 
 type NotifyConfig struct {
-	Target string   `json:"target"`
-	Events []string `json:"events,omitempty"`
+	Target    string   `json:"target"`
+	ChannelID string   `json:"channel_id,omitempty"`
+	Events    []string `json:"events,omitempty"`
 }
 
 type CreateRunRequest struct {

@@ -371,6 +371,7 @@ export function useHubSession(): void {
                 apiClient.fetchNativeEvents(token, { limit: 100 }),
                 apiClient.fetchPushConfig(token),
                 apiClient.fetchPushSubscriptions(token, false),
+                apiClient.fetchNotifyChannels(token),
                 ...(shouldHydrateBoard ? [hydrateBoardSafe(meRes.principal, token)] : [])
               ])
             : null;
@@ -397,7 +398,7 @@ export function useHubSession(): void {
                 .setLocalEndpointShaPrefix(info?.endpointSha256Prefix ?? null);
             }
           });
-          void adminExtrasPromise?.then(([nativeRes, cfgRes, subsRes]) => {
+          void adminExtrasPromise?.then(([nativeRes, cfgRes, subsRes, channelsRes]) => {
             if (cancelled) return;
             const nativeStore = useNativeActivityStore.getState();
             if (nativeRes.status === "fulfilled") {
@@ -415,6 +416,9 @@ export function useHubSession(): void {
             }
             if (subsRes.status === "fulfilled") {
               nativeStore.setSubscriptions(subsRes.value.subscriptions);
+            }
+            if (channelsRes.status === "fulfilled") {
+              nativeStore.setNotifyChannels(channelsRes.value.channels);
             }
             if (window.location.search) {
               applyTargetUrlNavigation(window.location.href);

@@ -32,6 +32,7 @@ type ACPInitializeInfo struct {
 	LoadSession     bool
 	Models          []api.ModelCapability
 	DefaultModel    string
+	DefaultEffort   string
 }
 
 // ACPDriver implements Driver using Agent Client Protocol (JSON-RPC 2.0 over stdio).
@@ -81,20 +82,43 @@ type acpAgentInfo struct {
 	Version string `json:"version"`
 }
 
+type acpSessionCaps struct {
+	Close json.RawMessage `json:"close,omitempty"`
+}
+
 type acpAgentCaps struct {
-	LoadSession bool `json:"loadSession"`
+	LoadSession         bool            `json:"loadSession"`
+	SessionCapabilities *acpSessionCaps `json:"sessionCapabilities,omitempty"`
+}
+
+type acpConfigOptionEntry struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
 }
 
 type acpConfigOption struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Category     string `json:"category"`
-	Type         string `json:"type"`
-	CurrentValue string `json:"currentValue"`
-	Options      []struct {
-		Value string `json:"value"`
-		Name  string `json:"name"`
-	} `json:"options,omitempty"`
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name"`
+	Category     string                 `json:"category"`
+	Type         string                 `json:"type"`
+	CurrentValue json.RawMessage        `json:"currentValue"`
+	Options      []acpConfigOptionEntry `json:"options,omitempty"`
+}
+
+func (o acpConfigOption) currentValueString() string {
+	trimmed := strings.TrimSpace(string(o.CurrentValue))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal([]byte(trimmed), &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var b bool
+	if json.Unmarshal([]byte(trimmed), &b) == nil {
+		return strconv.FormatBool(b)
+	}
+	return trimmed
 }
 
 type acpSessionResult struct {
@@ -321,16 +345,25 @@ func (c *acpStdioConn) call(ctx context.Context, method string, params interface
 	}
 }
 
-func parseACPModelsRaw(raw json.RawMessage) ([]api.ModelCapability, string) {
+type acpParsedRawModel struct {
+	cap               api.ModelCapability
+	supportsReasoning *bool
+}
+
+func parseACPModelsDetailed(raw json.RawMessage) ([]acpParsedRawModel, string) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, ""
 	}
+	type rawModelMeta struct {
+		SupportsReasoning *bool `json:"supportsReasoning,omitempty"`
+	}
 	type rawModelItem struct {
-		ID      string   `json:"id"`
-		ModelID string   `json:"modelId"`
-		Name    string   `json:"name"`
-		Label   string   `json:"label"`
-		Efforts []string `json:"efforts,omitempty"`
+		ID      string        `json:"id"`
+		ModelID string        `json:"modelId"`
+		Name    string        `json:"name"`
+		Label   string        `json:"label"`
+		Efforts []string      `json:"efforts,omitempty"`
+		Meta    *rawModelMeta `json:"_meta,omitempty"`
 	}
 
 	var defaultID string
@@ -357,7 +390,7 @@ func parseACPModelsRaw(raw json.RawMessage) ([]api.ModelCapability, string) {
 		}
 	}
 
-	out := make([]api.ModelCapability, 0, len(items))
+	out := make([]acpParsedRawModel, 0, len(items))
 	for _, it := range items {
 		id := firstNonEmptyStr(it.ModelID, it.ID)
 		if id == "" {
@@ -368,13 +401,224 @@ func parseACPModelsRaw(raw json.RawMessage) ([]api.ModelCapability, string) {
 		if efforts == nil {
 			efforts = []string{}
 		}
-		out = append(out, api.ModelCapability{
-			ID:      id,
-			Label:   label,
-			Efforts: efforts,
+		var sr *bool
+		if it.Meta != nil && it.Meta.SupportsReasoning != nil {
+			v := *it.Meta.SupportsReasoning
+			sr = &v
+		}
+		out = append(out, acpParsedRawModel{
+			cap: api.ModelCapability{
+				ID:      id,
+				Label:   label,
+				Efforts: efforts,
+			},
+			supportsReasoning: sr,
 		})
 	}
-	return SanitizeModelCapabilities(out), defaultID
+	return out, defaultID
+}
+
+func parseACPModelsRaw(raw json.RawMessage) ([]api.ModelCapability, string) {
+	detailed, defaultID := parseACPModelsDetailed(raw)
+	if len(detailed) == 0 {
+		return nil, defaultID
+	}
+	caps := make([]api.ModelCapability, len(detailed))
+	for i, item := range detailed {
+		caps[i] = item.cap
+	}
+	return SanitizeModelCapabilities(caps), defaultID
+}
+
+func isACPThoughtConfigOption(opt acpConfigOption) bool {
+	return opt.Category == "thought_level" ||
+		opt.ID == "thought_level" ||
+		opt.ID == "thinking" ||
+		opt.ID == "reasoning_effort"
+}
+
+func extractACPThoughtOption(options []acpConfigOption) (configID string, currentEffort string, efforts []string, rawValues []string) {
+	for _, opt := range options {
+		if !isACPThoughtConfigOption(opt) {
+			continue
+		}
+		configID = opt.ID
+		currentEffort = SanitizeCapabilityEffort(opt.currentValueString())
+		for _, entry := range opt.Options {
+			val := strings.TrimSpace(entry.Value)
+			if val == "" {
+				continue
+			}
+			rawValues = append(rawValues, val)
+			if eff := SanitizeCapabilityEffort(val); eff != "" && !sliceContains(efforts, eff) {
+				efforts = append(efforts, eff)
+			}
+		}
+		sortCapabilityEfforts(efforts)
+		return configID, currentEffort, efforts, rawValues
+	}
+	return "", "", nil, nil
+}
+
+func extractACPSessionCatalog(sessRes acpSessionResult) ([]api.ModelCapability, string, string) {
+	_, currentEffort, globalEfforts, _ := extractACPThoughtOption(sessRes.ConfigOptions)
+
+	var configModels []api.ModelCapability
+	var configDefaultModel string
+	for _, opt := range sessRes.ConfigOptions {
+		if opt.Category != "model" && opt.ID != "model" {
+			continue
+		}
+		configDefaultModel = opt.currentValueString()
+		for _, entry := range opt.Options {
+			id := strings.TrimSpace(entry.Value)
+			if id == "" {
+				continue
+			}
+			label := firstNonEmptyStr(entry.Name, id)
+			configModels = append(configModels, api.ModelCapability{
+				ID:      id,
+				Label:   label,
+				Efforts: []string{},
+			})
+		}
+		break
+	}
+
+	rawDetailed, rawDefaultModel := parseACPModelsDetailed(sessRes.Models)
+	rawByID := make(map[string]acpParsedRawModel, len(rawDetailed))
+	expandedEffortsByStem := make(map[string][]string)
+	hasExpandedMatches := false
+	for _, item := range rawDetailed {
+		rawByID[item.cap.ID] = item
+		if stem, tier, hasSuf := SplitAgyEffortSuffix(item.cap.ID); hasSuf {
+			if eff := SanitizeCapabilityEffort(tier); eff != "" {
+				if !sliceContains(expandedEffortsByStem[stem], eff) {
+					expandedEffortsByStem[stem] = append(expandedEffortsByStem[stem], eff)
+				}
+			}
+		}
+	}
+	if len(configModels) > 0 && len(expandedEffortsByStem) > 0 {
+		for _, cm := range configModels {
+			if _, ok := expandedEffortsByStem[cm.ID]; ok {
+				hasExpandedMatches = true
+				break
+			}
+		}
+	}
+
+	if len(configModels) > 0 {
+		for i := range configModels {
+			id := configModels[i].ID
+			if rawItem, ok := rawByID[id]; ok {
+				if len(rawItem.cap.Efforts) > 0 {
+					configModels[i].Efforts = append([]string(nil), rawItem.cap.Efforts...)
+					sortCapabilityEfforts(configModels[i].Efforts)
+					continue
+				}
+				if rawItem.supportsReasoning != nil && !*rawItem.supportsReasoning {
+					configModels[i].Efforts = []string{}
+					continue
+				}
+			}
+			if hasExpandedMatches {
+				if tiers := expandedEffortsByStem[id]; len(tiers) > 0 {
+					effs := append([]string(nil), tiers...)
+					sortCapabilityEfforts(effs)
+					configModels[i].Efforts = effs
+				} else {
+					configModels[i].Efforts = []string{}
+				}
+				continue
+			}
+			if len(globalEfforts) > 0 && !strings.Contains(strings.ToLower(id), "orchestrator") {
+				configModels[i].Efforts = append([]string(nil), globalEfforts...)
+			}
+		}
+		defModel := firstNonEmptyStr(configDefaultModel, rawDefaultModel)
+		return SanitizeModelCapabilities(configModels), defModel, currentEffort
+	}
+
+	if len(rawDetailed) > 0 {
+		out := make([]api.ModelCapability, 0, len(rawDetailed))
+		for _, item := range rawDetailed {
+			m := item.cap
+			if len(m.Efforts) == 0 && len(globalEfforts) > 0 {
+				if item.supportsReasoning == nil || *item.supportsReasoning {
+					m.Efforts = append([]string(nil), globalEfforts...)
+				}
+			}
+			sortCapabilityEfforts(m.Efforts)
+			out = append(out, m)
+		}
+		return SanitizeModelCapabilities(out), rawDefaultModel, currentEffort
+	}
+
+	return nil, "", currentEffort
+}
+
+func isACPAuthRPCError(rpcErr *acpRPCError) bool {
+	if rpcErr == nil {
+		return false
+	}
+	if rpcErr.Code == -32000 {
+		return true
+	}
+	lower := strings.ToLower(rpcErr.Message)
+	return strings.Contains(lower, "authentication required") ||
+		strings.Contains(lower, "auth required") ||
+		strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "unauthorized")
+}
+
+func probeKnownCLICatalogFallback(ctx context.Context, agentName, bin string, env []string, cfg config.AgentConfig) ([]api.ModelCapability, string, string) {
+	switch strings.TrimSpace(agentName) {
+	case "agy", "omp", "codebuddy":
+		adapter := cliAdapterFor(agentName)
+		if adapter == nil {
+			return nil, "", ""
+		}
+		models, defModel, defEffort, ok := adapter.ProbeCatalog(ctx, bin, env, cfg)
+		if !ok {
+			return nil, "", ""
+		}
+		return models, defModel, defEffort
+	default:
+		return nil, "", ""
+	}
+}
+
+func optionEntryContains(entries []acpConfigOptionEntry, target string) bool {
+	for _, entry := range entries {
+		if strings.TrimSpace(entry.Value) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func buildACPExecArgs(agentName string, run api.RunRecord, agentCfg config.AgentConfig) []string {
+	args := make([]string, 0, len(agentCfg.Args)+2)
+	args = append(args, agentCfg.Args...)
+	if strings.TrimSpace(agentName) == "agy" {
+		hasPerm := false
+		for _, raw := range args {
+			a := strings.TrimSpace(raw)
+			if a == "--sandbox" || a == "--dangerously-skip-permissions" || a == "-y" {
+				hasPerm = true
+				break
+			}
+		}
+		if !hasPerm {
+			if run.Sandbox {
+				args = append(args, "--sandbox")
+			} else {
+				args = append(args, "--dangerously-skip-permissions")
+			}
+		}
+	}
+	return args
 }
 
 // ProbeWithInfo launches the configured ACP command, performs the JSON-RPC 2.0 initialize handshake,
@@ -502,10 +746,65 @@ func (d *ACPDriver) ProbeWithInfo(ctx context.Context, cfg config.AgentConfig) (
 	}
 
 	models, rpcDefaultModel := parseACPModelsRaw(initRes.Models)
+	var rpcDefaultEffort string
+	canCloseSession := initRes.AgentCapabilities != nil &&
+		initRes.AgentCapabilities.SessionCapabilities != nil &&
+		len(initRes.AgentCapabilities.SessionCapabilities.Close) > 0
+
+	if len(models) == 0 {
+		probeWorkdir := strings.TrimSpace(os.TempDir())
+		if probeWorkdir == "" {
+			probeWorkdir = "."
+		}
+		sessRaw, sessRPCErr, sessCallErr := conn.call(probeCtx, "session/new", map[string]interface{}{
+			"cwd":        probeWorkdir,
+			"mcpServers": []interface{}{},
+		})
+		if sessRPCErr != nil && isACPAuthRPCError(sessRPCErr) {
+			return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp session/new auth required (%d): %s", sessRPCErr.Code, sessRPCErr.Message)
+		}
+		if sessCallErr == nil && sessRPCErr == nil && len(sessRaw) > 0 && string(sessRaw) != "null" {
+			var sessRes acpSessionResult
+			if json.Unmarshal(sessRaw, &sessRes) == nil {
+				sessModels, sessDefModel, sessDefEffort := extractACPSessionCatalog(sessRes)
+				if len(sessModels) > 0 {
+					models = sessModels
+				}
+				if rpcDefaultModel == "" {
+					rpcDefaultModel = sessDefModel
+				}
+				if rpcDefaultEffort == "" {
+					rpcDefaultEffort = sessDefEffort
+				}
+				if canCloseSession && strings.TrimSpace(sessRes.SessionID) != "" {
+					closeCtx, cancelClose := context.WithTimeout(probeCtx, 1500*time.Millisecond)
+					_, _, _ = conn.call(closeCtx, "session/close", map[string]interface{}{
+						"sessionId": strings.TrimSpace(sessRes.SessionID),
+					})
+					cancelClose()
+				}
+			}
+		}
+	}
+
+	if len(models) == 0 {
+		cliModels, cliDefModel, cliDefEffort := probeKnownCLICatalogFallback(probeCtx, d.agentName, bin, cmd.Env, cfg)
+		if len(cliModels) > 0 {
+			models = cliModels
+		}
+		if rpcDefaultModel == "" {
+			rpcDefaultModel = cliDefModel
+		}
+		if rpcDefaultEffort == "" {
+			rpcDefaultEffort = cliDefEffort
+		}
+	}
+
 	info := ACPInitializeInfo{
 		ProtocolVersion: initRes.ProtocolVersion,
 		Models:          models,
 		DefaultModel:    rpcDefaultModel,
+		DefaultEffort:   rpcDefaultEffort,
 	}
 	if initRes.AgentInfo != nil {
 		info.AgentName = strings.TrimSpace(initRes.AgentInfo.Name)
@@ -519,8 +818,21 @@ func (d *ACPDriver) ProbeWithInfo(ctx context.Context, cfg config.AgentConfig) (
 	if defModel == "" {
 		defModel = rpcDefaultModel
 	}
+	if defEffort == "" {
+		defEffort = rpcDefaultEffort
+	}
 	if defModel == "" && len(mergedModels) > 0 {
 		defModel = mergedModels[0].ID
+	}
+	if defModel != "" && defEffort != "" {
+		ApplyActiveModelDefaultEffort(mergedModels, defModel, defEffort)
+	} else if defEffort == "" && defModel != "" {
+		for _, m := range mergedModels {
+			if m.ID == defModel && m.DefaultEffort != "" {
+				defEffort = m.DefaultEffort
+				break
+			}
+		}
 	}
 
 	cap := SanitizeAgentCapability(api.AgentCapability{
@@ -565,7 +877,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	bin := resolveCLIBinary(agentName, spec.AgentConfig)
 	workdir := spec.effectiveWorkdir()
 
-	cmd := exec.Command(bin, spec.AgentConfig.Args...)
+	cmd := exec.Command(bin, buildACPExecArgs(agentName, spec.Run, spec.AgentConfig)...)
 	cmd.Dir = workdir
 	cmd.Env = env
 
@@ -633,6 +945,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	var rawStderrBytes int
 	var sessionID string
 	var resolvedModel string
+	var resolvedEffort string
 
 	stderrDone := make(chan struct{})
 	go func() {
@@ -726,6 +1039,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		out := outputBuf.String()
 		sid := sessionID
 		rm := resolvedModel
+		re := resolvedEffort
 		mu.Unlock()
 
 		if errors.Is(ctx.Err(), context.Canceled) {
@@ -733,6 +1047,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 				Status:          "cancelled",
 				NativeSessionID: sid,
 				ResolvedModel:   rm,
+				ResolvedEffort:  re,
 				Summary:         buildSummary(out, "Cancelled by user"),
 				OutputMD:        out,
 				OutputBytes:     len(out),
@@ -749,6 +1064,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 			Status:          "failed",
 			NativeSessionID: sid,
 			ResolvedModel:   rm,
+			ResolvedEffort:  re,
 			Summary:         buildSummary(out, "Execution timed out"),
 			OutputMD:        out,
 			OutputBytes:     len(out),
@@ -765,6 +1081,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		out := outputBuf.String()
 		sid := sessionID
 		rm := resolvedModel
+		re := resolvedEffort
 		if out == "" && len(rawStderrLines) > 0 {
 			out = strings.Join(rawStderrLines, "\n")
 		}
@@ -777,6 +1094,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 			Status:          "failed",
 			NativeSessionID: sid,
 			ResolvedModel:   rm,
+			ResolvedEffort:  re,
 			Summary:         buildSummary(out, errMsg),
 			OutputMD:        out,
 			OutputBytes:     len(out),
@@ -866,27 +1184,110 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 
 	var modelConfigOptionID string
 	var currentModel string
+	var modelOptions []acpConfigOptionEntry
+	var sandboxConfigOptionID string
+	var currentSandbox string
+	var sandboxOptions []acpConfigOptionEntry
+	var modeConfigOptionID string
+	var currentMode string
+	var modeOptions []acpConfigOptionEntry
+
 	for _, opt := range sessRes.ConfigOptions {
-		if opt.Category == "model" || opt.ID == "model" {
-			modelConfigOptionID = opt.ID
-			currentModel = strings.TrimSpace(opt.CurrentValue)
-			break
+		switch {
+		case opt.Category == "model" || opt.ID == "model":
+			if modelConfigOptionID == "" {
+				modelConfigOptionID = opt.ID
+				currentModel = opt.currentValueString()
+				modelOptions = opt.Options
+			}
+		case opt.Category == "sandbox" || opt.ID == "sandbox":
+			if sandboxConfigOptionID == "" {
+				sandboxConfigOptionID = opt.ID
+				currentSandbox = opt.currentValueString()
+				sandboxOptions = opt.Options
+			}
+		case opt.Category == "mode" || opt.ID == "mode":
+			if modeConfigOptionID == "" {
+				modeConfigOptionID = opt.ID
+				currentMode = opt.currentValueString()
+				modeOptions = opt.Options
+			}
 		}
 	}
 	if currentModel == "" {
 		_, currentModel = parseACPModelsRaw(sessRes.Models)
 	}
 
-	requestedModel, _ := resolveCLIModelAndEffort(agentName, spec.Run, spec.AgentConfig)
-	if requestedModel != "" && modelConfigOptionID != "" && requestedModel != currentModel {
-		_, setRPCErr, setCallErr := conn.call(runCtx, "session/set_config_option", map[string]interface{}{
-			"sessionId": activeSessionID,
-			"configId":  modelConfigOptionID,
-			"value":     requestedModel,
-		})
-		if setCallErr == nil && setRPCErr == nil {
-			currentModel = requestedModel
+	thoughtConfigOptionID, currentEffort, allowedEfforts, rawThoughtValues := extractACPThoughtOption(sessRes.ConfigOptions)
+	requestedModel, requestedEffort := resolveCLIModelAndEffort(agentName, spec.Run, spec.AgentConfig)
+	if agentName == "agy" && requestedModel != "" && len(modelOptions) > 0 && !optionEntryContains(modelOptions, requestedModel) {
+		if stem, suf, hasSuf := SplitAgyEffortSuffix(requestedModel); hasSuf && optionEntryContains(modelOptions, stem) {
+			requestedModel = stem
+			if requestedEffort == "" {
+				requestedEffort = suf
+			}
+		} else if base, _, known := resolveKnownAgyFamily(requestedModel); known && optionEntryContains(modelOptions, base) {
+			requestedModel = base
 		}
+	}
+
+	if requestedModel != "" && requestedModel != currentModel {
+		if modelConfigOptionID != "" {
+			_, setRPCErr, setCallErr := conn.call(runCtx, "session/set_config_option", map[string]interface{}{
+				"sessionId": activeSessionID,
+				"configId":  modelConfigOptionID,
+				"value":     requestedModel,
+			})
+			if setCallErr == nil && setRPCErr == nil {
+				currentModel = requestedModel
+			}
+		} else {
+			_, setRPCErr, setCallErr := conn.call(runCtx, "session/set_model", map[string]interface{}{
+				"sessionId": activeSessionID,
+				"modelId":   requestedModel,
+			})
+			if setCallErr == nil && setRPCErr == nil {
+				currentModel = requestedModel
+			}
+		}
+	}
+
+	if requestedEffort != "" && requestedEffort != "auto" && thoughtConfigOptionID != "" && requestedEffort != currentEffort {
+		effortSupported := len(rawThoughtValues) == 0 ||
+			sliceContains(allowedEfforts, requestedEffort) ||
+			sliceContains(rawThoughtValues, requestedEffort)
+		if effortSupported {
+			_, setRPCErr, setCallErr := conn.call(runCtx, "session/set_config_option", map[string]interface{}{
+				"sessionId": activeSessionID,
+				"configId":  thoughtConfigOptionID,
+				"value":     requestedEffort,
+			})
+			if setCallErr == nil && setRPCErr == nil {
+				currentEffort = requestedEffort
+			}
+		}
+	}
+
+	if sandboxConfigOptionID != "" {
+		wantSandbox := "false"
+		if spec.Run.Sandbox {
+			wantSandbox = "true"
+		}
+		if wantSandbox != currentSandbox && (len(sandboxOptions) == 0 || optionEntryContains(sandboxOptions, wantSandbox)) {
+			_, _, _ = conn.call(runCtx, "session/set_config_option", map[string]interface{}{
+				"sessionId": activeSessionID,
+				"configId":  sandboxConfigOptionID,
+				"value":     wantSandbox,
+			})
+		}
+	}
+
+	if spec.Run.Sandbox && modeConfigOptionID != "" && (currentMode == "fullAccess" || currentMode == "bypassPermissions") && optionEntryContains(modeOptions, "default") {
+		_, _, _ = conn.call(runCtx, "session/set_config_option", map[string]interface{}{
+			"sessionId": activeSessionID,
+			"configId":  modeConfigOptionID,
+			"value":     "default",
+		})
 	}
 
 	mu.Lock()
@@ -896,8 +1297,18 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	} else if requestedModel != "" {
 		resolvedModel = requestedModel
 	}
+	if currentEffort != "" {
+		resolvedEffort = currentEffort
+	} else if requestedEffort != "" && requestedEffort != "auto" {
+		resolvedEffort = requestedEffort
+	}
 	curResolvedModel := resolvedModel
+	curResolvedEffort := resolvedEffort
 	mu.Unlock()
+
+	if sink != nil && (curResolvedModel != "" || curResolvedEffort != "") {
+		sink.OnState("running", "", curResolvedModel, curResolvedEffort)
+	}
 
 	sessPayload := map[string]interface{}{
 		"stage":      "session",
@@ -907,6 +1318,9 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	}
 	if curResolvedModel != "" {
 		sessPayload["resolved_model"] = curResolvedModel
+	}
+	if curResolvedEffort != "" {
+		sessPayload["resolved_effort"] = curResolvedEffort
 	}
 	emitEvent("status", sessPayload)
 
@@ -939,6 +1353,9 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	if curResolvedModel != "" {
 		turnEndPayload["resolved_model"] = curResolvedModel
 	}
+	if curResolvedEffort != "" {
+		turnEndPayload["resolved_effort"] = curResolvedEffort
+	}
 	emitEvent("turn_end", turnEndPayload)
 
 	shutdownChild(false, 2*time.Second)
@@ -948,6 +1365,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	outputMD := outputBuf.String()
 	finalSid := sessionID
 	finalModel := resolvedModel
+	finalEffort := resolvedEffort
 	mu.Unlock()
 
 	if strings.EqualFold(promptRes.StopReason, "cancelled") {
@@ -955,6 +1373,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 			Status:          "cancelled",
 			NativeSessionID: finalSid,
 			ResolvedModel:   finalModel,
+			ResolvedEffort:  finalEffort,
 			Summary:         buildSummary(outputMD, "Cancelled"),
 			OutputMD:        outputMD,
 			OutputBytes:     len(outputMD),
@@ -970,6 +1389,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		Status:           "done",
 		NativeSessionID:  finalSid,
 		ResolvedModel:    finalModel,
+		ResolvedEffort:   finalEffort,
 		Summary:          buildSummary(outputMD, "Completed"),
 		OutputMD:         outputMD,
 		OutputBytes:      len(outputMD),

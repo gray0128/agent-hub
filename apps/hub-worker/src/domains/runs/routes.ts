@@ -202,7 +202,10 @@ export async function handleRunRoutes(rc: RouteContext): Promise<Response | null
       ) {
         return Response.json({ ok: true, run: finalRun }, { status: 200 });
       }
-      const armed = body.notify.target !== "none";
+      const armed =
+        body.notify.target === "webhook" ||
+        body.notify.target === "grok" ||
+        body.notify.target === "channel";
       return Response.json({ ok: true, run: { ...finalRun, webhook_armed: armed } }, { status: 202 });
     }
 

@@ -39,13 +39,29 @@ func TestDetectAgentsDefaultsAgyToHydrogenHigh(t *testing.T) {
 	}
 
 	withCodeBuddy := DetectAgents(nil, func(cmd string) (string, error) {
-		if cmd == "codebuddy" {
-			return "/opt/homebrew/bin/codebuddy", nil
+		if cmd == "codebuddy" || cmd == "agy" || cmd == "omp" || cmd == "opencode" || cmd == "pi" {
+			return "/opt/homebrew/bin/" + cmd, nil
 		}
 		return "", errors.New("not found")
 	})
-	if cb := withCodeBuddy["codebuddy"]; !cb.Enabled || cb.Command != "codebuddy" {
-		t.Fatalf("expected codebuddy auto-enabled when in PATH, got %+v", cb)
+	if cb := withCodeBuddy["codebuddy"]; !cb.Enabled || cb.Command != "codebuddy" || cb.Protocol != AgentProtocolACP || len(cb.Args) != 1 || cb.Args[0] != "--acp" {
+		t.Fatalf("expected codebuddy auto-enabled with ACP --acp, got %+v", cb)
+	}
+	for _, acpName := range []string{"agy", "omp", "opencode"} {
+		a := withCodeBuddy[acpName]
+		if !a.Enabled || a.Protocol != AgentProtocolACP || len(a.Args) != 1 || a.Args[0] != "acp" {
+			t.Fatalf("expected %s auto-enabled with ACP [acp], got %+v", acpName, a)
+		}
+	}
+	if piCfg := withCodeBuddy["pi"]; !piCfg.Enabled || piCfg.EffectiveProtocol() != AgentProtocolCLI {
+		t.Fatalf("expected pi to remain cli, got %+v", piCfg)
+	}
+
+	explicitCLI := DetectAgents(map[string]AgentConfig{
+		"agy": {Enabled: true, Protocol: AgentProtocolCLI, Command: "agy"},
+	}, lookPath)
+	if explicitCLI["agy"].Protocol != AgentProtocolCLI || len(explicitCLI["agy"].Args) != 0 {
+		t.Fatalf("expected explicit cli override preserved by DetectAgents, got %+v", explicitCLI["agy"])
 	}
 }
 

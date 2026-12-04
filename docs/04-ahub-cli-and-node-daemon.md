@@ -162,7 +162,7 @@ skills/ahub/                     # 通过 go:embed 内嵌于二进制中（核�
 }
 ```
 
-`agents` 映射支持任意符合 `^[a-z0-9][a-z0-9_-]{0,31}$` 的动态 Agent 标识符，每个条目支持可选字段 `protocol`（枚举 `"cli" | "acp"`，省略时默认 `"cli"`）；守护端在 `node.hello` 中如实上报 `capabilities.agents.<name>.protocol`，供云端 Fail-Closed 白名单准入与 Web 控制台展示。
+`agents` 映射支持任意符合 `^[a-z0-9][a-z0-9_-]{0,31}$` 的动态 Agent 标识符，每个条目支持可选字段 `protocol`（枚举 `"cli" | "acp"`，未配置时运行时兼容默认 `"cli"`；`ahub node init` 自动探测时会为支持标准 ACP 的 `codebuddy`（`args: ["--acp"]`）、`agy`（`args: ["acp"]`）、`omp`（`args: ["acp"]`）与 `opencode`（`args: ["acp"]`）默认写入 `"protocol": "acp"`，同时保留既有显式配置不覆盖）；守护端在 `node.hello` 中如实上报 `capabilities.agents.<name>.protocol`，供云端 Fail-Closed 白名单准入与 Web 控制台展示。
 
 ### 4.2 `runner.Driver` 协议接缝、模块化 `CLIDriver` 与 S1 `ACPDriver` 试点
 
@@ -197,8 +197,8 @@ type Driver interface {
 
 为在不破坏既有 5 家 CLI 适配器的前提下验证标准 Agent Client Protocol（ACP）接入路径，节点守护端在 `runner.Driver` 接缝下提供 `ACPDriver` 受控执行面试点（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.4.3）：
 
-1. **启用与能力申报**：在 `node.json` 中为对应 Agent 配置 `"protocol": "acp"`、`command` 与可选 `args`；`ACPDriver.Probe` 通过临时拉起目标二进制执行 JSON-RPC `initialize` 握手探测可用性与元信息（受 `4s` 超时与进程组强杀约束），并在 `node.hello` 中上报 `capabilities.agents.<agent>.protocol = "acp"`。
-2. **JSON-RPC 2.0 over stdio 执行流**：`ACPDriver.Execute` 拉起配置的子进程，通过换行分隔的 JSON-RPC 2.0 帧在 `stdin` / `stdout` 上完成 `initialize` -> `session/new`（或携带既有 `native_session_id` 时调用 `session/load`）-> `session/prompt`；将流式 `session/update` 通知映射为标准 `status` / `tool_use` / `turn_end` 事件与助手正文输出；收到 `hub.abort` 或达到 `timeout_sec` 时先发送 `session/cancel` 通知，随后沿统一进程组/Job Object 终止链路清理子进程树。
+1. **启用与能力申报**：在 `node.json` 中为对应 Agent 配置 `"protocol": "acp"`、`command` 与可选 `args`（如 `codebuddy --acp`、`agy acp`、`omp acp`、`opencode acp`）；`ACPDriver.Probe` 通过临时拉起目标二进制执行 JSON-RPC `initialize` 握手探测可用性与元信息（当 `initialize` 未自带 `models` 时自动执行一次临时 `session/new` 解析 `models` 与 `configOptions` 中的模型/思考强度选项，遇到未鉴权 `-32000` 报错显式标记 `available: false` 并回退；若会话支持 `session/close` 则立即关闭并在必要时回退至对应 CLI 目录探针如 `omp models --json`），受超时与进程组强杀约束，并在 `node.hello` 中上报 `capabilities.agents.<agent>.protocol = "acp"`。
+2. **JSON-RPC 2.0 over stdio 执行流**：`ACPDriver.Execute` 拉起配置的子进程，通过换行分隔的 JSON-RPC 2.0 帧在 `stdin` / `stdout` 上完成 `initialize` -> `session/new`（或携带既有 `native_session_id` 时调用 `session/load`）-> 按需调用 `session/set_config_option` / `session/set_model` 同步请求模型、`thought_level`（思考强度）及 `sandbox` / `mode` 权限隔离模式 -> `session/prompt`；将流式 `session/update` 通知映射为标准 `status` / `tool_use` / `turn_end` 事件与助手正文输出；收到 `hub.abort` 或达到 `timeout_sec` 时先发送 `session/cancel` 通知，随后沿统一进程组/Job Object 终止链路清理子进程树。
 3. **共享安全与状态机不变量**：`ACPDriver` 与 `CLIDriver` 复用同一套 `BuildSanitizedEnv`（剥离 `AHUB_TOKEN`，注入 `AHUB_RUN_ID`、`AHUB_THREAD_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH`）、`AHUB_RESULT_FILE` `0700` 临时产物沙箱与 `defer os.RemoveAll` 清理、跨平台防孤儿强杀、本地 `workdir` 互斥锁以及云端 8 态 `RunRecord` 生命周期。
 4. **明确不改动边界**：S1 试点仅覆盖 `ahub node serve` 受控执行面，**绝不改动 `ahub native-emit` 本地旁路 Hook 机制**，亦不强制将既有 5 家 CLI Agent 迁移至 ACP。
 

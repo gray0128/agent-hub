@@ -480,5 +480,6 @@ export interface BoardEvent {
 
 export interface NotifyPolicy {
   target: NotifyTarget;
+  channel_id?: string;
   events?: NotifyEvent[];
 }

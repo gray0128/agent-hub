@@ -1455,7 +1455,7 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 
 1. **零匹配投递记录（`total === 0`）**：
    - `native_events`：保留 `notify_status = 'skipped'`、`notify_error = 'NO_MATCHING_CHANNELS'`。该取值表示「按预期仅静默归集入库、未配置外发打断路由」的正常默认状态，而非投递故障；Web 主列表严禁将其渲染为异常告警横条（见 [05-web-frontend-spec.md](05-web-frontend-spec.md) §3.1）。
-   - `runs`：当 `notify.target === 'none'` 且无匹配路由规则或 Web Push 订阅时保持 `notify_status = 'none'`；当显式 `--notify`（`notify.target !== 'none'`）未通过 Fail-Closed 校验（例如发起方无有效 `client` Key Webhook）时，写入失败投递或保留 `'failed'`，**绝不静默吞错或回退至已退役的 `global_legacy` / `node_default`**。
+   - `runs`：当 `notify.target === 'none'` 且无匹配路由规则或 Web Push 订阅时保持 `notify_status = 'none'`；当 `notify.target === 'mute'` 时静默抑制三轨全部投递并保持 `notify_status = 'none'`；当 `notify.target === 'channel'`（仅 `admin` Scope）时按指定外部渠道 `notify.channel_id` 定向投递；当显式 `--notify`（`notify.target` 为 `'webhook'` / `'grok'` / `'channel'`）未通过 Fail-Closed 校验（例如发起方无有效 `client` Key Webhook 或指定渠道已禁用/不存在）时，写入失败投递或保留 `'failed'`，**绝不静默吞错或回退至已退役的 `global_legacy` / `node_default`**。
 2. **存在至少一条投递记录（`total >= 1`）**：
    - 存在任意 `queued > 0` -> `'queued'`。
    - `sent > 0 && failed === 0` -> `'sent'`。
@@ -1477,6 +1477,8 @@ D1 查询层与 Web Store 共享同一纯函数逻辑推导每条 `native_events
 - **去重优先级**：同一 `(source_kind, source_id, trigger_event, channel_kind, channel_id)` 按 `key` > `rule` 优先级去重，与 `notification_deliveries` 唯一键严格对齐。
 - **Fail-Closed 显影**：当匹配某条规则或显式 `--notify` 的目标通道已失效、已吊销或无权访问目标节点时，必须显式产出失败诊断（`failed` + `CHANNEL_UNBOUND_OR_REVOKED`），**即使同时存在其他健康渠道也绝不静默吞掉该失效告警**。
 - **`notify.target = 'none'` 语义**：仅关闭 Per-Key 回调轨（`route_mode = 'key'`），不影响管理员显式配置的 `rule` 与 `web_push` 轨。
+- **`notify.target = 'mute'` 语义**：显式关闭本次受控 `Run` 的全部三轨通知（`key`、`rule` 与 `web_push` 均不生成投递行）。
+- **`notify.target = 'channel'` 语义（仅限 `admin`）**：携带 `notify.channel_id`（`chn_...`）直接指定外部渠道（Bark / Discord）接收本次 `Run` 通知，**替代** Track 2 `notification_routes` 自动规则匹配（目标渠道已停用或失效时写入 Fail-Closed `failed` `CHANNEL_UNBOUND_OR_REVOKED`）；Track 3 `web_push` 仍独立生效。
 
 `web_push_subscriptions.event_filter_json` 与 `notification_routes.event_filter_json` 共用 8 项带来源前缀的 `PushEventFilterKey`，与投递账本 `notification_deliveries.trigger_event` 一一映射如下：
 

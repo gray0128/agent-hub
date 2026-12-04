@@ -493,3 +493,51 @@ test("channel and route parsers validate boundaries", () => {
   );
   assert.throws(() => parsePatchNotifyRouteRequest({}), /at least one field/);
 });
+
+test("parseCreateRunRequest validates mute and explicit channel notify policies", () => {
+  const muted = parseCreateRunRequest({
+    node_id: "macmini",
+    workdir: "demo",
+    agent: "agy",
+    prompt: "Silent task",
+    notify: { target: "mute" }
+  });
+  assert.deepEqual(muted.notify, { target: "mute" });
+
+  const explicit = parseCreateRunRequest({
+    node_id: "macmini",
+    workdir: "demo",
+    agent: "agy",
+    prompt: "Channel task",
+    notify: { target: "channel", channel_id: "chn_01M8RRP93EBK02XYT5JTB7CM10", events: ["done"] }
+  });
+  assert.deepEqual(explicit.notify, {
+    target: "channel",
+    channel_id: "chn_01M8RRP93EBK02XYT5JTB7CM10",
+    events: ["done"]
+  });
+
+  assert.throws(
+    () =>
+      parseCreateRunRequest({
+        node_id: "macmini",
+        workdir: "demo",
+        agent: "agy",
+        prompt: "Missing channel_id",
+        notify: { target: "channel" }
+      }),
+    /notify\.channel_id must be a valid external channel ID/
+  );
+
+  assert.throws(
+    () =>
+      parseCreateRunRequest({
+        node_id: "macmini",
+        workdir: "demo",
+        agent: "agy",
+        prompt: "Channel id on none",
+        notify: { target: "none", channel_id: "chn_01M8RRP93EBK02XYT5JTB7CM10" }
+      }),
+    /notify\.channel_id is only allowed when notify\.target is 'channel'/
+  );
+});

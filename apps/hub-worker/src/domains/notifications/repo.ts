@@ -16,6 +16,7 @@ import {
 } from "../../shared/notify-formatting";
 import {
   type ApiScope,
+  type AuthPrincipal,
   type BarkChannelSecret,
   type BarkNotifyChannelRecord,
   type DeliveriesSummary,
@@ -37,6 +38,7 @@ import {
   type NotificationDeliveryRecord,
   type NotifyChannelRecord,
   type NotifyEvent,
+  type NotifyPolicy,
   type NotifyRouteRecord,
   type NotifyStatus,
   type PushEventFilterKey,
@@ -54,6 +56,7 @@ import {
   matchesNotifyRoute,
   type NotificationCreatorKeyInput,
   type NotificationEventInput,
+  type NotificationExplicitChannelInput,
   type NotificationPlanPolicy,
   type NotificationRouteCandidateInput,
   type NotificationWebPushSubInput,
@@ -2071,6 +2074,86 @@ export async function listMatchingRouteDeliveryCandidates(
 // Unified Notification Fan-Out Executor (Single Planner: planNotificationDeliveries)
 // ---------------------------------------------------------------------------
 
+export async function assertExplicitNotifyChannelAllowed(
+  db: D1Database,
+  principal: AuthPrincipal,
+  notify: NotifyPolicy
+): Promise<void> {
+  if (notify.target !== "channel") {
+    return;
+  }
+  if (principal.scope !== "admin") {
+    throw new HubError(
+      403,
+      "FORBIDDEN_SCOPE",
+      "Explicit external notification channel selection requires admin scope."
+    );
+  }
+  const channelId = notify.channel_id ?? "";
+  if (!CHANNEL_ID_RE.test(channelId)) {
+    throw new HubError(400, "BAD_REQUEST", `Invalid notification channel ID '${channelId}'.`);
+  }
+  const row = await db
+    .prepare(`SELECT id FROM notification_channels WHERE id = ?1 LIMIT 1`)
+    .bind(channelId)
+    .first<{ id: string }>();
+  if (!row) {
+    throw new HubError(400, "BAD_REQUEST", `Notification channel '${channelId}' not found.`);
+  }
+}
+
+async function loadExplicitExternalChannelForPlanner(
+  db: D1Database,
+  channelId: string
+): Promise<NotificationExplicitChannelInput | null> {
+  if (!CHANNEL_ID_RE.test(channelId)) {
+    return null;
+  }
+  const row = await db
+    .prepare(
+      `SELECT c.id, c.kind, c.name, c.target_host, c.enabled,
+              c.discord_transport, c.discord_app_id,
+              da.enabled AS app_enabled, dk.revoked_at AS app_key_revoked_at, dk.scope AS app_key_scope
+       FROM notification_channels c
+       LEFT JOIN discord_apps da ON da.application_id = c.discord_app_id
+       LEFT JOIN api_keys dk ON dk.id = da.key_id
+       WHERE c.id = ?1 LIMIT 1`
+    )
+    .bind(channelId)
+    .first<{
+      id: string;
+      kind: ExternalNotifyChannelKind;
+      name: string;
+      target_host: string;
+      enabled: number;
+      discord_transport: DiscordTransport;
+      discord_app_id: string | null;
+      app_enabled: number | null;
+      app_key_revoked_at: string | null;
+      app_key_scope: ApiScope | null;
+    }>();
+  if (!row) {
+    return null;
+  }
+  let valid = row.enabled === 1;
+  if (valid && row.kind === "discord" && row.discord_transport === "bot") {
+    valid =
+      row.discord_app_id !== null &&
+      isDiscordAppValid({
+        enabled: row.app_enabled,
+        key_revoked_at: row.app_key_revoked_at,
+        scope: row.app_key_scope
+      });
+  }
+  return {
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    target_host: row.target_host,
+    valid
+  };
+}
+
 async function executePlannedDeliveries(
   db: D1Database,
   env: Env,
@@ -2078,6 +2161,7 @@ async function executePlannedDeliveries(
     event: NotificationEventInput;
     policy: NotificationPlanPolicy;
     creatorKey?: NotificationCreatorKeyInput | null;
+    explicitChannel?: NotificationExplicitChannelInput | null;
     nativeCooldown?: {
       agent: string;
       nativeSessionId: string;
@@ -2091,6 +2175,7 @@ async function executePlannedDeliveries(
 
   const plan = planNotificationDeliveries(params.event, params.policy, {
     creatorKey: params.creatorKey ?? null,
+    explicitChannel: params.explicitChannel ?? null,
     routes,
     webPushSubscriptions
   });
@@ -2280,6 +2365,11 @@ export async function enqueueRunNotificationIfNeeded(
     }
   }
 
+  const explicitChannel =
+    policy.target === "channel" && policy.channel_id
+      ? await loadExplicitExternalChannelForPlanner(db, policy.channel_id)
+      : null;
+
   const node = await getNodeById(db, run.node_id);
   const projectKey = resolveWorkspaceProjectKey(node?.workspaces ?? [], run.workdir);
 
@@ -2296,7 +2386,8 @@ export async function enqueueRunNotificationIfNeeded(
       creatorKeyScope: creatorKey?.scope ?? null
     },
     policy: { runNotify: policy },
-    creatorKey
+    creatorKey,
+    explicitChannel
   });
 
   if (result.insertedCount > 0) {

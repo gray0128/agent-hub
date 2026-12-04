@@ -948,7 +948,10 @@ export async function submitComposerPrompt(): Promise<void> {
       effort: wb.composer.effort || undefined,
       sandbox: wb.composer.sandbox,
       board_topic_id: wb.composer.boardTopicId || undefined,
-      notify: { target: wb.composer.notifyTarget },
+      notify:
+        wb.composer.notifyTarget === "channel" && wb.composer.notifyChannelId
+          ? { target: "channel", channel_id: wb.composer.notifyChannelId }
+          : { target: wb.composer.notifyTarget },
       prompt: promptText
     });
 

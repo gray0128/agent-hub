@@ -4,6 +4,7 @@ import type {
   ActiveDeliveryChannelKind,
   ActiveNotificationRouteMode,
   ApiScope,
+  ExternalNotifyChannelKind,
   NativeEventKind,
   NotifyEvent,
   NotifyPolicy,
@@ -86,8 +87,17 @@ export interface NotificationWebPushSubInput {
   revoked_at: string | null;
 }
 
+export interface NotificationExplicitChannelInput {
+  id: string;
+  kind: ExternalNotifyChannelKind;
+  name: string;
+  target_host: string;
+  valid: boolean;
+}
+
 export interface NotificationPlanContext {
   creatorKey?: NotificationCreatorKeyInput | null;
+  explicitChannel?: NotificationExplicitChannelInput | null;
   routes: readonly NotificationRouteCandidateInput[];
   webPushSubscriptions: readonly NotificationWebPushSubInput[];
 }
@@ -110,7 +120,7 @@ export interface NotificationPlanResult {
 }
 
 export function shouldNotifyOnEvent(policy: NotifyPolicy, event: NotifyEvent): boolean {
-  if (policy.target === "none") return false;
+  if (policy.target === "none" || policy.target === "mute") return false;
   if (!policy.events || policy.events.length === 0) return true;
   return policy.events.includes(event);
 }
@@ -218,10 +228,49 @@ export function planNotificationDeliveries(
     deliveries.push(item);
   };
 
-  // Track 1: Per-Key callback (`route_mode = 'key'`) — controlled runs with explicit --notify
+  // Track 1: Per-Key callback (`route_mode = 'key'`) or Admin explicit channel (`target = 'channel'`)
+  let suppressTrack2RulesForExplicitChannel = false;
   if (event.sourceKind === "run") {
     const runPolicy: NotifyPolicy = policy.runNotify ?? { target: "none" };
-    if (shouldNotifyOnEvent(runPolicy, event.triggerEvent)) {
+    if (runPolicy.target === "mute") {
+      return {
+        filterKey,
+        deliveries: [],
+        explicitNotifyFailedClosed: false
+      };
+    }
+    if (runPolicy.target === "channel") {
+      suppressTrack2RulesForExplicitChannel = true;
+      if (shouldNotifyOnEvent(runPolicy, event.triggerEvent)) {
+        const ch = ctx.explicitChannel ?? null;
+        if (ch && ch.valid) {
+          pushUnique({
+            channelKind: ch.kind,
+            channelId: ch.id,
+            channelLabel: ch.name || ch.id,
+            targetHost: ch.target_host || "",
+            routeMode: "rule",
+            initialStatus: "queued",
+            errorCode: "",
+            errorMessage: ""
+          });
+        } else {
+          explicitNotifyFailedClosed = true;
+          const fallbackId = runPolicy.channel_id || ch?.id || "unbound_channel";
+          pushUnique({
+            channelKind: ch?.kind ?? "discord",
+            channelId: fallbackId,
+            channelLabel: ch?.name || fallbackId,
+            targetHost: ch?.target_host || "",
+            routeMode: "rule",
+            initialStatus: "failed",
+            errorCode: "CHANNEL_UNBOUND_OR_REVOKED",
+            errorMessage:
+              "Selected external notification channel is missing, disabled, or invalid."
+          });
+        }
+      }
+    } else if (shouldNotifyOnEvent(runPolicy, event.triggerEvent)) {
       const creatorKey = ctx.creatorKey ?? null;
       const isClientCreator =
         event.createdByKeyId !== null &&
@@ -273,7 +322,8 @@ export function planNotificationDeliveries(
   }
 
   // Track 2: Unified routing rules (`route_mode = 'rule'`)
-  const allowRules = event.sourceKind !== "run" || event.depth === 0;
+  const allowRules =
+    event.sourceKind !== "run" || (event.depth === 0 && !suppressTrack2RulesForExplicitChannel);
   if (allowRules) {
     const matchCtx: NotifyRouteMatchContext =
       event.sourceKind === "board_message"

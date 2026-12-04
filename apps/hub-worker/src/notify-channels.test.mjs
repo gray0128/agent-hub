@@ -1039,3 +1039,151 @@ test("normalizeLocalFileMarkdownLinks and truncateMarkdownSafe handle FILE:// li
   const tinyFallback = formatMarkdownForDiscord("Read [guide](https://example.com/very/long/path)", 15);
   assert.equal(tinyFallback, "Read…");
 });
+
+test("run notify policies support mute suppression and admin explicit external channel selection", async () => {
+  const { planNotificationDeliveries } = await import("./domains/notifications/planner.ts");
+
+  const baseEvent = {
+    sourceKind: "run",
+    sourceId: "run_01PLAN",
+    triggerEvent: "done",
+    nodeId: "macmini",
+    workdir: "/workspace/agent-hub",
+    projectKey: "agent-hub",
+    depth: 0,
+    createdByKeyId: null,
+    creatorKeyScope: null
+  };
+  const sharedCtx = {
+    routes: [
+      {
+        id: "nrt_01RULE",
+        name: "Default Bark Route",
+        node_id: "macmini",
+        project_match: "",
+        channel_kind: "bark",
+        channel_id: "chn_01BARK",
+        channel_label: "My Bark",
+        channel_target_host: "bark.example.com",
+        channel_valid: true,
+        event_filter: ["run_done", "run_failed"],
+        enabled: true
+      }
+    ],
+    webPushSubscriptions: [
+      {
+        id: "wps_01PUSH",
+        label: "Browser",
+        endpoint_host: "push.example.com",
+        node_filter: [],
+        event_filter: ["run_done", "run_failed"],
+        enabled: true,
+        revoked_at: null
+      }
+    ]
+  };
+
+  // 1. mute suppresses Track 1, Track 2 (routes), and Track 3 (web_push)
+  const mutedPlan = planNotificationDeliveries(baseEvent, { runNotify: { target: "mute" } }, sharedCtx);
+  assert.equal(mutedPlan.deliveries.length, 0);
+  assert.equal(mutedPlan.explicitNotifyFailedClosed, false);
+
+  // 2. target="channel" targets only the chosen channel (skipping unrelated Track 2 routes) while keeping web_push
+  const explicitPlan = planNotificationDeliveries(
+    baseEvent,
+    { runNotify: { target: "channel", channel_id: "chn_01DISC" } },
+    {
+      ...sharedCtx,
+      explicitChannel: {
+        id: "chn_01DISC",
+        kind: "discord",
+        name: "Ops Discord",
+        target_host: "discord.com",
+        valid: true
+      }
+    }
+  );
+  assert.deepEqual(
+    explicitPlan.deliveries.map((d) => ({ kind: d.channelKind, id: d.channelId, status: d.initialStatus })),
+    [
+      { kind: "discord", id: "chn_01DISC", status: "queued" },
+      { kind: "web_push", id: "wps_01PUSH", status: "queued" }
+    ]
+  );
+
+  // 3. Disabled/invalid explicit channel fails closed
+  const brokenPlan = planNotificationDeliveries(
+    baseEvent,
+    { runNotify: { target: "channel", channel_id: "chn_01DISC" } },
+    {
+      ...sharedCtx,
+      explicitChannel: {
+        id: "chn_01DISC",
+        kind: "discord",
+        name: "Ops Discord",
+        target_host: "discord.com",
+        valid: false
+      }
+    }
+  );
+  assert.equal(brokenPlan.explicitNotifyFailedClosed, true);
+  assert.equal(brokenPlan.deliveries[0].initialStatus, "failed");
+  assert.equal(brokenPlan.deliveries[0].errorCode, "CHANNEL_UNBOUND_OR_REVOKED");
+
+  // 4. End-to-end API authorization: client scope cannot use target="channel", admin requires existing channel_id
+  const h = createTestHarness();
+  const { adminTok, clientTok } = await seedNodesAndTokens(h);
+  await upsertNodeHello(h.db, "macmini", {
+    version: "0.5.2",
+    os: "darwin",
+    arch: "arm64",
+    max_concurrency: 4,
+    capabilities: {
+      agents: { agy: { enabled: true, available: true, protocol: "acp", catalog_status: "ready", models: [] } }
+    },
+    workspaces: [{ key: "agent-hub", path: "/Users/demo/workspace/agent-hub" }]
+  });
+  const chResp = await h.callApi("POST", "/api/v1/notify-channels", adminTok, {
+    kind: "discord",
+    name: "Ops Discord",
+    webhook_url: "https://discord.com/api/webhooks/123456/secret-token"
+  });
+  assert.equal(chResp.status, 201);
+  const channelId = chResp.json.channel.id;
+
+  const clientRejected = await h.callApi("POST", "/api/v1/runs", clientTok, {
+    node_id: "macmini",
+    workdir: "agent-hub",
+    agent: "agy",
+    prompt: "Check scope",
+    notify: { target: "channel", channel_id: channelId }
+  });
+  assert.equal(clientRejected.status, 403);
+  assert.equal(clientRejected.json.error.code, "FORBIDDEN_SCOPE");
+
+  const missingCh = await h.callApi("POST", "/api/v1/runs", adminTok, {
+    node_id: "macmini",
+    workdir: "agent-hub",
+    agent: "agy",
+    prompt: "Check missing channel",
+    notify: { target: "channel", channel_id: "chn_01MISSING999999" }
+  });
+  assert.equal(missingCh.status, 400);
+
+  const okCh = await h.callApi("POST", "/api/v1/runs", adminTok, {
+    node_id: "macmini",
+    workdir: "agent-hub",
+    agent: "agy",
+    prompt: "Deliver to chosen channel",
+    notify: { target: "channel", channel_id: channelId }
+  });
+  assert.equal(okCh.status, 202);
+  const okMute = await h.callApi("POST", "/api/v1/runs", adminTok, {
+    node_id: "macmini",
+    workdir: "agent-hub",
+    agent: "agy",
+    prompt: "Mute all notifications",
+    notify: { target: "mute" }
+  });
+  assert.equal(okMute.status, 202);
+});

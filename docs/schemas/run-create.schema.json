@@ -127,8 +127,13 @@
       "properties": {
         "target": {
           "type": "string",
-          "enum": ["none", "grok", "webhook"],
+          "enum": ["none", "mute", "channel", "grok", "webhook"],
           "default": "none"
+        },
+        "channel_id": {
+          "type": "string",
+          "pattern": "^chn_[A-Za-z0-9]+$",
+          "description": "Explicit external notification channel ID (admin-only, required when target is 'channel')."
         },
         "events": {
           "type": "array",
@@ -138,7 +143,21 @@
           },
           "uniqueItems": true
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "target": { "const": "channel" } },
+            "required": ["target"]
+          },
+          "then": {
+            "required": ["channel_id"]
+          },
+          "else": {
+            "not": { "required": ["channel_id"] }
+          }
+        }
+      ]
     }
   },
   "allOf": [
