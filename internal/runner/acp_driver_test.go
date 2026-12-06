@@ -204,6 +204,7 @@ func TestACPHelperProcess(t *testing.T) {
 						"configOptions": []map[string]interface{}{
 							{"id": "mode", "name": "Permission Mode", "category": "mode", "type": "select", "currentValue": "fullAccess", "options": []map[string]interface{}{
 								{"value": "default", "name": "Always Ask"},
+								{"value": "auto", "name": "Auto"},
 								{"value": "fullAccess", "name": "Full Access"},
 							}},
 							{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "deepseek-v4.1-flash", "options": []map[string]interface{}{
@@ -357,6 +358,67 @@ func TestACPHelperProcess(t *testing.T) {
 					},
 				})
 				// Block waiting for session/cancel or kill
+				continue
+			}
+
+			if mode == "coalesce" {
+				for i := 0; i < 25; i++ {
+					writeLine(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]interface{}{
+							"sessionId": activeSessionID,
+							"update": map[string]interface{}{
+								"sessionUpdate": "agent_thought_chunk",
+								"content":       map[string]interface{}{"type": "text", "text": fmt.Sprintf("thought-%02d ", i)},
+							},
+						},
+					})
+				}
+				for i := 0; i < 3; i++ {
+					writeLine(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]interface{}{
+							"sessionId": activeSessionID,
+							"update": map[string]interface{}{
+								"sessionUpdate": "tool_call_update",
+								"toolCallId":    "tc_empty",
+							},
+						},
+					})
+				}
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]interface{}{
+						"sessionId": activeSessionID,
+						"update": map[string]interface{}{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "tc_real",
+							"title":         "bash",
+							"status":        "completed",
+						},
+					},
+				})
+				for i := 0; i < 25; i++ {
+					writeLine(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]interface{}{
+							"sessionId": activeSessionID,
+							"update": map[string]interface{}{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]interface{}{"type": "text", "text": fmt.Sprintf("word-%02d ", i)},
+							},
+						},
+					})
+				}
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]interface{}{"stopReason": "end_turn"},
+				})
 				continue
 			}
 
@@ -843,6 +905,73 @@ func TestACPDriverLiveProbeFromEnv(t *testing.T) {
 		info.ProtocolVersion, info.AgentName, info.AgentVersion, info.LoadSession, cap)
 }
 
+func TestACPDriverLiveExecuteFromEnv(t *testing.T) {
+	cmdPath := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_EXEC_CMD"))
+	if cmdPath == "" {
+		t.Skip("set AHUB_LIVE_ACP_EXEC_CMD (and optional AHUB_LIVE_ACP_ARGS / AHUB_LIVE_ACP_AGENT / AHUB_LIVE_ACP_MODEL / AHUB_LIVE_ACP_EFFORT) to run live ACP execute")
+	}
+	var args []string
+	if rawArgs := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_ARGS")); rawArgs != "" {
+		args = strings.Fields(rawArgs)
+	}
+	agentName := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_AGENT"))
+	if agentName == "" {
+		agentName = "codebuddy"
+	}
+	model := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_MODEL"))
+	effort := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_EFFORT"))
+	prompt := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_PROMPT"))
+	if prompt == "" {
+		prompt = "Run `git rev-parse --short HEAD` via Bash tool and reply with only the hash."
+	}
+	workdir := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_WORKDIR"))
+	if workdir == "" {
+		workdir, _ = os.Getwd()
+	}
+
+	var mu sync.Mutex
+	var events []string
+	res := NewACPDriver(agentName).Execute(context.Background(), RunSpec{
+		Run: api.RunRecord{
+			ID:         "run_live_acp_exec",
+			Agent:      agentName,
+			Workdir:    workdir,
+			Model:      model,
+			Effort:     effort,
+			Sandbox:    true,
+			Prompt:     prompt,
+			TimeoutSec: 45,
+		},
+		AgentName: agentName,
+		AgentConfig: config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  cmdPath,
+			Args:     args,
+		},
+		Workdir: workdir,
+	}, SinkFromCallbacks(Callbacks{
+		OnEvent: func(kind string, payload map[string]interface{}) {
+			b, _ := json.Marshal(payload)
+			mu.Lock()
+			events = append(events, fmt.Sprintf("%s %s", kind, string(b)))
+			mu.Unlock()
+		},
+	}))
+
+	t.Logf("live ACP exec result: status=%s errCode=%s errMsg=%q durationMs=%d events=%d sid=%s output=%q",
+		res.Status, res.ErrorCode, res.ErrorMessage, res.DurationMs, len(events), res.NativeSessionID, res.OutputMD)
+	for i, ev := range events {
+		t.Logf("  event %02d: %s", i+1, ev)
+	}
+	if res.Status != "done" {
+		t.Fatalf("expected live ACP run done, got %+v", res)
+	}
+	if len(events) > 15 {
+		t.Fatalf("expected compact coalesced events (<=15), got %d", len(events))
+	}
+}
+
 func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wrapper test skipped on windows")
@@ -892,11 +1021,14 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 		`"configId":"model","sessionId":"ses_new_001","value":"glm-5.4"`,
 		`"configId":"thought_level","sessionId":"ses_new_001","value":"max"`,
 		`"configId":"sandbox","sessionId":"ses_new_001","value":"true"`,
-		`"configId":"mode","sessionId":"ses_new_001","value":"default"`,
+		`"configId":"mode","sessionId":"ses_new_001","value":"auto"`,
 	} {
 		if !strings.Contains(string(cbLogText), wantSub) {
 			t.Fatalf("expected codebuddy log to contain %s, log=%s", wantSub, string(cbLogText))
 		}
+	}
+	if strings.Contains(string(cbLogText), `"configId":"mode","sessionId":"ses_new_001","value":"default"`) {
+		t.Fatalf("did not expect sandbox mode to downgrade to interactive default, log=%s", string(cbLogText))
 	}
 
 	// 2. Agy ACP: expanded stem-effort derivation, session/close during probe, compound default split on execute
@@ -932,5 +1064,152 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	})
 	if err == nil || authCap.Available || authCap.CatalogStatus != "fallback" {
 		t.Fatalf("expected -32000 auth error to mark probe unavailable/fallback, got cap=%+v err=%v", authCap, err)
+	}
+}
+
+func TestACPDriverSelectSandboxMode(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		currentMode string
+		options     []acpConfigOptionEntry
+		sandbox     bool
+		want        string
+	}{
+		{
+			name:        "codebuddy_sandbox_picks_auto_over_default",
+			currentMode: "fullAccess",
+			options: []acpConfigOptionEntry{
+				{Value: "default"},
+				{Value: "acceptEdits"},
+				{Value: "auto"},
+				{Value: "fullAccess"},
+			},
+			sandbox: true,
+			want:    "auto",
+		},
+		{
+			name:        "agy_sandbox_picks_auto",
+			currentMode: "default",
+			options: []acpConfigOptionEntry{
+				{Value: "default"},
+				{Value: "accept-edits"},
+				{Value: "auto"},
+				{Value: "plan"},
+			},
+			sandbox: true,
+			want:    "auto",
+		},
+		{
+			name:        "opencode_sandbox_keeps_build",
+			currentMode: "build",
+			options: []acpConfigOptionEntry{
+				{Value: "build"},
+				{Value: "plan"},
+			},
+			sandbox: true,
+			want:    "",
+		},
+		{
+			name:        "fullAccess_falls_back_to_acceptEdits_when_no_auto",
+			currentMode: "fullAccess",
+			options: []acpConfigOptionEntry{
+				{Value: "default"},
+				{Value: "acceptEdits"},
+				{Value: "fullAccess"},
+			},
+			sandbox: true,
+			want:    "acceptEdits",
+		},
+		{
+			name:        "fullAccess_with_only_default_never_downgrades_to_default",
+			currentMode: "fullAccess",
+			options: []acpConfigOptionEntry{
+				{Value: "default"},
+				{Value: "fullAccess"},
+			},
+			sandbox: true,
+			want:    "",
+		},
+		{
+			name:        "no_sandbox_leaves_mode_unchanged",
+			currentMode: "fullAccess",
+			options: []acpConfigOptionEntry{
+				{Value: "default"},
+				{Value: "auto"},
+				{Value: "fullAccess"},
+			},
+			sandbox: false,
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := selectACPSandboxMode(tc.currentMode, tc.options, tc.sandbox)
+			if got != tc.want {
+				t.Fatalf("selectACPSandboxMode(%q, ..., %v) = %q, want %q", tc.currentMode, tc.sandbox, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestACPDriverCoalescesStreamingChunksAndSkipsEmptyToolUpdates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wrapper test skipped on windows")
+	}
+	t.Parallel()
+	tmpDir := t.TempDir()
+	wrapper := writeACPMockWrapper(t, tmpDir, "coalesce", "", "")
+
+	var thoughtEvents int
+	var deltaEvents int
+	var toolResultEvents int
+	res := NewACPDriver("codebuddy").Execute(context.Background(), RunSpec{
+		Run: api.RunRecord{
+			ID:         "run_coalesce",
+			Agent:      "codebuddy",
+			Workdir:    tmpDir,
+			Sandbox:    true,
+			Prompt:     "Emit rapid streaming chunks",
+			TimeoutSec: 15,
+		},
+		AgentName:   "codebuddy",
+		AgentConfig: config.AgentConfig{Enabled: true, Protocol: config.AgentProtocolACP, Command: wrapper},
+		Workdir:     tmpDir,
+	}, SinkFromCallbacks(Callbacks{
+		OnEvent: func(kind string, payload map[string]interface{}) {
+			if kind != "status" {
+				return
+			}
+			switch payload["stage"] {
+			case "thought":
+				thoughtEvents++
+			case "text_delta":
+				deltaEvents++
+			case "tool_result":
+				toolResultEvents++
+			}
+		},
+	}))
+
+	if res.Status != "done" {
+		t.Fatalf("expected done, got %+v", res)
+	}
+	var wantOut strings.Builder
+	for i := 0; i < 25; i++ {
+		wantOut.WriteString(fmt.Sprintf("word-%02d ", i))
+	}
+	if res.OutputMD != wantOut.String() {
+		t.Fatalf("expected lossless OutputMD %q, got %q", wantOut.String(), res.OutputMD)
+	}
+	if thoughtEvents < 1 || thoughtEvents > 3 {
+		t.Fatalf("expected 1..3 coalesced thought events, got %d", thoughtEvents)
+	}
+	if deltaEvents < 1 || deltaEvents > 3 {
+		t.Fatalf("expected 1..3 coalesced text_delta events, got %d", deltaEvents)
+	}
+	if toolResultEvents != 1 {
+		t.Fatalf("expected 1 completed tool_result event (empty updates skipped), got %d", toolResultEvents)
 	}
 }

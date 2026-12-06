@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	acpProtocolVersion    = 1
-	acpDefaultClientName  = "ahub"
-	acpCancelGraceTimeout = 500 * time.Millisecond
+	acpProtocolVersion       = 1
+	acpDefaultClientName     = "ahub"
+	acpCancelGraceTimeout    = 500 * time.Millisecond
+	acpChunkCoalesceInterval = 350 * time.Millisecond
+	acpChunkCoalesceMaxBytes = 512
 )
 
 // ACPInitializeInfo holds protocol metadata extracted from an ACP initialize response.
@@ -598,6 +600,28 @@ func optionEntryContains(entries []acpConfigOptionEntry, target string) bool {
 	return false
 }
 
+// selectACPSandboxMode chooses the safest non-interactive ACP mode when sandbox execution is enabled.
+// It prefers "auto" (runs workspace/safe commands inside the sandbox without interactive prompts),
+// falls back from permissive modes ("fullAccess"/"bypassPermissions") to edit-auto-approve modes,
+// and never downgrades to "default" (Always Ask) because headless rejection aborts ACP prompts.
+func selectACPSandboxMode(currentMode string, options []acpConfigOptionEntry, sandbox bool) string {
+	if !sandbox {
+		return ""
+	}
+	if optionEntryContains(options, "auto") {
+		return "auto"
+	}
+	if currentMode == "fullAccess" || currentMode == "bypassPermissions" {
+		if optionEntryContains(options, "acceptEdits") {
+			return "acceptEdits"
+		}
+		if optionEntryContains(options, "accept-edits") {
+			return "accept-edits"
+		}
+	}
+	return ""
+}
+
 func buildACPExecArgs(agentName string, run api.RunRecord, agentCfg config.AgentConfig) []string {
 	args := make([]string, 0, len(agentCfg.Args)+2)
 	args = append(args, agentCfg.Args...)
@@ -978,15 +1002,19 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		})
 	}()
 
+	coalescer := newACPChunkCoalescer(emitEvent, acpChunkCoalesceInterval, acpChunkCoalesceMaxBytes)
+	defer coalescer.Close()
+
 	var conn *acpStdioConn
 	onNotification := func(method string, params json.RawMessage) {
 		if method != "session/update" {
 			return
 		}
-		handleACPSessionUpdate(params, &mu, &outputBuf, emitEvent)
+		handleACPSessionUpdate(params, &mu, &outputBuf, coalescer, emitEvent)
 	}
 	onRequest := func(id json.RawMessage, method string, params json.RawMessage) {
 		if method == "session/request_permission" {
+			coalescer.Flush()
 			handleACPPermissionRequest(conn, id, params, spec.Run.Sandbox, emitEvent)
 			return
 		}
@@ -1034,6 +1062,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 
 	buildContextAbortResult := func() Result {
 		shutdownChild(true, 5*time.Second)
+		coalescer.Close()
 		durationMs := time.Since(startedAt).Milliseconds()
 		mu.Lock()
 		out := outputBuf.String()
@@ -1076,6 +1105,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 
 	buildFailureResult := func(code, errMsg string) Result {
 		shutdownChild(false, 2*time.Second)
+		coalescer.Close()
 		durationMs := time.Since(startedAt).Milliseconds()
 		mu.Lock()
 		out := outputBuf.String()
@@ -1282,11 +1312,11 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		}
 	}
 
-	if spec.Run.Sandbox && modeConfigOptionID != "" && (currentMode == "fullAccess" || currentMode == "bypassPermissions") && optionEntryContains(modeOptions, "default") {
+	if wantMode := selectACPSandboxMode(currentMode, modeOptions, spec.Run.Sandbox); modeConfigOptionID != "" && wantMode != "" && wantMode != currentMode {
 		_, _, _ = conn.call(runCtx, "session/set_config_option", map[string]interface{}{
 			"sessionId": activeSessionID,
 			"configId":  modeConfigOptionID,
-			"value":     "default",
+			"value":     wantMode,
 		})
 	}
 
@@ -1346,6 +1376,8 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 		_ = json.Unmarshal(promptRaw, &promptRes)
 	}
 
+	coalescer.Flush()
+
 	turnEndPayload := map[string]interface{}{}
 	if promptRes.StopReason != "" {
 		turnEndPayload["stop_reason"] = promptRes.StopReason
@@ -1359,6 +1391,7 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	emitEvent("turn_end", turnEndPayload)
 
 	shutdownChild(false, 2*time.Second)
+	coalescer.Close()
 	durationMs := time.Since(startedAt).Milliseconds()
 
 	mu.Lock()
@@ -1399,10 +1432,122 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	}
 }
 
+type acpChunkCoalescer struct {
+	mu       sync.Mutex
+	emit     func(kind string, payload map[string]interface{})
+	interval time.Duration
+	maxBytes int
+	kind     string
+	buf      strings.Builder
+	timer    *time.Timer
+	closed   bool
+}
+
+func newACPChunkCoalescer(emit func(kind string, payload map[string]interface{}), interval time.Duration, maxBytes int) *acpChunkCoalescer {
+	if interval <= 0 {
+		interval = acpChunkCoalesceInterval
+	}
+	if maxBytes <= 0 {
+		maxBytes = acpChunkCoalesceMaxBytes
+	}
+	return &acpChunkCoalescer{
+		emit:     emit,
+		interval: interval,
+		maxBytes: maxBytes,
+	}
+}
+
+func (c *acpChunkCoalescer) Add(stage, text string) {
+	if c == nil || text == "" {
+		return
+	}
+	var flushKind, flushText string
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if c.kind != "" && c.kind != stage {
+		flushKind, flushText = c.drainLocked()
+	}
+	c.kind = stage
+	c.buf.WriteString(text)
+	if c.buf.Len() >= c.maxBytes {
+		k2, t2 := c.drainLocked()
+		c.mu.Unlock()
+		c.emitCoalesced(flushKind, flushText)
+		c.emitCoalesced(k2, t2)
+		return
+	}
+	if c.timer == nil {
+		c.timer = time.AfterFunc(c.interval, c.Flush)
+	}
+	c.mu.Unlock()
+	c.emitCoalesced(flushKind, flushText)
+}
+
+func (c *acpChunkCoalescer) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	kind, text := c.drainLocked()
+	c.mu.Unlock()
+	c.emitCoalesced(kind, text)
+}
+
+func (c *acpChunkCoalescer) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	kind, text := c.drainLocked()
+	c.mu.Unlock()
+	c.emitCoalesced(kind, text)
+}
+
+func (c *acpChunkCoalescer) drainLocked() (string, string) {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.buf.Len() == 0 {
+		c.kind = ""
+		return "", ""
+	}
+	kind := c.kind
+	text := c.buf.String()
+	c.kind = ""
+	c.buf.Reset()
+	return kind, text
+}
+
+func (c *acpChunkCoalescer) emitCoalesced(stage, text string) {
+	if c.emit == nil || text == "" {
+		return
+	}
+	switch stage {
+	case "text_delta":
+		c.emit("status", map[string]interface{}{
+			"stage": "text_delta",
+			"delta": truncateStr(text, 512),
+		})
+	case "thought":
+		if trimmed := strings.TrimSpace(text); trimmed != "" {
+			c.emit("status", map[string]interface{}{
+				"stage":   "thought",
+				"summary": truncateStr(trimmed, 512),
+			})
+		}
+	}
+}
+
 func handleACPSessionUpdate(
 	rawParams json.RawMessage,
 	mu *sync.Mutex,
 	outputBuf *strings.Builder,
+	coalescer *acpChunkCoalescer,
 	emitEvent func(kind string, payload map[string]interface{}),
 ) {
 	var params acpSessionUpdateParams
@@ -1427,10 +1572,7 @@ func handleACPSessionUpdate(
 			mu.Lock()
 			outputBuf.WriteString(text)
 			mu.Unlock()
-			emitEvent("status", map[string]interface{}{
-				"stage": "text_delta",
-				"delta": truncateStr(text, 512),
-			})
+			coalescer.Add("text_delta", text)
 		}
 
 	case "agent_thought_chunk":
@@ -1440,14 +1582,12 @@ func handleACPSessionUpdate(
 				text = t
 			}
 		}
-		if strings.TrimSpace(text) != "" {
-			emitEvent("status", map[string]interface{}{
-				"stage":   "thought",
-				"summary": truncateStr(strings.TrimSpace(text), 512),
-			})
+		if text != "" {
+			coalescer.Add("thought", text)
 		}
 
 	case "tool_call":
+		coalescer.Flush()
 		toolCallID, _ := stringField(update, "toolCallId", "id")
 		title, _ := stringField(update, "title", "name")
 		kind, _ := stringField(update, "kind")
@@ -1465,6 +1605,7 @@ func handleACPSessionUpdate(
 		emitEvent("tool_use", payload)
 
 	case "tool_call_update":
+		coalescer.Flush()
 		toolCallID, _ := stringField(update, "toolCallId", "id")
 		title, _ := stringField(update, "title", "name")
 		status, _ := stringField(update, "status")
@@ -1486,6 +1627,9 @@ func handleACPSessionUpdate(
 			emitEvent("stderr_warn", payload)
 			return
 		}
+		if status == "" && title == "" {
+			return
+		}
 		payload := map[string]interface{}{"stage": "tool_result"}
 		if toolCallID != "" {
 			payload["tool_call_id"] = toolCallID
@@ -1499,6 +1643,7 @@ func handleACPSessionUpdate(
 		emitEvent("status", payload)
 
 	case "plan":
+		coalescer.Flush()
 		entriesCount := 0
 		if entries, ok := update["entries"].([]interface{}); ok {
 			entriesCount = len(entries)
@@ -1509,6 +1654,7 @@ func handleACPSessionUpdate(
 		})
 
 	case "current_mode_update":
+		coalescer.Flush()
 		modeID, _ := stringField(update, "currentModeId", "modeId")
 		payload := map[string]interface{}{"stage": "current_mode_update"}
 		if modeID != "" {
