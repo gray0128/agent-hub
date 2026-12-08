@@ -8,3 +8,4 @@ allowBuilds:
   workerd: true
   "@tailwindcss/oxide": true
   sharp: true
+  protobufjs: false

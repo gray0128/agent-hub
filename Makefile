@@ -4,6 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build-go build-fakeagent build-cross build-web build-web-eval \
+	build-discord-bot test-discord-bot \
 	test-unit _test-go _test-contracts _test-worker _test-web \
 	eval-immutability eval-schema lint-hygiene eval-selftest \
 	eval-fast eval-substrate eval-contract eval-agent eval-live \
@@ -33,6 +34,12 @@ build-web:
 build-web-eval:
 	VITE_AHUB_EVAL=1 pnpm --filter @ahub/web build
 	@test -d apps/web/dist-eval/assets || { echo "ERROR: apps/web/dist-eval/assets not found" >&2; exit 1; }
+
+build-discord-bot:
+	pnpm --filter @ahub/discord-bot build
+
+test-discord-bot:
+	pnpm --filter @ahub/discord-bot test
 
 _test-go:
 	go test ./cmd/... ./internal/...
