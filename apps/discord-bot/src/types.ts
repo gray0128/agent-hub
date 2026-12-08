@@ -27,6 +27,7 @@ export interface BotConfig {
   readonly allowedUserIds: readonly string[];
   readonly allowedGuildIds: readonly string[];
   readonly allowedChannelIds: readonly string[];
+  readonly autoThreadChannelIds?: readonly string[];
   readonly allowDm: boolean;
   readonly threadAutoArchiveMinutes: 1440 | 10080;
   readonly ahubUrl: string;

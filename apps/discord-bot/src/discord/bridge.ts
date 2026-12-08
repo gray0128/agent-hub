@@ -147,6 +147,12 @@ export interface DiscordChannelLike extends DiscordSendTarget {
   };
 }
 
+export interface DiscordMentionedRoleLike {
+  readonly id: string;
+  readonly managed?: boolean;
+  readonly tags?: { readonly botId?: string | null } | null;
+}
+
 export interface DiscordMessageLike {
   readonly id: string;
   readonly content: string;
@@ -157,7 +163,9 @@ export interface DiscordMessageLike {
   readonly channelId: string;
   readonly channel: DiscordChannelLike;
   readonly mentions?: {
+    readonly everyone?: boolean;
     readonly users?: { has(id: string): boolean };
+    readonly roles?: { values(): IterableIterator<DiscordMentionedRoleLike> };
     has?(target: string, opts?: { ignoreEveryone?: boolean; ignoreRoles?: boolean; ignoreRepliedUser?: boolean }): boolean;
   };
   readonly attachments?: {
@@ -184,26 +192,54 @@ export interface DiscordInteractionLike {
   }): Promise<unknown>;
 }
 
+export function findManagedBotRoleIds(message: DiscordMessageLike, botUserId: string): string[] {
+  if (!botUserId || !message.mentions?.roles) return [];
+  const ids: string[] = [];
+  for (const role of message.mentions.roles.values()) {
+    if (role.managed === true && role.tags?.botId === botUserId && SNOWFLAKE_RE.test(role.id)) {
+      ids.push(role.id);
+    }
+  }
+  return ids;
+}
+
 export function isBotMentioned(message: DiscordMessageLike, botUserId: string): boolean {
   if (!botUserId) return false;
   if (typeof message.mentions?.has === "function") {
-    return message.mentions.has(botUserId, {
-      ignoreEveryone: true,
-      ignoreRoles: true,
-      ignoreRepliedUser: true
-    });
+    if (
+      message.mentions.has(botUserId, {
+        ignoreEveryone: true,
+        ignoreRoles: true,
+        ignoreRepliedUser: true
+      })
+    ) {
+      return true;
+    }
+  } else if (message.mentions?.users?.has(botUserId)) {
+    return true;
   }
-  if (message.mentions?.users?.has(botUserId)) {
+  if (findManagedBotRoleIds(message, botUserId).length > 0) {
     return true;
   }
   const mentionRe = new RegExp(`<@!?${botUserId}>`);
   return mentionRe.test(message.content);
 }
 
-export function stripBotMention(content: string, botUserId: string): string {
-  if (!botUserId) return content.trim();
-  const mentionRe = new RegExp(`<@!?${botUserId}>`, "g");
-  return content.replace(mentionRe, "").trim();
+export function stripBotMention(
+  content: string,
+  botUserId: string,
+  managedBotRoleIds: readonly string[] = []
+): string {
+  let out = content;
+  if (botUserId) {
+    out = out.replace(new RegExp(`<@!?${botUserId}>`, "g"), "");
+  }
+  for (const roleId of managedBotRoleIds) {
+    if (SNOWFLAKE_RE.test(roleId)) {
+      out = out.replace(new RegExp(`<@&${roleId}>`, "g"), "");
+    }
+  }
+  return out.trim();
 }
 
 export function buildThreadTitle(rawText: string): string {
@@ -489,10 +525,14 @@ export function createDiscordBridge(deps: DiscordBridgeDeps): DiscordBridge {
       const mentioned = isBotMentioned(message, botUserId);
       const isThread = message.channel.isThread();
       const existingThread = deps.repo.getThreadByChannelId(message.channelId);
+      const autoThreadInChannel =
+        !isThread &&
+        !message.mentions?.everyone &&
+        (deps.config.autoThreadChannelIds?.includes(message.channelId) ?? false);
 
       // Route gating before any DB writes or LLM calls
       if (!access.isDm) {
-        if (!isThread && !mentioned) {
+        if (!isThread && !mentioned && !autoThreadInChannel) {
           return;
         }
         if (isThread && !existingThread && !mentioned) {
@@ -500,10 +540,11 @@ export function createDiscordBridge(deps: DiscordBridgeDeps): DiscordBridge {
         }
       }
 
-      const strippedText = stripBotMention(message.content, botUserId);
+      const managedBotRoleIds = findManagedBotRoleIds(message, botUserId);
+      const strippedText = stripBotMention(message.content, botUserId, managedBotRoleIds);
 
       // Deterministic `!` commands in already-bound threads / DMs
-      if (existingThread) {
+      if (existingThread || access.isDm) {
         const bangCmd = parseBangCommand(strippedText);
         if (bangCmd) {
           await deps.commands.handleBangCommand(bangCmd, message.channelId, message.channel);

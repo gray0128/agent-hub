@@ -31,7 +31,10 @@ const {
   createDiscordApprovalUi,
   createDiscordBridge,
   evaluateInboundAccess,
-  sendRunDispatchedReceipt
+  findManagedBotRoleIds,
+  isBotMentioned,
+  sendRunDispatchedReceipt,
+  stripBotMention
 } = await import("../src/discord/bridge");
 const {
   BotCommandHandler,
@@ -1257,6 +1260,216 @@ describe("discord-bot Slice 1 bridge, commands, renderer, and custom-id", () => 
       assert.ok(memSyncOut.content.includes("synced main"));
 
       await handle.close();
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes & strips own managed bot role mention while ignoring foreign/ordinary roles, and supports @-free DM with first-turn !commands", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ahub-dbot-role-dm-"));
+    try {
+      const config = createTestConfig(tmpDir, { ALLOW_DM: "true" });
+      const db = openBotStateDatabase(path.join(tmpDir, "bot-state.sqlite"));
+      const repo = new BotStateRepo(db);
+      const llm = createMockLlmProvider();
+      llm.setReplyFactory(() => fauxAssistantMessage("dm-or-role-ok"));
+
+      const storage = await openNodeSqliteStorage(path.join(tmpDir, "pi-durable.sqlite"));
+      const reg = createRegistry();
+      const harness = await Harness.open(
+        storage,
+        { models: () => llm.registryPort.models, registry: reg },
+        BACKGROUND_CONTEXT
+      );
+      harness.resume();
+
+      const commands = new BotCommandHandler({
+        config,
+        repo,
+        harness,
+        providerRegistry: llm.registryPort,
+        logger: createSilentLogger()
+      });
+      const bridge = createDiscordBridge({
+        config,
+        repo,
+        harness,
+        providerRegistry: llm.registryPort,
+        commands,
+        logger: createSilentLogger(),
+        getBotUserId: () => BOT_USER_ID
+      });
+
+      const ownRoleId = "500000000000000001";
+      const ordinaryRoleId = "500000000000000002";
+      const foreignBotRoleId = "500000000000000003";
+
+      const ordinaryRoleMsg = createMockInboundMessage({
+        id: "m-role-ord",
+        content: `<@&${ordinaryRoleId}> hello`,
+        mentionedRoles: [{ id: ordinaryRoleId, managed: false }]
+      });
+      ordinaryRoleMsg.mentions.has = () => false;
+      assert.equal(isBotMentioned(ordinaryRoleMsg, BOT_USER_ID), false);
+      await bridge.handleMessage(ordinaryRoleMsg);
+      assert.equal(ordinaryRoleMsg.createdThreads.length, 0);
+
+      const foreignRoleMsg = createMockInboundMessage({
+        id: "m-role-foreign",
+        content: `<@&${foreignBotRoleId}> hello`,
+        mentionedRoles: [{ id: foreignBotRoleId, managed: true, tags: { botId: "999999999999999999" } }]
+      });
+      foreignRoleMsg.mentions.has = () => false;
+      assert.equal(isBotMentioned(foreignRoleMsg, BOT_USER_ID), false);
+      await bridge.handleMessage(foreignRoleMsg);
+      assert.equal(foreignRoleMsg.createdThreads.length, 0);
+      assert.equal(llm.getCallCount(), 0);
+
+      const threadChan = createMockChannel("thr-role-1", { isThread: true, parentId: ALLOWED_CHANNEL_ID });
+      const ownRoleMsg = createMockInboundMessage({
+        id: "m-role-own",
+        content: `<@&${ownRoleId}> 上海天气预报`,
+        mentionedRoles: [{ id: ownRoleId, managed: true, tags: { botId: BOT_USER_ID } }],
+        threadChannel: threadChan
+      });
+      ownRoleMsg.mentions.has = () => false;
+      assert.deepEqual(findManagedBotRoleIds(ownRoleMsg, BOT_USER_ID), [ownRoleId]);
+      assert.equal(isBotMentioned(ownRoleMsg, BOT_USER_ID), true);
+      assert.equal(stripBotMention(ownRoleMsg.content, BOT_USER_ID, [ownRoleId]), "上海天气预报");
+
+      await bridge.handleMessage(ownRoleMsg);
+      assert.equal(ownRoleMsg.createdThreads.length, 1);
+      assert.equal(ownRoleMsg.createdThreads[0].name, "上海天气预报");
+      assert.equal(llm.getCallCount(), 1);
+      assert.ok(threadChan.sentMessages.some((m) => m.content.includes("dm-or-role-ok")));
+
+      // Unauthorized user DM stays rejected
+      const badDmChan = createMockChannel("dm_bad", { isThread: false });
+      await bridge.handleMessage(
+        createMockInboundMessage({
+          id: "m-dm-bad",
+          authorId: OTHER_USER_ID,
+          guildId: null,
+          channel: badDmChan,
+          content: "hi"
+        })
+      );
+      assert.equal(badDmChan.sentMessages.length, 0);
+      assert.equal(llm.getCallCount(), 1);
+
+      // Authorized user DM: !status works on first message before any thread binding, then @-free chat replies directly in DM channel
+      const dmChan = createMockChannel("dm_ok_01", { isThread: false });
+      const dmStatusMsg = createMockInboundMessage({
+        id: "m-dm-status",
+        guildId: null,
+        channel: dmChan,
+        content: "!status"
+      });
+      await bridge.handleMessage(dmStatusMsg);
+      assert.equal(dmStatusMsg.createdThreads.length, 0);
+      assert.equal(llm.getCallCount(), 1);
+      assert.ok(dmChan.sentMessages.some((m) => m.content.includes("Thread 状态")));
+
+      const dmChatMsg = createMockInboundMessage({
+        id: "m-dm-chat",
+        guildId: null,
+        channel: dmChan,
+        content: "hi without mention"
+      });
+      await bridge.handleMessage(dmChatMsg);
+      assert.equal(dmChatMsg.createdThreads.length, 0);
+      assert.equal(llm.getCallCount(), 2);
+      assert.ok(dmChan.sentMessages.some((m) => m.content.includes("dm-or-role-ok")));
+      const boundDmRow = repo.getThreadByChannelId("dm_ok_01");
+      assert.ok(boundDmRow);
+      assert.equal(boundDmRow.guild_id, null);
+
+      await harness.close(BACKGROUND_CONTEXT);
+      db.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports AUTO_THREAD_CHANNEL_IDS for @-free top-level channel messages while validating subset and still ignoring @everyone/unauthorized users", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ahub-dbot-autothread-"));
+    try {
+      assert.throws(
+        () =>
+          createTestConfig(tmpDir, {
+            AUTO_THREAD_CHANNEL_IDS: OTHER_CHANNEL_ID
+          }),
+        (err) => err instanceof ConfigError && err.field === "AUTO_THREAD_CHANNEL_IDS" && err.exitCode === 2
+      );
+
+      const config = createTestConfig(tmpDir, {
+        AUTO_THREAD_CHANNEL_IDS: ALLOWED_CHANNEL_ID
+      });
+      const db = openBotStateDatabase(path.join(tmpDir, "bot-state.sqlite"));
+      const repo = new BotStateRepo(db);
+      const llm = createMockLlmProvider();
+      llm.setReplyFactory(() => fauxAssistantMessage("autothread-ok"));
+
+      const storage = await openNodeSqliteStorage(path.join(tmpDir, "pi-durable.sqlite"));
+      const reg = createRegistry();
+      const harness = await Harness.open(
+        storage,
+        { models: () => llm.registryPort.models, registry: reg },
+        BACKGROUND_CONTEXT
+      );
+      harness.resume();
+
+      const commands = new BotCommandHandler({
+        config,
+        repo,
+        harness,
+        providerRegistry: llm.registryPort,
+        logger: createSilentLogger()
+      });
+      const bridge = createDiscordBridge({
+        config,
+        repo,
+        harness,
+        providerRegistry: llm.registryPort,
+        commands,
+        logger: createSilentLogger(),
+        getBotUserId: () => BOT_USER_ID
+      });
+
+      const autoChan = createMockChannel("thr-auto-1", { isThread: true, parentId: ALLOWED_CHANNEL_ID });
+      const plainMsg = createMockInboundMessage({
+        id: "m-auto-1",
+        content: "不用@直接聊聊今天状态",
+        threadChannel: autoChan
+      });
+      await bridge.handleMessage(plainMsg);
+      assert.equal(plainMsg.createdThreads.length, 1);
+      assert.equal(plainMsg.createdThreads[0].name, "不用@直接聊聊今天状态");
+      assert.equal(llm.getCallCount(), 1);
+      assert.ok(autoChan.sentMessages.some((m) => m.content.includes("autothread-ok")));
+
+      // @everyone in autoThread channel is still ignored
+      const everyoneMsg = createMockInboundMessage({
+        id: "m-auto-everyone",
+        content: "@everyone announcement",
+        everyone: true
+      });
+      await bridge.handleMessage(everyoneMsg);
+      assert.equal(everyoneMsg.createdThreads.length, 0);
+      assert.equal(llm.getCallCount(), 1);
+
+      // Unauthorized user in autoThread channel is still rejected Fail-Closed
+      const otherUserMsg = createMockInboundMessage({
+        id: "m-auto-other",
+        authorId: OTHER_USER_ID,
+        content: "hi from stranger"
+      });
+      await bridge.handleMessage(otherUserMsg);
+      assert.equal(otherUserMsg.createdThreads.length, 0);
+      assert.equal(llm.getCallCount(), 1);
+
+      await harness.close(BACKGROUND_CONTEXT);
       db.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

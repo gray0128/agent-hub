@@ -349,7 +349,7 @@ CREATE TABLE IF NOT EXISTS bot_routine_runs (
 
 | 消息来源 | 触发条件 | 会话绑定与响应行为 |
 | --- | --- | --- |
-| **授权 Guild 文本频道** | 仅当显式 `@ahub-assistant`（忽略 `@everyone`、`@here` 与角色提及） | 自动在触发消息上创建 Thread（`autoArchiveDuration`: 默认 `1440` 分钟，可配置 `10080`；标题取去除提及后的前 `80` 字符脱敏文本），调用 `harness.createConversation({ ownership: { kind: "ownerless" } })` 创建会话并写入 `bot_threads`，全部后续回复落在该 Thread 内 |
+| **授权 Guild 文本频道** | 显式 `@ahub-assistant` 用户提及，或提及本 Bot 同名托管角色（`role.managed && role.tags?.botId === botUserId`）；若频道显式加入 `AUTO_THREAD_CHANNEL_IDS`（须为 `ALLOWED_CHANNEL_IDS` 子集，默认空），白名单用户顶层普通消息亦可免 `@` 自动开子区；仍忽略 `@everyone`、`@here`、普通角色及其他 Bot 角色 | 自动在触发消息上创建 Thread（`autoArchiveDuration`: 默认 `1440` 分钟，可配置 `10080`；标题取去除提及后的前 `80` 字符脱敏文本），调用 `harness.createConversation({ ownership: { kind: "ownerless" } })` 创建会话并写入 `bot_threads`，全部后续回复落在该 Thread 内 |
 | **已绑定的 Bot Thread** | Thread ID 已存在于 `bot_threads` | **免 `@mention`** 接收白名单用户的全部后续消息并提交至对应的 `pi_conversation_id` |
 | **未绑定的普通 Thread** | 仅当显式 `@ahub-assistant` | 首次 `@mention` 时将其绑定为新 `pi-durable` 会话写入 `bot_threads`，之后该 Thread 内免 `@mention` 续聊 |
 | **DM（仅 `ALLOW_DM=true`）** | 白名单用户任意私信 | 绑定 `discord_channel_id = channel.id` 至单一持续会话；用户输入 `!reset` 或 `/assistant reset` 时调用 `conversation.reset()` 开启干净上下文 |

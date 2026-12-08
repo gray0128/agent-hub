@@ -209,6 +209,19 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
   const allowedChannelIds = parseSnowflakeList(env, "ALLOWED_CHANNEL_IDS", {
     required: false
   });
+  const autoThreadChannelIds = parseSnowflakeList(env, "AUTO_THREAD_CHANNEL_IDS", {
+    required: false
+  });
+  if (allowedChannelIds.length > 0) {
+    for (const ch of autoThreadChannelIds) {
+      if (!allowedChannelIds.includes(ch)) {
+        throw new ConfigError(
+          "AUTO_THREAD_CHANNEL_IDS",
+          "AUTO_THREAD_CHANNEL_IDS entries must also be listed in ALLOWED_CHANNEL_IDS."
+        );
+      }
+    }
+  }
   const allowDm = parseBooleanEnv(env, "ALLOW_DM", false);
 
   const archiveRaw = readOptionalTrimmed(env, "THREAD_AUTO_ARCHIVE_MINUTES");
@@ -369,6 +382,7 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     allowedUserIds,
     allowedGuildIds,
     allowedChannelIds,
+    autoThreadChannelIds,
     allowDm,
     threadAutoArchiveMinutes,
     ahubUrl,
@@ -408,6 +422,7 @@ export function formatSafeConfigSummary(cfg: BotConfig): string {
     allowedUsersCount: cfg.allowedUserIds.length,
     allowedGuildsCount: cfg.allowedGuildIds.length,
     allowedChannelsCount: cfg.allowedChannelIds.length,
+    autoThreadChannelsCount: cfg.autoThreadChannelIds?.length ?? 0,
     allowDm: cfg.allowDm,
     threadAutoArchiveMinutes: cfg.threadAutoArchiveMinutes,
     defaultModel: `${cfg.defaultModel.provider}/${cfg.defaultModel.modelId}`,
