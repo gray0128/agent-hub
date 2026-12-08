@@ -322,6 +322,35 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     }
   }
 
+  const mynoteEnabled = parseBooleanEnv(env, "MYNOTE_ENABLED", false);
+  const mynoteBin = assertNoControlChars(
+    "MYNOTE_BIN",
+    readOptionalTrimmed(env, "MYNOTE_BIN") ?? "mynote"
+  );
+  const mynoteDataDir = readOptionalTrimmed(env, "MYNOTE_DATA_DIR");
+  const mynoteConfigDir = readOptionalTrimmed(env, "MYNOTE_CONFIG_DIR");
+  if (mynoteDataDir !== undefined) {
+    assertNoControlChars("MYNOTE_DATA_DIR", mynoteDataDir);
+  }
+  if (mynoteConfigDir !== undefined) {
+    assertNoControlChars("MYNOTE_CONFIG_DIR", mynoteConfigDir);
+  }
+  if (mynoteEnabled && mynoteDataDir === undefined) {
+    throw new ConfigError(
+      "MYNOTE_DATA_DIR",
+      "MYNOTE_DATA_DIR is required when MYNOTE_ENABLED=true."
+    );
+  }
+  const mynoteActor = assertNoControlChars(
+    "MYNOTE_ACTOR",
+    readOptionalTrimmed(env, "MYNOTE_ACTOR") ?? "agent:discord-bot"
+  );
+  const mynotePullTtlSec = parseIntegerEnv(env, "MYNOTE_PULL_TTL_SEC", 30, {
+    min: 0,
+    max: 3600,
+    clamp: true
+  });
+
   const botTimezone = parseTimezone(
     "BOT_TIMEZONE",
     readOptionalTrimmed(env, "BOT_TIMEZONE") ?? "Asia/Shanghai"
@@ -359,6 +388,12 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     memctlDevice,
     agentMemoryDir,
     agentMemoryState,
+    mynoteEnabled,
+    mynoteBin,
+    mynoteDataDir,
+    mynoteConfigDir,
+    mynoteActor,
+    mynotePullTtlSec,
     botTimezone,
     approvalTtlSec,
     maxRoutines
@@ -386,6 +421,9 @@ export function formatSafeConfigSummary(cfg: BotConfig): string {
     omcModelsTtlSec: cfg.omcModelsTtlSec,
     memctlEnabled: cfg.memctlEnabled,
     memctlDevice: cfg.memctlDevice,
+    mynoteEnabled: Boolean(cfg.mynoteEnabled),
+    mynoteActor: cfg.mynoteActor ?? "agent:discord-bot",
+    mynotePullTtlSec: cfg.mynotePullTtlSec ?? 30,
     botTimezone: cfg.botTimezone,
     approvalTtlSec: cfg.approvalTtlSec,
     maxRoutines: cfg.maxRoutines

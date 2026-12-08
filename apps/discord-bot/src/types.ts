@@ -46,6 +46,12 @@ export interface BotConfig {
   readonly memctlDevice: string;
   readonly agentMemoryDir: string | undefined;
   readonly agentMemoryState: string | undefined;
+  readonly mynoteEnabled?: boolean;
+  readonly mynoteBin?: string;
+  readonly mynoteDataDir?: string | undefined;
+  readonly mynoteConfigDir?: string | undefined;
+  readonly mynoteActor?: string;
+  readonly mynotePullTtlSec?: number;
   readonly botTimezone: string;
   readonly approvalTtlSec: number;
   readonly maxRoutines: number;
@@ -108,7 +114,10 @@ export type ApprovalToolName =
   | "schedule_routine"
   | "toggle_routine"
   | "delete_routine"
-  | "memory_write";
+  | "memory_write"
+  | "mynote_update_block"
+  | "mynote_delete_block"
+  | "mynote_ext_run";
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
 
@@ -313,6 +322,37 @@ export interface MemctlBridgePort {
   ): Promise<{ readonly text: string; readonly isError: boolean }>;
   syncWait(signal?: AbortSignal): Promise<{ readonly ok: boolean; readonly output: string }>;
   close(): Promise<void>;
+}
+
+export interface MynoteCliEnvelope {
+  readonly ok: boolean;
+  readonly data?: unknown;
+  readonly error?: unknown;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface MynoteExecResult {
+  readonly ok: boolean;
+  readonly exitCode: number;
+  readonly rawJson: string;
+  readonly envelope?: MynoteCliEnvelope;
+  readonly syncNote?: string;
+}
+
+export interface MynoteBridgePort {
+  readonly enabled: boolean;
+  isHealthy(): boolean;
+  execJson(
+    args: readonly string[],
+    opts?: {
+      readonly stdin?: string;
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+      readonly pullBefore?: boolean;
+      readonly pushAfter?: boolean;
+    }
+  ): Promise<MynoteExecResult>;
+  syncNow(signal?: AbortSignal): Promise<{ readonly ok: boolean; readonly output: string }>;
 }
 
 export interface ApprovalRequestUiInput {

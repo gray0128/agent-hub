@@ -16,6 +16,7 @@ import type { ButtonInteractionLike } from "../discord/commands";
 import { encodeCustomId, type BotCustomId } from "../discord/custom-id";
 import { SAFE_ALLOWED_MENTIONS } from "../discord/renderer";
 import { HubApiError } from "../hub/client";
+import { isUngatedMynoteExtRun } from "../mynote/client";
 import { redactJsonValue, redactSecrets } from "../redact";
 import type {
   ApprovalRow,
@@ -43,6 +44,9 @@ const GATED_TOOLS: ReadonlySet<string> = new Set<ApprovalToolName>([
   "fork_thread",
   "ack_native_event",
   "memory_write",
+  "mynote_update_block",
+  "mynote_delete_block",
+  "mynote_ext_run",
   "schedule_routine",
   "toggle_routine",
   "delete_routine"
@@ -128,6 +132,12 @@ function buildApprovalWarnings(toolName: string, args: Record<string, unknown>):
   }
   if (toolName === "schedule_routine" && args.policy === "pinned_dispatch") {
     warnings.push("允许无人值守自动派发远端任务（pinned_dispatch）");
+  }
+  if (toolName === "mynote_delete_block") {
+    warnings.push("软删除笔记块至回收站（可通过 trash restore 恢复）");
+  }
+  if (toolName === "mynote_ext_run") {
+    warnings.push("运行 my-note 插件（可能执行本地 Python exec 插件或修改指定笔记块）");
   }
   return warnings;
 }
@@ -215,7 +225,8 @@ export function createApprovalExtension(deps: CreateApprovalExtensionDeps): Exte
     hooks: [
       hook(ToolTask, {
         async beforeTool(call, api, context) {
-          if (!GATED_TOOLS.has(call.name)) {
+          const isRoutineOnlyBlockedMynote = call.name === "mynote_append_block";
+          if (!GATED_TOOLS.has(call.name) && !isRoutineOnlyBlockedMynote) {
             return undefined;
           }
 
@@ -242,8 +253,15 @@ export function createApprovalExtension(deps: CreateApprovalExtensionDeps): Exte
             return undefined;
           }
 
-          // Q3=A: ack_native_event(scope="single" or omitted) is ungated
+          if (isRoutineOnlyBlockedMynote) {
+            return undefined;
+          }
+
+          // Q3=A: ack_native_event(scope="single" or omitted) and pure-stdin WASM mynote_ext_run are ungated
           if (call.name === "ack_native_event" && args.scope !== "session") {
+            return undefined;
+          }
+          if (call.name === "mynote_ext_run" && isUngatedMynoteExtRun(args)) {
             return undefined;
           }
 

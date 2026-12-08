@@ -18,6 +18,7 @@ import { BotCommandHandler, buildAssistantSlashCommand } from "./discord/command
 import { createHubClient } from "./hub/client";
 import { createHubStream } from "./hub/stream";
 import { createMemctlBridge } from "./mcp/memctl";
+import { createMynoteBridge } from "./mynote/client";
 import { createProviderRegistry } from "./providers/registry";
 import { redactJsonValue, redactSecrets } from "./redact";
 import { createRoutineScheduler, type RoutineSchedulerHandle } from "./routines/scheduler";
@@ -86,6 +87,10 @@ export async function main(): Promise<void> {
     repo,
     logger
   });
+  const mynoteBridge = await createMynoteBridge({
+    config,
+    logger
+  });
 
   const intents = [
     GatewayIntentBits.Guilds,
@@ -135,6 +140,7 @@ export async function main(): Promise<void> {
     repo,
     hubStream,
     memctlBridge,
+    mynoteBridge,
     approvalUi,
     onRunDispatched: (info) =>
       sendRunDispatchedReceipt(
@@ -172,6 +178,7 @@ export async function main(): Promise<void> {
     hubClient,
     hubStream,
     memctl: memctlBridge,
+    mynote: mynoteBridge,
     routineScheduler
   });
 

@@ -11,4 +11,4 @@
 
 | 报告 ID | 日期 | 报告文件 | 状态 | 转化后的正式文档 | 闭环进度说明 |
 | --- | --- | --- | --- | --- | --- |
-| `RES-20261208-DISCORD-BOT` | 2026-12-08 | [2026-12-08-discord-online-bot-architecture.md](pending/2026-12-08-discord-online-bot-architecture.md) | `pending` | [RFC-0005-discord-online-assistant-bot.md](../docs/rfcs/RFC-0005-discord-online-assistant-bot.md)（`Accepted`） + [Slice 0 Spike](../docs/spikes/2026-12-08-rfc-0005-discord-bot-spike.md) | 已定案 `RFC-0005`（`Q1`–`Q6` 全选 A）并同步 `docs/01`、`06`、`07`；Slice 0 四项实机探针全部通过并归档；待完成 Slice 1–4 实施与 `nuc` 端到端验收后归档至 `converted/` |
+| `RES-20261208-DISCORD-BOT` | 2026-12-08 | [2026-12-08-discord-online-bot-architecture.md](converted/2026-12-08-discord-online-bot-architecture.md) | `converted` | [RFC-0005-discord-online-assistant-bot.md](../docs/rfcs/RFC-0005-discord-online-assistant-bot.md)（`Accepted` / 已上线） + [Slice 0 Spike](../docs/spikes/2026-12-08-rfc-0005-discord-bot-spike.md) | 已定案 `RFC-0005`（`Q1`–`Q6` 全选 A）并完成 Slice 0 实机 Spike（`0b07a34`）、Phase A Slice 1–4 代码与 42 项单测（`60b9cc0`）及 Phase B `nuc` 真机上线与 `#菠小菜` 6 项 E2E / 双 Bot 共存验收，正式归档至 `converted/` |

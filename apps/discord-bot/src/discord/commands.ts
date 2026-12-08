@@ -24,6 +24,7 @@ import type {
   HubStreamPort,
   LoggerPort,
   MemctlBridgePort,
+  MynoteBridgePort,
   ProviderRegistryPort,
   RoutineSchedulerPort,
   ThinkingLevel
@@ -55,7 +56,8 @@ export type BangCommand =
   | { readonly name: "stop"; readonly cancelRemote: boolean }
   | { readonly name: "reset" }
   | { readonly name: "routines" }
-  | { readonly name: "mem-sync" };
+  | { readonly name: "mem-sync" }
+  | { readonly name: "note-sync" };
 
 export interface CommandOutput {
   readonly content: string;
@@ -114,6 +116,7 @@ export interface CommandHandlerDeps {
   readonly hubClient?: HubClientPort;
   readonly hubStream?: HubStreamPort;
   readonly memctl?: MemctlBridgePort;
+  readonly mynote?: MynoteBridgePort;
   readonly routineScheduler?: RoutineSchedulerPort;
 }
 
@@ -160,6 +163,9 @@ export function buildAssistantSlashCommand(): SlashCommandSubcommandsOnlyBuilder
     )
     .addSubcommand((sub) =>
       sub.setName("mem-sync").setDescription("Synchronize the local memctl memory repository")
+    )
+    .addSubcommand((sub) =>
+      sub.setName("note-sync").setDescription("Synchronize the local my-note encrypted vault")
     );
 
   return builder;
@@ -178,6 +184,7 @@ export function parseBangCommand(rawText: string): BangCommand | null {
   if (trimmed === "!reset") return { name: "reset" };
   if (trimmed === "!routines") return { name: "routines" };
   if (trimmed === "!mem sync" || trimmed === "!mem-sync") return { name: "mem-sync" };
+  if (trimmed === "!note sync" || trimmed === "!note-sync") return { name: "note-sync" };
 
   if (trimmed === "!model" || trimmed.startsWith("!model ")) {
     const rest = trimmed.slice("!model".length).trim();
@@ -301,6 +308,8 @@ export class BotCommandHandler {
         return this.handleRoutines();
       case "mem-sync":
         return this.handleMemSync();
+      case "note-sync":
+        return this.handleNoteSync();
     }
   }
 
@@ -322,7 +331,8 @@ export class BotCommandHandler {
       `**当前模型**: \`${modelSpec.provider}/${modelSpec.modelId}\` (effort: \`${effort}\`)`,
       `**活跃远端监听**: ${watches.length === 0 ? "无" : watches.map((w) => `\`${w.ahub_run_id}\` (${w.last_hub_status})`).join(", ")}`,
       `**Hub /ws/stream**: ${streamStatus ? `mode=\`${streamStatus.mode}\` connected=\`${streamStatus.connected}\` watched=${streamStatus.watchedRuns} reconnects=${streamStatus.reconnectCount}` : "未接入"}`,
-      `**memctl**: ${!this.deps.config.memctlEnabled ? "disabled" : this.deps.memctl ? `healthy=\`${this.deps.memctl.isHealthy()}\`` : "未接入"}`
+      `**memctl**: ${!this.deps.config.memctlEnabled ? "disabled" : this.deps.memctl ? `healthy=\`${this.deps.memctl.isHealthy()}\`` : "未接入"}`,
+      `**mynote**: ${!this.deps.config.mynoteEnabled ? "disabled" : this.deps.mynote ? `healthy=\`${this.deps.mynote.isHealthy()}\`` : "未接入"}`
     ];
 
     return { content: redactSecrets(lines.join("\n")) };
@@ -534,6 +544,23 @@ export class BotCommandHandler {
     };
   }
 
+  private async handleNoteSync(): Promise<CommandOutput> {
+    if (!this.deps.config.mynoteEnabled) {
+      return { content: "my-note 未启用（MYNOTE_ENABLED=false）。" };
+    }
+    if (!this.deps.mynote) {
+      return { content: "my-note 桥接未接入。" };
+    }
+    const res = await this.deps.mynote.syncNow();
+    return {
+      content: redactSecrets(
+        res.ok
+          ? `my-note 同步完成：\n\`\`\`json\n${res.output}\n\`\`\``
+          : `my-note 同步失败：\n\`\`\`json\n${res.output}\n\`\`\``
+      )
+    };
+  }
+
   async handleBangCommand(
     cmd: BangCommand,
     channelId: string,
@@ -585,6 +612,9 @@ export class BotCommandHandler {
         break;
       case "mem-sync":
         cmd = { name: "mem-sync" };
+        break;
+      case "note-sync":
+        cmd = { name: "note-sync" };
         break;
       default:
         await interaction.reply({

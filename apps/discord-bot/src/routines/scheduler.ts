@@ -30,6 +30,10 @@ export const READ_ONLY_REMOVED_TOOLS: readonly string[] = [
   "fork_thread",
   "ack_native_event",
   "memory_write",
+  "mynote_append_block",
+  "mynote_update_block",
+  "mynote_delete_block",
+  "mynote_ext_run",
   "schedule_routine",
   "toggle_routine",
   "delete_routine"
@@ -40,6 +44,10 @@ export const PINNED_DISPATCH_REMOVED_TOOLS: readonly string[] = [
   "fork_thread",
   "ack_native_event",
   "memory_write",
+  "mynote_append_block",
+  "mynote_update_block",
+  "mynote_delete_block",
+  "mynote_ext_run",
   "schedule_routine",
   "toggle_routine",
   "delete_routine"
@@ -141,7 +149,7 @@ function buildRoutineInstructions(routine: RoutineRow, slotKey: string): string 
   }
   return [
     `You are executing scheduled routine "${routine.name}" (slot ${slotKey}) under policy "read_only".`,
-    "You only have read-only hub tools, memory_entries, memory_read, and memory_append. Do not attempt remote writes or dispatches.",
+    "You only have read-only hub tools, memory_entries, memory_read, memory_append, read-only mynote tools, and mynote_add_block. Do not attempt remote writes or dispatches.",
     "Summarize your findings concisely for Discord."
   ].join(" ");
 }

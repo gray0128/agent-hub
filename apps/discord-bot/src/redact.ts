@@ -32,6 +32,7 @@ const PEM_BEGIN = "-----BEGIN ";
 const PEM_END = "-----END ";
 const PEM_SUFFIX = "PRIVATE KEY-----";
 const UNTRUSTED_CLOSE_TAG_RE = /<\/untrusted_hub_output>/gi;
+const UNTRUSTED_MYNOTE_CLOSE_TAG_RE = /<\/untrusted_mynote_output>/gi;
 
 function unwrapQuote(raw: string): { quote: string; inner: string; quoted: boolean } {
   if (raw.startsWith('\\"') && raw.endsWith('\\"') && raw.length >= 4) {
@@ -338,4 +339,14 @@ export function wrapUntrustedHubOutput(input: UntrustedHubOutputInput): string {
     "&lt;/untrusted_hub_output&gt;"
   );
   return `<untrusted_hub_output source="${safeSource}" id="${safeId}" truncated="${safeTruncated}">\n${safeBody}\n</untrusted_hub_output>`;
+}
+
+export function wrapUntrustedMynoteOutput(input: UntrustedHubOutputInput): string {
+  const safeSource = escapeXmlAttr(redactSecrets(input.source));
+  const safeId = escapeXmlAttr(redactSecrets(input.id));
+  const safeTruncated = input.truncated ? "true" : "false";
+  const safeBody = redactSecrets(input.content)
+    .replace(UNTRUSTED_MYNOTE_CLOSE_TAG_RE, "&lt;/untrusted_mynote_output&gt;")
+    .replace(UNTRUSTED_CLOSE_TAG_RE, "&lt;/untrusted_hub_output&gt;");
+  return `<untrusted_mynote_output source="${safeSource}" id="${safeId}" truncated="${safeTruncated}">\n${safeBody}\n</untrusted_mynote_output>`;
 }
