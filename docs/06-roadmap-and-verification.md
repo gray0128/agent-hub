@@ -1,6 +1,6 @@
 # 06 实施路线图、部署配置与验收矩阵
 
-本文档定义 `agent-hub` 在 Cloudflare（示例域名 `ahub.bobocai.win`，可通过 `AHUB_URL` 覆盖）上的现行部署配置、运行时机密清单、成本配额边界、演进里程碑（含已交付的 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0–4 与当前生效的 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0–A3 / Gate B1 收敛路线图）以及 CI 与发布验收矩阵。
+本文档定义 `agent-hub` 在 Cloudflare（示例域名 `ahub.bobocai.win`，可通过 `AHUB_URL` 覆盖）上的现行部署配置、运行时机密清单、成本配额边界、演进里程碑（含已交付的 [RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) Wave 0–4、现行生效的 [RFC-0004](rfcs/RFC-0004-ablation-driven-simplification.md) Wave A0–A3 / Gate B1，以及已定案待实施的独立伴生应用 [RFC-0005](rfcs/RFC-0005-discord-online-assistant-bot.md)）以及 CI 与发布验收矩阵。
 
 ## 1. `wrangler.jsonc` 部署配置与运行时机密
 
@@ -151,6 +151,18 @@
 | **Wave A1** | Web 首屏默认工作区由 `board` 切回 `runs`（Execution & Activity-First）；`BoardWorkspace` 与看板拖拽懒加载且 `/api/v1/board/*` 按需拉取；`PendingInbox` 收敛为顶栏按需抽屉（兼容 `?workspace=inbox` 深链）；`原生活动` 态自动收起无关受控右栏、节点目录胶囊默认折叠、单节点零依赖弱化 `委派拓扑`、协同板右栏去重 | 无 | 按 `RFC-0004` §5 双提交或 `Eval-Break-Glass:` 编排通过不可变守卫；`make eval-fast` + `make eval-ui-smoke` + `make eval-ui` + `make build-web` 全绿 |
 | **Gate B1（`2027-01-02`）** | 自 `2026-12-03` 起冻结 `Board`、`Plans/DAG`、`Result Schema` 功能扩张与 `ACPDriver` 单试点范围，标记 `artifact_r2_key` / `remote_control_url` 为已弃用冻结列；`2027-01-02` 按 30 天自然非测试业务记录 `< 5` 条阈值裁决留存或分批退场（优先退役 `json-schema-subset.ts` 与弃用列） | 冻结期无；退场期另立迁移 | 冻结期内上述三域零新增表列/端点/视图；到期产出生产 D1 只读统计与留存/退场提案 |
 
+### 3.4 `RFC-0005` 常驻 Discord 对话式助手演进路线（`Accepted`，独立子应用零控制面变更）
+
+[RFC-0005](rfcs/RFC-0005-discord-online-assistant-bot.md)（`2026-12-08` 完成 `Q1`–`Q6` 全选 A 裁决）在 monorepo 新增独立子应用 `apps/discord-bot`（`@ahub/discord-bot`），部署于常驻旁路由 Linux 主机 `nuc`（`systemd` 硬限流 `OOMScoreAdjust=500`、`MemoryMax=512M`、`CPUQuota=50%`、`Nice=10`），零 D1 迁移、零 `apps/hub-worker` 改动、严守 `RFC-0004` Gate B1 冻结边界：
+
+| 切片 | 核心交付 | 验收门禁 |
+| --- | --- | --- |
+| **Slice 0（实机 Spike，已完成）** | 验证 `@earendil-works/pi-durable@1.8.0` + `node:sqlite`、`minimax-cn/MiniMax-M4`（零 `2013` 且确认支持 `image`）、`omc` 三协议与 `memctl mcp` 动态 `sid` 写入，已归档至 [2026-12-08-rfc-0005-discord-bot-spike.md](spikes/2026-12-08-rfc-0005-discord-bot-spike.md) | 四项探针均已实测通过 |
+| **Slice 1（核心骨架与只读）** | `apps/discord-bot`、双 SQLite（`pi-durable.sqlite` + `bot-state.sqlite`）、Fail-Closed 门禁、Thread 映射、流式节流与 `.md` 附件、`minimax-cn/MiniMax-M4` + `omc`、`K0` 只读工具与零 LLM 指令 | `make test-discord-bot` 覆盖 `B-01`、`B-02`、`B-03`、`B-09`；`make eval-fast` 零回归 |
+| **Slice 2（写工具与挂起唤醒）** | `dispatch_run`（`api.memo` + `discord.*` 非保留标签 + 递增 `settled-<n>` 信号键）、`cancel_run`、`fork_thread`、`ack_native_event`、`beforeTool` 审批卡片与 `/ws/stream` 断线对账 | `B-04`、`B-05`、`B-06` + `MG-B2`、`MG-B3` + 跨进程重启续跑验收 |
+| **Slice 3（`memctl` 集成）** | `@earendil-works/pi-mcp` `StdioTransport` 受管 `memctl mcp --agent discord-bot`、4 工具白名单、宿主强制 `sid` 注入、`!mem sync` 与 `nuc` 初始化 | `B-07` + `MG-B4`（临时真实 Git 记忆仓验证） |
+| **Slice 4（定时任务与上线）** | `croner` 调度器、幂等槽位与 `missed_policy='skip'`、`read_only`/`pinned_dispatch` 策略、`systemd` 打包部署与 SQLite 备份回滚验证 | `B-08`、`B-10` + `MG-B5`、`MG-B6` + `nuc` 真机共存验收，完成后归档 `RES-20261208-DISCORD-BOT` |
+
 ## 4. 验证目标、CI 门禁与红线验收矩阵
 
 完整的三平面自动化评测框架与变异门禁详见 [07-eval-framework.md](07-eval-framework.md)。日常开发、PR/Push CI 与发版统一通过以下入口执行验证：
@@ -163,6 +175,7 @@
 | `make eval-ui-smoke` | Tier 1c（`~15–30s`）：隔离构建 `apps/web/dist-eval` + 条件轮询 `evals/web/cdp/` 核心冒烟阶段（登录、主工作台、Board、Inbox、Runs、Mobile） | 前端改动本地快验与 PR/Push CI（`.github/workflows/ci.yml`） |
 | `make eval-ui` | Tier 1d（`<= 120s`）：隔离构建 `apps/web/dist-eval` + 全量 10 阶段 Chromium CDP 运行时等价、`2,000` 帧高压与 `JSHeapUsedSize` 断言、移动端视口与 Discord Bot 卡片验证 | 前端大改、每个 Wave 合入与发版前全量回归 |
 | `make eval-live` | Tier 2（按需）：去暗示密封沙箱 + `FAKEAGENT_PLAN_DIR` 驱动真实轻量大模型跑 `E-01`~`E-15` 盲测（`--driver live-cli --repeat 3`，产出真实 `Pass^3` 与 `Wasted CLI Calls`） | 发版、换模或重大调整 CLI / `skills/ahub/SKILL.md` 时显式执行 |
+| `make test-discord-bot`（RFC-0005） | 独立伴生应用套件（`apps/discord-bot/test/`，`B-01`–`B-10` 与 `MG-B1`–`MG-B6`），物理隔离于 `evals/` 与核心 `make eval-fast < 10s`（`Q6 = A`） | 修改 `apps/discord-bot/**` 或 `packages/contracts/**` 时由本地与路径过滤 CI Job 触发 |
 
 ### 发布前红线验收场景（`V-01` ~ `V-07`）
 

@@ -263,3 +263,11 @@ evals/
 | **Tier 1c（CI 浏览器冒烟门禁）** | `make eval-ui-smoke` | 隔离构建 `apps/web/dist-eval` + `evals/web/cdp/` 条件轮询核心冒烟阶段（登录、主工作台、Board、Inbox、Runs、Mobile） | 前端日常自验与 PR/Push CI（`.github/workflows/ci.yml`） | **`~15–30s`**，`0 USD`（零外网） |
 | **Tier 1d（全量浏览器运行时回归）** | `make eval-ui` | 隔离构建 `apps/web/dist-eval` + Plane 3 `L2` 全量 10 阶段（含 `2,000` 帧压测 + `JSHeapUsedSize` 断言、多视口与 Discord Bot 卡片，解耦 `eval-fast` 重复串跑） | 前端大改、每个 Wave 合入与发版前全量回归 | **`<= 120s`**，`0 USD`（零外网） |
 | **Tier 2（去暗示真盲测与视觉盲审）** | `make eval-live`（`harness.py --driver live-cli --repeat 3`）+ `L3` 盲审 | 去暗示密封沙箱 + `FAKEAGENT_PLAN_DIR` 驱动真实轻量 Coding Agent 跑 `E-01`~`E-15`（产出真实 `Pass^3` 与 `Wasted CLI Calls`）+ Plane 3 `L3` 5 帧独立视觉挑刺 | 发版、更换模型或重大改版 `SKILL.md`/界面时显式授权触发 | 按需付费，约 `2–5 min` |
+
+### 5.5 独立伴生应用验证域（[RFC-0005](rfcs/RFC-0005-discord-online-assistant-bot.md) `apps/discord-bot`）
+
+遵循 `RFC-0005` `Q6 = A` 裁决，常驻 Discord 对话式助手 `apps/discord-bot` 作为纯外部客户端伴生应用，其确定性不变量与变异门禁物理隔离在 `apps/discord-bot/test/` 中运行，**不并入核心 `make eval-fast < 10 s` 预算，也不触发常规业务提交对 `evals/` 不可变目录的修改**：
+
+- **统一入口**：`make test-discord-bot`（对应 `pnpm --filter @ahub/discord-bot test`，PR/Push CI 仅在改动命中 `apps/discord-bot/**` 或 `packages/contracts/**` 时触发）。
+- **核心不变量（`B-01`–`B-10`）**：覆盖 Fail-Closed 白名单与零自激（`B-01`）、Thread 幂等映射与重启续跑（`B-02`）、`admin`/`client` 双 Scope 自检与工具隔离（`B-03`）、`beforeTool` 审批按钮防重（`B-04`）、`dispatch_run` 非保留 `discord.*` 标签与挂起递增信号键恢复（`B-05`）、禁止自动审批与弃用列解耦（`B-06`）、`memctl` 宿主强制 `sid` 注入与 `EVENT_PROTECTED` 保护（`B-07`）、`croner` 幂等槽位与断电防风暴及策略锁定（`B-08`）、`MiniMax-M4`/`omc` 配置及脱敏定界（`B-09`）、以及 Gate B1 静态零耦合检查（`B-10`）。
+- **变异门禁（`MG-B1`–`MG-B6`）**：各切片合入前必须先验证跳过 `author.bot`/空白名单过滤、写入保留 `ahub.*` 标签、复用已消费信号键、允许模型伪造 `sid` 或透传敏感环境变量、移除定时槽位唯一约束及跳过出站脱敏/禁用 `allowedMentions` 六类变异体均确定性报错失败（细则见 [RFC-0005 §12](rfcs/RFC-0005-discord-online-assistant-bot.md#12-分期切片验收不变量与变异门禁)）。

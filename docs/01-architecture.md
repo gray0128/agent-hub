@@ -8,8 +8,9 @@
 flowchart TB
     WebUI["Web 任务中心\n(浏览器 / 移动端, Cloudflare Access)"]
     Bot["外部助手 / Grok Bot\n(运行 ahub CLI)"]
+    DiscordAssistant["常驻 Discord 对话助手 (RFC-0005)\n(apps/discord-bot, 旁路由 nuc 独立部署\npi-durable + memctl + croner)"]
     LocalCaller["本地 Agent 调用方\n(通过 ahub CLI 委派)"]
-    DiscordApp["Discord 移动指令台\n(Slash Command / 按钮 / Modal)"]
+    DiscordApp["Discord 移动指令台 (RFC-0002)\n(Slash Command / 按钮 / Modal, 零 LLM)"]
 
     subgraph CF["Cloudflare Edge (ahub.bobocai.win)"]
         Worker["Hub Worker\nREST API + Discord Interactions + 静态资源托管 + 自举模板"]
@@ -33,6 +34,7 @@ flowchart TB
 
     WebUI -- "HTTPS + wss://.../ws/stream" --> Worker
     Bot -- "HTTPS + ahub run / plan / retry / board" --> Worker
+    DiscordAssistant -- "纯外部客户端 HTTPS + 出站 wss://.../ws/stream (K0 域)" --> Worker
     LocalCaller -- "HTTPS + wss://.../ws/stream (run_id / topic_id)" --> Worker
     DiscordApp -- "HTTPS Ed25519 POST /api/v1/discord/interactions/:app_id" --> Worker
 
@@ -98,6 +100,13 @@ flowchart TB
 1. **跨语言机器契约真源（`docs/schemas/*.schema.json`）**：全部 7 套 Draft 2020-12 JSON Schema（`plan-create`、`run-create`、`run-record`、`native-event`、`board`、`discord`、`ws-frames`）定义 Worker、Web 与 Go 二进制共同遵守的线协议边界，在 `make eval-schema` 与 Worker `make test-unit` 中覆盖全部 7 套 Schema 的真实运行时输出校验。
 2. **TypeScript 单一共享契约包（`packages/contracts`，包名 `@ahub/contracts`）**：零运行时依赖，作为 `apps/hub-worker` 与 `apps/web` 的唯一 TypeScript 契约源，统一导出领域实体类型、状态与错误码枚举（`ErrorCode`）、通知事件过滤键与默认值（如 `DEFAULT_PUSH_EVENT_FILTER`）、无状态格式正则与容量常量（如 `LABEL_KEY_RE`、`SNOWFLAKE_RE`、`MAX_ALLOWED_USERS`）以及纯函数派生规则（如 `deriveNativeAttentionState`）。
 3. **严格边界隔离**：`packages/contracts` 仅允许包含纯类型、常量与无副作用纯函数，严禁引入 D1 SQL、Cloudflare Worker `Env` 绑定、浏览器 DOM API 或 React / Zustand 状态。
+
+### 2.5 双 Discord Bot 分工与独立伴生应用边界（[RFC-0005](rfcs/RFC-0005-discord-online-assistant-bot.md)）
+
+系统在 Discord 侧按「确定性控制」与「对话式智能编排」物理拆分为两个独立 Discord 应用，互不耦合：
+
+1. **云端零 LLM 移动指令台（[RFC-0002](rfcs/RFC-0002-discord-interactions.md)，`ahub`）**：运行在 `apps/hub-worker` 内，仅接收 HTTP Interactions（`/ahub` 命令与卡片按钮），无需常驻进程与大模型，承担确定性审批、急停、节点巡检与通知卡片投递，作为极端故障时的应急控制面。
+2. **常驻对话式助手（[RFC-0005](rfcs/RFC-0005-discord-online-assistant-bot.md)，`apps/discord-bot` / `ahub-assistant`，`Accepted`）**：作为 monorepo 独立子应用部署于 24/7 常驻旁路由 Linux 主机 `nuc`（`systemd` 硬隔离），集成 `discord.js` Gateway、`@earendil-works/pi-durable@1.8.0`（双 `node:sqlite` WAL 库）、`memctl mcp` 个人长期记忆与 `croner` 定时任务引擎。该进程仅以标准 Bearer API Key（默认专用 `admin` Key，代码兼容 `client` Key 按需降级）调用既有 `K0` 核心域 REST 与出站 `/ws/stream`，**对 `apps/hub-worker`、D1 16 表及 `RFC-0004` Gate B1 冻结域零修改、零耦合**，且严禁在 `nuc` 本地开放 Shell/文件执行工具或 `resolve_run` 自动审批能力。
 
 ## 3. 物理会话亲和性模型：`Thread` 与 `Run` 分离
 
