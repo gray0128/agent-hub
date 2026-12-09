@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gray0128/agent-hub/internal/agydesktop"
 	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
 )
@@ -956,5 +957,107 @@ func TestNativeEmitCodeBuddyHook(t *testing.T) {
 	}
 	if received[1].Agent != "codebuddy" || received[1].Source != "codebuddy-hook" || received[1].EventKind != "turn_summary" || received[1].Summary != "CodeBuddy finished refactor" {
 		t.Fatalf("unexpected codebuddy Stop event: %+v", received[1])
+	}
+}
+
+func TestNativeEmitAgyDesktopManagedSuppressionCooldown(t *testing.T) {
+	var received []api.NativeEventRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.NativeEventRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		received = append(received, req)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(api.NativeEventResponse{
+			OK: true,
+			Event: api.NativeEventRecord{
+				ID:           "evt_agy_desktop",
+				NodeID:       "macmini",
+				EventID:      req.EventID,
+				Agent:        req.Agent,
+				EventKind:    req.EventKind,
+				NotifyStatus: "queued",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	tmpCfgDir := filepath.Join(t.TempDir(), "ahub-cfg")
+	t.Setenv("AHUB_CONFIG_DIR", tmpCfgDir)
+	t.Setenv("AHUB_RUN_ID", "")
+	t.Setenv("AHUB_DEPTH", "")
+	t.Setenv("AHUB_TOKEN", "")
+	t.Setenv("AHUB_URL", "")
+
+	allowedRoot := filepath.Join(t.TempDir(), "workspace")
+	demoDir := filepath.Join(allowedRoot, "demo")
+	if err := os.MkdirAll(demoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeTempNodeConfig(t, config.NodeConfig{
+		NodeID: "macmini",
+		HubURL: srv.URL,
+		Token:  "ahub_nod_agy_desktop_test",
+		NativeNotify: &config.NativeNotifyConfig{
+			Enabled:                  true,
+			AllowedRoots:             []string{allowedRoot},
+			IncludeTranscriptSummary: true,
+		},
+	})
+
+	transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	_ = os.WriteFile(transcriptPath, []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Desktop reply"}`+"\n"), 0o600)
+
+	baseNow := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	curNow := baseNow
+	prevNow := nativeEmitNow
+	nativeEmitNow = func() time.Time { return curNow }
+	defer func() { nativeEmitNow = prevNow }()
+
+	convID := "conv_desktop_managed_1"
+	payload := `{"conversationId":` + jsonQuote(convID) + `,"executionNum":1,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","cwd":` + jsonQuote(demoDir) + `,"transcriptPath":` + jsonQuote(transcriptPath) + `,"hookEventName":"Stop"}`
+
+	regPath := agydesktop.DefaultRegistryPath()
+
+	// 1. Corrupt registry file must fail open and allow normal native-emit
+	if err := os.MkdirAll(filepath.Dir(regPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(regPath, []byte("{broken json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, payload)
+	if code != 0 || len(received) != 1 {
+		t.Fatalf("expected corrupt registry to fail open, code=%d len=%d out=%s", code, len(received), out)
+	}
+
+	// 2. Active entry suppresses agy Stop Hook
+	reg := agydesktop.NewManagedRegistry(regPath, func() time.Time { return curNow })
+	if err := reg.RecordActive(convID, "run_desktop_1"); err != nil {
+		t.Fatal(err)
+	}
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, payload)
+	if code != 0 || !strings.Contains(out, "managed_by_ahub_desktop") || len(received) != 1 {
+		t.Fatalf("expected active suppression, code=%d len=%d out=%s", code, len(received), out)
+	}
+
+	// 3. Inside 60s cooldown after Detach still suppresses
+	if _, err := reg.Detach(convID, 60*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	curNow = baseNow.Add(30 * time.Second)
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, payload)
+	if code != 0 || !strings.Contains(out, "managed_by_ahub_desktop") || len(received) != 1 {
+		t.Fatalf("expected cooldown suppression at +30s, code=%d len=%d out=%s", code, len(received), out)
+	}
+
+	// 4. After 60s cooldown expires, human continuation resumes native notifications
+	curNow = baseNow.Add(61 * time.Second)
+	payloadTurn2 := `{"conversationId":` + jsonQuote(convID) + `,"executionNum":2,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","cwd":` + jsonQuote(demoDir) + `,"transcriptPath":` + jsonQuote(transcriptPath) + `,"hookEventName":"Stop"}`
+	code, out = captureExecute(t, []string{"--json", "native-emit", "--config", cfgPath, "--from-hook", "agy"}, payloadTurn2)
+	if code != 0 || len(received) != 2 {
+		t.Fatalf("expected emission after cooldown expiry, code=%d len=%d out=%s", code, len(received), out)
 	}
 }

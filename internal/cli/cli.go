@@ -1032,7 +1032,7 @@ func runUpdate(g globalOpts, args []string, version string) int {
 
 func runNode(g globalOpts, args []string, version string) int {
 	if len(args) == 0 {
-		return failUsage(g.JSON, "usage: ahub node init|status|serve|shim|service ...")
+		return failUsage(g.JSON, "usage: ahub node init|status|serve|shim|service|agy-desktop ...")
 	}
 	switch args[0] {
 	case "init":
@@ -1206,8 +1206,11 @@ func runNode(g globalOpts, args []string, version string) int {
 			return failUsage(g.JSON, "usage: ahub node service install|uninstall|status")
 		}
 
+	case "agy-desktop":
+		return runNodeAgyDesktop(g, args[1:], version)
+
 	default:
-		return failUsage(g.JSON, "usage: ahub node init|status|serve|service")
+		return failUsage(g.JSON, "usage: ahub node init|status|serve|service|agy-desktop")
 	}
 }
 
@@ -1654,5 +1657,6 @@ Commands:
   node status     Inspect redacted node config, daemon PID, and service/app status
   node serve      Run node daemon over outbound WebSocket
   node shim       Supervise target ahub binary for wrapper app (macOS/Windows)
-  node service    Install/uninstall/status for LaunchAgent, systemd --user, or Windows Task Scheduler`)
+  node service    Install/uninstall/status for LaunchAgent, systemd --user, or Windows Task Scheduler
+  node agy-desktop Opt-in Antigravity Desktop Sidecar bridge (install/status/uninstall/sidecar/acp)`)
 }

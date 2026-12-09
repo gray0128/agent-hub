@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gray0128/agent-hub/internal/agydesktop"
 	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
 	"github.com/gray0128/agent-hub/internal/redact"
@@ -646,6 +647,9 @@ func parseAgyHookEvent(raw string, allowTranscript bool, effectiveRoots []string
 	rootID := strings.TrimSpace(payload.RootConversationID)
 	if parentID != "" || (rootID != "" && convID != "" && rootID != convID) {
 		return nil, "subagent_session", nil
+	}
+	if convID != "" && agydesktop.IsConversationSuppressed(agydesktop.DefaultRegistryPath(), convID, nativeEmitNow()) {
+		return nil, "managed_by_ahub_desktop", nil
 	}
 	workdir := strings.TrimSpace(payload.CWD)
 	if workdir == "" && len(payload.WorkspacePaths) > 0 {

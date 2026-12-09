@@ -1304,11 +1304,20 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 			wantSandbox = "true"
 		}
 		if wantSandbox != currentSandbox && (len(sandboxOptions) == 0 || optionEntryContains(sandboxOptions, wantSandbox)) {
-			_, _, _ = conn.call(runCtx, "session/set_config_option", map[string]interface{}{
+			_, setRPCErr, setCallErr := conn.call(runCtx, "session/set_config_option", map[string]interface{}{
 				"sessionId": activeSessionID,
 				"configId":  sandboxConfigOptionID,
 				"value":     wantSandbox,
 			})
+			if spec.Run.Sandbox && (setCallErr != nil || setRPCErr != nil) {
+				if setCallErr != nil && runCtx.Err() != nil {
+					return buildContextAbortResult()
+				}
+				if setRPCErr != nil {
+					return buildFailureResult("SANDBOX_UNSUPPORTED", fmt.Sprintf("acp sandbox rejected (%d): %s", setRPCErr.Code, setRPCErr.Message))
+				}
+				return buildFailureResult("SANDBOX_UNSUPPORTED", fmt.Sprintf("acp sandbox setup failed: %v", setCallErr))
+			}
 		}
 	}
 

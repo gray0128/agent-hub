@@ -13,6 +13,7 @@ internal/
 ├── daemon/                      # node serve 主循环、断线抖动退避重连、heartbeat 续租、needs_approval 租约驻留、本地 workdir 互斥锁、node.reload 哨兵监听
 ├── redact/                      # 对称凭据文本脱敏（与控制面 redact.ts 对齐，提交前预脱敏）
 ├── runner/                      # runner.Driver 接缝（Probe / Execute）、拆分后的 CLIDriver 适配器、S1 ACPDriver（JSON-RPC 2.0 over stdio，受 RFC-0004 B1 约束维持单试点边界）、跨平台进程组与防孤儿管控（Unix Setpgid / Linux Pdeathsig / Windows Job Object）、最小环境变量白名单
+├── agydesktop/                  # Antigravity Desktop Sidecar UDS 桥接、ACP 垫片、受控会话防双推登记表与幂等安装/卸载（可选 Opt-in，Windows 返回不支持占位保五平台编译）
 ├── service/                     # macOS LaunchAgent plist、Linux systemd --user unit 与 Windows ahub-shim.exe + schtasks 生成与启停
 └── selfupdate/                  # /dl/version.json 校验、SHA-256 核对与跨平台原子自替换
 skills/ahub/                     # 通过 go:embed 内嵌于二进制中（核心 SKILL.md <= 2,500 B + references/coordination-and-dag.md 按需扩展参考）
@@ -78,6 +79,7 @@ skills/ahub/                     # 通过 go:embed 内嵌于二进制中（核�
 | `ahub node init [--id <node_id>] [--name <display_name>] [--url <hub_url>] [--token <token> \| --token-stdin] [--root <dir> ...] [--max-concurrency <n>] [--config <path>] [--force] [--json]` | 幂等创建或更新 `0600` 权限 `~/.config/ahub/node.json`，自动探测主机名、已有工作区根目录与本机已安装 Agent（`agy`/`pi`/`omp`/`codex`/`claude`），`--json` 输出脱敏（仅含布尔值 `has_token`） |
 | `ahub node status [--config <path>] [--target-dir <dir>] [--json]` | 零密钥泄露检查节点配置文件、工作区根、已启用 Agent、`has_token`、系统服务托管状态及 macOS `AhubDaemon.app` 签名与代码目录一致性，供 Agent 自举与巡检调用 |
 | `ahub node service install\|uninstall\|status [--bin <path>] [--config <path>] [--target-dir <dir>] [--recreate-app] [--activate] [--json]` | 生成、卸载或查询 macOS `LaunchAgent`（含冻结一次签名的 `~/Applications/AhubDaemon.app` 启动壳）、Linux `systemd --user` 单元与 Windows `ahub-node-runner.cmd` + `AhubNodeDaemon` 计划任务（配独立副本 `ahub-shim.exe`）；指定 `--activate` 时加载并重启守护进程使新版本立即生效；指定 `--recreate-app` 时显式重建 `.app` 壳 |
+| `ahub node agy-desktop install\|status\|uninstall\|sidecar\|acp [--project-id <uuid>] [--bin <path>] [--config <path>] [--socket <path>] [--registry <path>] [--allow-desktop-policy-on-sandbox] [--json]` | 可选（Opt-in）管理 Antigravity Desktop Sidecar UDS 桥接与 `agents.agy-desktop` 注册；`install` / `status` / `uninstall` 与所有参数错误在 `--json` 下仅输出单个合法 JSON 对象 |
 
 ### 3.3 标准退出码
 
@@ -198,9 +200,27 @@ type Driver interface {
 为在不破坏既有 5 家 CLI 适配器的前提下验证标准 Agent Client Protocol（ACP）接入路径，节点守护端在 `runner.Driver` 接缝下提供 `ACPDriver` 受控执行面试点（[RFC-0003](rfcs/RFC-0003-architecture-consolidation.md) §4.4.3）：
 
 1. **启用与能力申报**：在 `node.json` 中为对应 Agent 配置 `"protocol": "acp"`、`command` 与可选 `args`（如 `codebuddy --acp`、`agy acp`、`omp acp`、`opencode acp`）；`ACPDriver.Probe` 通过临时拉起目标二进制执行 JSON-RPC `initialize` 握手探测可用性与元信息（当 `initialize` 未自带 `models` 时自动执行一次临时 `session/new` 解析 `models` 与 `configOptions` 中的模型/思考强度选项，遇到未鉴权 `-32000` 报错显式标记 `available: false` 并回退；若会话支持 `session/close` 则立即关闭并在必要时回退至对应 CLI 目录探针如 `omp models --json`），受超时与进程组强杀约束，并在 `node.hello` 中上报 `capabilities.agents.<agent>.protocol = "acp"`。
-2. **JSON-RPC 2.0 over stdio 执行流**：`ACPDriver.Execute` 拉起配置的子进程，通过换行分隔的 JSON-RPC 2.0 帧在 `stdin` / `stdout` 上完成 `initialize` -> `session/new`（或携带既有 `native_session_id` 时调用 `session/load`）-> 按需调用 `session/set_config_option` / `session/set_model` 同步请求模型、`thought_level`（思考强度）及 `sandbox` / 非交互 `mode` 权限隔离模式（当 `sandbox=true` 时同步设置 `sandbox="true"`，并仅在存在非交互沙箱选项 `auto` 或 `acceptEdits`/`accept-edits` 时切换对应 `mode`，绝不降级为必然弹窗询问的 `default`/Always Ask）-> `session/prompt`；将流式 `session/update` 通知合并节流（对 `agent_thought_chunk` 与 `agent_message_chunk` 按时间/长度窗口合并摘要并跳过空 `tool_call_update` 增量心拍）后映射为标准 `status` / `tool_use` / `turn_end` 事件与完整助手正文输出；收到 `hub.abort` 或达到 `timeout_sec` 时先发送 `session/cancel` 通知，随后沿统一进程组/Job Object 终止链路清理子进程树。
+2. **JSON-RPC 2.0 over stdio 执行流**：`ACPDriver.Execute` 拉起配置的子进程，通过换行分隔的 JSON-RPC 2.0 帧在 `stdin` / `stdout` 上完成 `initialize` -> `session/new`（或携带既有 `native_session_id` 时调用 `session/load`）-> 按需调用 `session/set_config_option` / `session/set_model` 同步请求模型、`thought_level`（思考强度）及 `sandbox` / 非交互 `mode` 权限隔离模式（当 `sandbox=true` 时同步设置 `sandbox="true"`，若服务端返回显式 RPC 拒绝错误则于锁定 `native_session_id` 前按 `SANDBOX_UNSUPPORTED` Fail-Closed 终止并保留 `native_session_id = ""`；仅在存在非交互沙箱选项 `auto` 或 `acceptEdits`/`accept-edits` 时切换对应 `mode`，绝不降级为必然弹窗询问的 `default`/Always Ask）-> `session/prompt`；将流式 `session/update` 通知合并节流（对 `agent_thought_chunk` 与 `agent_message_chunk` 按时间/长度窗口合并摘要并跳过空 `tool_call_update` 增量心拍）后映射为标准 `status` / `tool_use` / `turn_end` 事件与完整助手正文输出；收到 `hub.abort` 或达到 `timeout_sec` 时先发送 `session/cancel` 通知，随后沿统一进程组/Job Object 终止链路清理子进程树。
 3. **共享安全与状态机不变量**：`ACPDriver` 与 `CLIDriver` 复用同一套 `BuildSanitizedEnv`（剥离 `AHUB_TOKEN`，注入 `AHUB_RUN_ID`、`AHUB_THREAD_ID`、`AHUB_ROOT_RUN_ID`、`AHUB_DEPTH`）、`AHUB_RESULT_FILE` `0700` 临时产物沙箱与 `defer os.RemoveAll` 清理、跨平台防孤儿强杀、本地 `workdir` 互斥锁以及云端 8 态 `RunRecord` 生命周期。
 4. **明确不改动边界**：S1 试点仅覆盖 `ahub node serve` 受控执行面，**绝不改动 `ahub native-emit` 本地旁路 Hook 机制**，亦不强制将既有 5 家 CLI Agent 迁移至 ACP。
+
+#### 4.2.3 `agy-desktop` Antigravity Desktop Sidecar 桥接契约（Opt-in）
+
+为使指定任务直接落入 Antigravity Desktop App 对应 `workdir` 的 Project 侧边栏供桌面审阅与人工接管，`ahub` 在保持 `agy`（`agy acp`）作为主力可控运行器的同时，提供可选 Agent `agy-desktop`（`ahub node init` 默认不自动启用，仅在显式执行 `ahub node agy-desktop install` 后激活）：
+
+1. **总体链路与默认路径**：`ahub node serve` 经 `ACPDriver` 拉起 `ahub node agy-desktop acp`（标准 ACP stdio 垫片），经本机 `0600` 权限 Unix Domain Socket（默认 `~/.config/ahub/agy-desktop.sock`，父目录 `0700`；Windows 返回 `ErrUnsupportedPlatform` 保五平台 `CGO_ENABLED=0` 编译）对接由 Antigravity Desktop 托管启停的 `ahub node agy-desktop sidecar`；Sidecar 通过官方注入的 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` 与 `ANTIGRAVITY_AGENTAPI_EXE` 驱动 `ConversationService` HTTP+JSON 与 `agentapi send-message --as-user`。
+2. **UDS 极窄受控接口（严禁暴露 CSRF Token）**：
+   - `GET /v1/health`：2s 超时探活 `ConversationService/ListConversations`，Desktop 离线时返回不可达，ACP `initialize` 返 `-32000` 使节点能力自动标 `available: false`（`initialize` 阶段直接返回非空模型列表，保证周期探活零空会话创建）。
+   - `POST /v1/conversations`：调用 `CreateConversation`（带目标 `projectId` 与 `tags: ["ahub-managed"]`，不带 `prompt`）创建空占位并登记。
+   - `DELETE /v1/conversations/{id}`：仅允许删除本进程登记且尚未发送过消息的空占位会话（例如 `sandbox=true` 拒单回滚），已发消息会话返回 HTTP `409`。
+   - `POST /v1/conversations/{id}/send`：登记受控会话表 `~/.config/ahub/agy-desktop-managed.json`（`active: true`），首轮按需调用 `UpdateConversation` 写入标题，并以子进程 `ANTIGRAVITY_PROJECT_ID=<projectId>` 执行 `agentapi send-message --as-user`。
+   - `GET /v1/conversations/{id}/poll?after_step=<n>`：拉取 `GetConversation` 状态与 `transcript.jsonl` 增量结构化步骤（4 MiB 单行有界读取）；收敛须满足 `runState == "RUN_STATE_IDLE"` 且（观测到新 `PLANNER_RESPONSE:DONE` 或曾见 `RUN_STATE_RUNNING` 且超过 `1500ms` 宽限窗）连续 2 次一致。
+   - `POST /v1/conversations/{id}/detach`：将登记表置为 `active: false` 并写入 `suppress_until = now + 60s`。
+3. **显式能力边界（`Q1`–`Q3` 全选 A）**：
+   - **取消语义（best-effort detach）**：因官方 API 无 `CancelConversation`，收到 `hub.abort` 或超时时 `session/cancel` 仅解除等待、触发 `detach` 并在 `stderr` 注明 Desktop 会话可能继续执行至自然结束。
+   - **权限与沙箱边界**：Desktop 会话遵循 Antigravity Desktop 全局与目标 Project 权限策略，无法按 Run 强制终端沙箱，亦不透传 `AHUB_RUN_ID`、`AHUB_DEPTH` 与 `AHUB_RESULT_FILE`（不适用于要求 `result_schema_json` 的任务）；`sandbox=true` 下发至 `agy-desktop` 默认 Fail-Closed 拒绝（`SANDBOX_UNSUPPORTED` 并回滚空占位），仅当 `agents.agy-desktop.args` 显式包含 `--allow-desktop-policy-on-sandbox` 时放行。
+   - **Project 归属与空项目防污染**：`install` 时默认绑定 `~/.gemini/config/projects/` 中首个既有非 Sidecar 项目（或 `--project-id`）作为 Sidecar 注册占位；实际派单复用 `ResolveAgyProject(workdir)` 按目标 `workdir` 动态覆盖 `projectId`，未命中既有 Project 时直接 Fail-Closed 报错，命中父目录 Project 时在 Prompt 头部注入 `[ahub workdir: <workdir>]`。
+   - **`ask_question` 阻塞态**：等待人工回答期间 `runState` 保持 `RUN_STATE_RUNNING`；垫片通过增量解析 `transcript.jsonl` 检出末步 `ask_question` / `notify_user` 后立即向事件流发射 `waiting_input` 更新与 `stderr` 提示，并持续等待直至用户在 Desktop App 完成回答后收敛或达到 `timeout_sec`。
 
 #### `agy` 项目归属解析规则
 
@@ -249,7 +269,7 @@ type Driver interface {
 | `claude` | `~/.claude/settings.json`（`Notification`、`Stop` Hook） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt`）、`turn_summary`（`Stop` `last_assistant_message`；自动跳过 `SubagentStop`/`SubagentEnd` 及含 `agent_id`/`subagent_type`/`parent_session_id` 的子代理事件） | 未读外部全盘历史，依赖 Hook 传入 JSON |
 | `codebuddy` | `~/.codebuddy/settings.json`（`Notification`、`Stop` Hook 调 `ahub native-emit --from-hook codebuddy`） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt`）、`turn_summary`（`Stop` `last_assistant_message`；自动跳过 `SubagentStop`/`SubagentEnd` 及含 `agent_id`/`subagent_type`/`parent_session_id` 的子代理事件） | 未读外部全盘历史，依赖 Hook 传入 JSON |
 | `codex` | `~/.codex/config.toml`（`notify = [...]`） | `turn_summary`（`agent-turn-complete`） | Codex TUI 审批/互动提示不经 `notify` 触发 |
-| `agy` | `~/.gemini/config/hooks.json` 或 `.agents/hooks.json`（`Stop` Hook） | `turn_summary`（跳过 `fullyIdle: false`、`exit_plan_mode` 交接及子代理会话——含 `parentConversationId`、`rootConversationId != conversationId`，或转录流满足 `hasSubagentEntry && !hasUserInput && !hasAskQuestion` 的子代理轨迹，**无论宿主 `Stop` Hook 是否向 `lastUserInput` 回填派发指令均一律按 `subagent_session` 跳过**；结合 `executionId` 与 `(lastStep, lineCount)` 构造幂等键防跨回合碰撞；开启 `include_transcript_summary` 时提取末条回复，若末步调用 `ask_question` 则上报 `interaction_needed`） | 仅靠内置弹窗但未落盘至 Transcript 的非工具交互不触发 `Stop` |
+| `agy` | `~/.gemini/config/hooks.json` 或 `.agents/hooks.json`（`Stop` Hook） | `turn_summary`（跳过 `fullyIdle: false`、`exit_plan_mode` 交接、子代理会话——含 `parentConversationId`、`rootConversationId != conversationId` 或转录流满足 `hasSubagentEntry && !hasUserInput && !hasAskQuestion`，**无论宿主 `Stop` Hook 是否向 `lastUserInput` 回填派发指令均一律按 `subagent_session` 跳过**，以及 `~/.config/ahub/agy-desktop-managed.json` 中处于 `active` 或 `60s` 冷却窗内的 `agy-desktop` 受控会话 `managed_by_ahub_desktop`；结合 `executionId` 与 `(lastStep, lineCount)` 构造幂等键防跨回合碰撞；开启 `include_transcript_summary` 时提取末条回复，若末步调用 `ask_question` 则上报 `interaction_needed`） | 仅靠内置弹窗但未落盘至 Transcript 的非工具交互不触发 `Stop`；受控会话超过 `60s` 冷却窗后若在 Desktop 人工续聊将自动恢复原生通知 |
 | `pi` | `~/.pi/agent/extensions/ahub-native-notify.ts` 自动加载扩展 | `turn_summary`（`agent_settled`/`agent_end`）、`interaction_needed`（`ui_prompt_start`） | 无 UI 的 headless `-p` 默认跳过防刷屏 |
 | `omp` | `~/.omp/agent/extensions/ahub-native-notify.ts` 自动加载扩展（或 `--from-hook omp`） | `turn_summary`（`agent_settled`/`agent_end`）、`interaction_needed`（`tool_approval_requested` / `ui_prompt_start`） | 无 UI 的 headless `-p` 默认跳过防刷屏 |
 | `grok` | `~/.grok/hooks/ahub-native-notify.json`（`Notification`、`Stop` 调 `ahub native-emit --from-hook grok`） | `interaction_needed`（`Notification`，自动跳过 `idle_prompt` 与 `task_complete`）、`turn_summary`（`Stop`，跳过 `stop_hook_active` 与 `SubagentStop`/子代理字段） | 依赖 Grok Hook 传入 `cwd`/`last_assistant_message` |

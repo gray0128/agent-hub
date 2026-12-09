@@ -36,28 +36,53 @@ type agyProjectCandidate struct {
 	hasPolicy     bool
 }
 
-// ResolveAgyProjectID finds the Antigravity project UUID bound to workdir under ~/.gemini/config/projects.
-func ResolveAgyProjectID(workdir string) string {
+// AgyProjectMatch describes a matched Antigravity Desktop project for a workdir.
+type AgyProjectMatch struct {
+	ID    string
+	Exact bool
+}
+
+// ResolveAgyProject finds the Antigravity project UUID bound to workdir under ~/.gemini/config/projects
+// and reports whether the match was exact or an ancestor folder match.
+func ResolveAgyProject(workdir string) (AgyProjectMatch, bool) {
 	trimmed := strings.TrimSpace(workdir)
 	if trimmed == "" {
-		return ""
+		return AgyProjectMatch{}, false
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
+		return AgyProjectMatch{}, false
+	}
+	return ResolveAgyProjectFromDir(trimmed, filepath.Join(home, ".gemini", "config", "projects"))
+}
+
+// ResolveAgyProjectID finds the Antigravity project UUID bound to workdir under ~/.gemini/config/projects.
+func ResolveAgyProjectID(workdir string) string {
+	m, ok := ResolveAgyProject(workdir)
+	if !ok {
 		return ""
 	}
-	return resolveAgyProjectIDFromDir(trimmed, filepath.Join(home, ".gemini", "config", "projects"))
+	return m.ID
 }
 
 func resolveAgyProjectIDFromDir(workdir, projectsDir string) string {
+	m, ok := ResolveAgyProjectFromDir(workdir, projectsDir)
+	if !ok {
+		return ""
+	}
+	return m.ID
+}
+
+// ResolveAgyProjectFromDir finds the best Antigravity project match for workdir in projectsDir.
+func ResolveAgyProjectFromDir(workdir, projectsDir string) (AgyProjectMatch, bool) {
 	targetPaths := canonicalPathVariants(workdir)
 	if len(targetPaths) == 0 {
-		return ""
+		return AgyProjectMatch{}, false
 	}
 
 	entries, err := os.ReadDir(projectsDir)
 	if err != nil {
-		return ""
+		return AgyProjectMatch{}, false
 	}
 
 	var best *agyProjectCandidate
@@ -94,9 +119,12 @@ func resolveAgyProjectIDFromDir(workdir, projectsDir string) string {
 	}
 
 	if best == nil {
-		return ""
+		return AgyProjectMatch{}, false
 	}
-	return best.id
+	return AgyProjectMatch{
+		ID:    best.id,
+		Exact: best.exact,
+	}, true
 }
 
 func matchAgyProject(projID string, proj agyProjectFile, targetPaths []string) (agyProjectCandidate, bool) {

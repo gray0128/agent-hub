@@ -126,11 +126,17 @@ func TestResolveAgyProjectIDMatches(t *testing.T) {
 	if got := resolveAgyProjectIDFromDir(wsFolder, projectsDir); got != folderID {
 		t.Fatalf("folderUri exact match: got %q, want %q", got, folderID)
 	}
+	if match, ok := ResolveAgyProjectFromDir(wsFolder, projectsDir); !ok || match.ID != folderID || !match.Exact {
+		t.Fatalf("ResolveAgyProjectFromDir exact: got (%+v, %v), want (ID=%q Exact=true)", match, ok, folderID)
+	}
 	if got := resolveAgyProjectIDFromDir(wsEncoded, projectsDir); got != encodedID {
 		t.Fatalf("percent-encoded folderUri match: got %q, want %q", got, encodedID)
 	}
 	if got := resolveAgyProjectIDFromDir(wsOuterSub, projectsDir); got != outerID {
 		t.Fatalf("outer ancestor match: got %q, want %q", got, outerID)
+	}
+	if match, ok := ResolveAgyProjectFromDir(wsOuterSub, projectsDir); !ok || match.ID != outerID || match.Exact {
+		t.Fatalf("ResolveAgyProjectFromDir ancestor: got (%+v, %v), want (ID=%q Exact=false)", match, ok, outerID)
 	}
 	if got := resolveAgyProjectIDFromDir(wsInnerSub, projectsDir); got != innerID {
 		t.Fatalf("deeper nested ancestor match: got %q, want %q", got, innerID)

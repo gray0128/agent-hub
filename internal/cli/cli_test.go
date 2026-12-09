@@ -926,6 +926,11 @@ func TestJSONSubcommandsEmitSingleValidErrorJSONOnFlagParseFailure(t *testing.T)
 		{"node_serve", []string{"--json", "node", "serve", "--unknown-flag"}},
 		{"node_shim", []string{"--json", "node", "shim", "--unknown-flag"}},
 		{"node_service", []string{"--json", "node", "service", "status", "--unknown-flag"}},
+		{"node_agy_desktop_install", []string{"--json", "node", "agy-desktop", "install", "--unknown-flag"}},
+		{"node_agy_desktop_status", []string{"--json", "node", "agy-desktop", "status", "--unknown-flag"}},
+		{"node_agy_desktop_uninstall", []string{"--json", "node", "agy-desktop", "uninstall", "--unknown-flag"}},
+		{"node_agy_desktop_sidecar", []string{"--json", "node", "agy-desktop", "sidecar", "--unknown-flag"}},
+		{"node_agy_desktop_acp", []string{"--json", "node", "agy-desktop", "acp", "--unknown-flag"}},
 	}
 
 	for _, tc := range cases {

@@ -262,6 +262,22 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "sandbox_reject" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"sessionId": activeSessionID,
+						"configOptions": []map[string]interface{}{
+							{"id": "sandbox", "name": "Sandbox", "category": "sandbox", "type": "select", "currentValue": "false", "options": []map[string]interface{}{
+								{"value": "false", "name": "Local"},
+								{"value": "true", "name": "Sandbox"},
+							}},
+						},
+					},
+				})
+				continue
+			}
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -294,6 +310,24 @@ func TestACPHelperProcess(t *testing.T) {
 			})
 
 		case "session/set_config_option":
+			if mode == "sandbox_reject" {
+				var p struct {
+					ConfigID string `json:"configId"`
+					Value    string `json:"value"`
+				}
+				_ = json.Unmarshal(msg.Params, &p)
+				if p.ConfigID == "sandbox" && p.Value == "true" {
+					writeLine(map[string]interface{}{
+						"jsonrpc": "2.0",
+						"id":      msg.ID,
+						"error": map[string]interface{}{
+							"code":    -32001,
+							"message": "sandbox not supported",
+						},
+					})
+					continue
+				}
+			}
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -317,6 +351,9 @@ func TestACPHelperProcess(t *testing.T) {
 			os.Exit(0)
 
 		case "session/prompt":
+			if mode == "sandbox_reject" {
+				logEvent(map[string]interface{}{"event": "unexpected_prompt_after_sandbox_reject"})
+			}
 			if mode == "permission" {
 				pendingPermPromptID = append(json.RawMessage(nil), msg.ID...)
 				writeLine(map[string]interface{}{
@@ -1211,5 +1248,40 @@ func TestACPDriverCoalescesStreamingChunksAndSkipsEmptyToolUpdates(t *testing.T)
 	}
 	if toolResultEvents != 1 {
 		t.Fatalf("expected 1 completed tool_result event (empty updates skipped), got %d", toolResultEvents)
+	}
+}
+
+func TestACPDriverSandboxRejectionFailsClosedWithoutNativeSessionID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wrapper test skipped on windows")
+	}
+	t.Parallel()
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "sandbox-reject.log")
+	wrapper := writeACPMockWrapper(t, tmpDir, "sandbox_reject", logPath, "")
+
+	res := NewACPDriver("agy-desktop").Execute(context.Background(), RunSpec{
+		Run: api.RunRecord{
+			ID:         "run_sbx_reject",
+			Agent:      "agy-desktop",
+			Workdir:    tmpDir,
+			Sandbox:    true,
+			Prompt:     "Should fail before prompt",
+			TimeoutSec: 15,
+		},
+		AgentName:   "agy-desktop",
+		AgentConfig: config.AgentConfig{Enabled: true, Protocol: config.AgentProtocolACP, Command: wrapper},
+		Workdir:     tmpDir,
+	}, nil)
+
+	if res.Status != "failed" || res.ErrorCode != "SANDBOX_UNSUPPORTED" {
+		t.Fatalf("expected failed/SANDBOX_UNSUPPORTED, got %+v", res)
+	}
+	if res.NativeSessionID != "" {
+		t.Fatalf("expected empty NativeSessionID when sandbox rejected, got %q", res.NativeSessionID)
+	}
+	logText, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logText), "unexpected_prompt_after_sandbox_reject") {
+		t.Fatalf("session/prompt should not be called after sandbox rejection, log=%s", string(logText))
 	}
 }
