@@ -3,7 +3,12 @@ import type { Harness, RegistryReader, ToolRegistration } from "@earendil-works/
 import { Cron } from "croner";
 import type { BotStateRepo } from "../db/repo";
 import {
-  deliverFinalResponse,
+  createProactiveMessenger,
+  isWithinQuietHours,
+  parseSilentNoop,
+  type ProactiveMessengerPort
+} from "../discord/proactive";
+import {
   readAssistantAnswerText,
   SAFE_ALLOWED_MENTIONS,
   type DiscordSendTarget
@@ -35,6 +40,7 @@ export const READ_ONLY_REMOVED_TOOLS: readonly string[] = [
   "mynote_delete_block",
   "mynote_ext_run",
   "schedule_routine",
+  "schedule_reminder",
   "toggle_routine",
   "delete_routine"
 ];
@@ -49,6 +55,7 @@ export const PINNED_DISPATCH_REMOVED_TOOLS: readonly string[] = [
   "mynote_delete_block",
   "mynote_ext_run",
   "schedule_routine",
+  "schedule_reminder",
   "toggle_routine",
   "delete_routine"
 ];
@@ -140,17 +147,29 @@ function buildRemovedTools(
 }
 
 function buildRoutineInstructions(routine: RoutineRow, slotKey: string): string {
+  const silentRule = routine.silent_if_noop
+    ? "If there is nothing actionable, unusual, or worth interrupting the user about, reply ONLY with `[[NO_NOTIFY]]` followed by a brief internal reason so Discord stays quiet. You may still update your private notebook via `assistant_memory_write` before replying `[[NO_NOTIFY]]`."
+    : "Summarize your message concisely and naturally for Discord.";
+  if (routine.schedule_kind === "once") {
+    return [
+      `You are delivering a scheduled one-shot reminder "${routine.name}" (slot ${slotKey}).`,
+      "You only have read-only hub tools, memory tools, my-note read tools, `mynote_add_block`, and `assistant_memory_write`.",
+      "Deliver the reminder clearly and helpfully so the user can reply in this conversation if they want to follow up.",
+      silentRule
+    ].join(" ");
+  }
   if (routine.policy === "pinned_dispatch") {
     return [
       `You are executing scheduled routine "${routine.name}" (slot ${slotKey}) under policy "pinned_dispatch".`,
       `You may ONLY invoke dispatch_run with node_id="${routine.pinned_node_id}", workdir="${routine.pinned_workdir}", agent="${routine.pinned_agent}", sandbox=true.`,
-      "All other write/mutation tools are disabled. Summarize your findings concisely for Discord."
+      "All other write/mutation tools are disabled.",
+      silentRule
     ].join(" ");
   }
   return [
     `You are executing scheduled routine "${routine.name}" (slot ${slotKey}) under policy "read_only".`,
-    "You only have read-only hub tools, memory_entries, memory_read, memory_append, read-only mynote tools, and mynote_add_block. Do not attempt remote writes or dispatches.",
-    "Summarize your findings concisely for Discord."
+    "You only have read-only hub tools, memory_entries, memory_read, memory_append, read-only mynote tools, mynote_add_block, and assistant_memory_write. Do not attempt remote writes or dispatches.",
+    silentRule
   ].join(" ");
 }
 
@@ -168,6 +187,7 @@ export interface CreateRoutineSchedulerDeps {
   readonly registry?: RegistryReader;
   readonly providerRegistry: ProviderRegistryPort;
   readonly resolveChannel: (channelId: string) => Promise<DiscordSendTarget | null>;
+  readonly proactiveMessenger?: ProactiveMessengerPort;
   readonly logger: LoggerPort;
   readonly nowMs?: () => number;
   readonly tickIntervalMs?: number;
@@ -182,6 +202,14 @@ export function createRoutineScheduler(
 ): RoutineSchedulerHandle {
   const nowMs = deps.nowMs ?? Date.now;
   const tickIntervalMs = deps.tickIntervalMs ?? ROUTINE_TICK_INTERVAL_MS;
+  const proactiveMessenger =
+    deps.proactiveMessenger ??
+    createProactiveMessenger({
+      config: deps.config,
+      repo: deps.repo,
+      resolveChannel: deps.resolveChannel,
+      logger: deps.logger
+    });
 
   let started = false;
   let stopped = false;
@@ -197,7 +225,7 @@ export function createRoutineScheduler(
   const ensureNextRunInitialized = (currentMs: number, currentIso: string): void => {
     const enabledRoutines = deps.repo.listRoutines({ enabledOnly: true });
     for (const routine of enabledRoutines) {
-      if (routine.next_run_at === null) {
+      if (routine.schedule_kind === "cron" && routine.next_run_at === null) {
         try {
           const { nextRunAt } = validateCronSchedule(
             routine.cron_expr,
@@ -287,7 +315,35 @@ export function createRoutineScheduler(
         return;
       }
 
-      if (!isTargetChannelAllowed(deps.config, routine.target_channel_id)) {
+      const rawAnswer = await readAssistantAnswerText(
+        conversation,
+        settled.answer,
+        BACKGROUND_CONTEXT
+      );
+
+      if (routine.silent_if_noop) {
+        const silent = parseSilentNoop(rawAnswer);
+        if (silent.silent) {
+          deps.logger.info("routine_silent_noop", {
+            routineId: routine.id,
+            slotKey,
+            reason: silent.reason
+          });
+          deps.repo.finishRoutineRun({
+            routineRunId,
+            routineId: routine.id,
+            status: "ok",
+            piSubmissionId: submissionId,
+            discordMessageId: null,
+            errorMessage: "SILENT_NOOP",
+            now: finishedIso
+          });
+          refreshCache();
+          return;
+        }
+      }
+
+      if (routine.delivery_mode !== "dm" && !isTargetChannelAllowed(deps.config, routine.target_channel_id)) {
         const errMsg = `CHANNEL_NOT_ALLOWED: target_channel_id ${routine.target_channel_id} is not in ALLOWED_CHANNEL_IDS.`;
         deps.logger.warn("routine_target_channel_blocked", {
           routineId: routine.id,
@@ -305,44 +361,50 @@ export function createRoutineScheduler(
         return;
       }
 
-      const channel = await deps.resolveChannel(routine.target_channel_id);
-      if (!channel) {
-        const errMsg = `DISCORD_CHANNEL_UNAVAILABLE: channel ${routine.target_channel_id} could not be resolved.`;
-        deps.logger.warn("routine_target_channel_unavailable", {
+      const bodyText = redactSecrets(rawAnswer).trim() || "（无文本输出）";
+      const header =
+        routine.schedule_kind === "once"
+          ? `[提醒: ${redactSecrets(routine.name)}]`
+          : `[Routine: ${redactSecrets(routine.name)} · ${slotKey}]`;
+
+      const delivered = await proactiveMessenger.deliver({
+        piConversationId: String(conversation.id),
+        deliveryMode: routine.delivery_mode,
+        targetChannelId: routine.target_channel_id,
+        ownerUserId: routine.created_by_user_id,
+        threadTitle:
+          routine.schedule_kind === "once"
+            ? `提醒: ${routine.name}`
+            : `巡检: ${routine.name} (${slotKey})`,
+        header,
+        bodyText,
+        sourceId: routineRunId
+      });
+
+      if (!delivered.ok) {
+        deps.logger.warn("routine_delivery_failed", {
           routineId: routine.id,
-          channelId: routine.target_channel_id
+          channelId: routine.target_channel_id,
+          errorCode: delivered.errorCode
         });
         deps.repo.finishRoutineRun({
           routineRunId,
           routineId: routine.id,
           status: "failed",
           piSubmissionId: submissionId,
-          errorMessage: errMsg,
+          errorMessage: delivered.errorMessage,
           now: finishedIso
         });
         refreshCache();
         return;
       }
 
-      const rawAnswer = await readAssistantAnswerText(
-        conversation,
-        settled.answer,
-        BACKGROUND_CONTEXT
-      );
-      const bodyText = redactSecrets(rawAnswer).trim() || "（无文本输出）";
-      const header = `[Routine: ${redactSecrets(routine.name)} · ${slotKey}]`;
-      const sentMsg = await deliverFinalResponse({
-        rawText: `${header}\n${bodyText}`,
-        target: channel,
-        sourceMessageId: routineRunId
-      });
-
       deps.repo.finishRoutineRun({
         routineRunId,
         routineId: routine.id,
         status: "ok",
         piSubmissionId: submissionId,
-        discordMessageId: sentMsg.id,
+        discordMessageId: delivered.discordMessageId,
         now: finishedIso
       });
       refreshCache();
@@ -386,37 +448,54 @@ export function createRoutineScheduler(
       return;
     }
 
-    let futureNextRunAt: string;
-    try {
-      futureNextRunAt = validateCronSchedule(
-        routine.cron_expr,
-        routine.timezone,
-        currentMs
-      ).nextRunAt;
-    } catch (err) {
-      deps.logger.error("routine_invalid_schedule_in_db", {
-        routineId: routine.id,
-        error: redactSecrets(err instanceof Error ? err.message : String(err))
-      });
-      return;
-    }
-
-    const overdueMs = currentMs - nextRunAtMs;
+    let futureNextRunAt: string | null = null;
     let slotKey: string;
 
-    if (overdueMs > OVERDUE_GRACE_MS) {
-      if (routine.missed_policy === "skip") {
-        deps.repo.advanceRoutineNextRun(routine.id, futureNextRunAt, currentIso);
-        deps.logger.info("routine_overdue_skipped", {
+    if (routine.schedule_kind === "once") {
+      if (routine.respect_quiet_hours && isWithinQuietHours(currentMs, deps.config.quietHours, routine.timezone)) {
+        deps.logger.info("reminder_delayed_for_quiet_hours", { routineId: routine.id });
+        return;
+      }
+      slotKey = `once:${computeSlotKey(nextRunAtMs, routine.timezone)}`;
+    } else {
+      try {
+        futureNextRunAt = validateCronSchedule(
+          routine.cron_expr,
+          routine.timezone,
+          currentMs
+        ).nextRunAt;
+      } catch (err) {
+        deps.logger.error("routine_invalid_schedule_in_db", {
           routineId: routine.id,
-          missedNextRunAt: routine.next_run_at,
+          error: redactSecrets(err instanceof Error ? err.message : String(err))
+        });
+        return;
+      }
+
+      if (routine.respect_quiet_hours && isWithinQuietHours(currentMs, deps.config.quietHours, routine.timezone)) {
+        deps.repo.advanceRoutineNextRun(routine.id, futureNextRunAt, currentIso);
+        deps.logger.info("routine_quiet_hours_skipped", {
+          routineId: routine.id,
           nextRunAt: futureNextRunAt
         });
         return;
       }
-      slotKey = computeSlotKey(currentMs, routine.timezone);
-    } else {
-      slotKey = computeSlotKey(nextRunAtMs, routine.timezone);
+
+      const overdueMs = currentMs - nextRunAtMs;
+      if (overdueMs > OVERDUE_GRACE_MS) {
+        if (routine.missed_policy === "skip") {
+          deps.repo.advanceRoutineNextRun(routine.id, futureNextRunAt, currentIso);
+          deps.logger.info("routine_overdue_skipped", {
+            routineId: routine.id,
+            missedNextRunAt: routine.next_run_at,
+            nextRunAt: futureNextRunAt
+          });
+          return;
+        }
+        slotKey = computeSlotKey(currentMs, routine.timezone);
+      } else {
+        slotKey = computeSlotKey(nextRunAtMs, routine.timezone);
+      }
     }
 
     const modelSpec = deps.providerRegistry.resolveModelSpec(
@@ -471,6 +550,7 @@ export function createRoutineScheduler(
       targetChannelId: routine.target_channel_id,
       piConversationId: String(conversation.id),
       ownerUserId: routine.created_by_user_id,
+      proactiveSource: routine.schedule_kind === "once" ? "reminder" : "routine",
       modelProvider: modelSpec.provider,
       modelId: modelSpec.modelId,
       thinkingLevel,
@@ -573,6 +653,12 @@ export function createRoutineScheduler(
 
     listRoutines() {
       return [...cachedRoutines];
+    },
+
+    status() {
+      return {
+        activeExecutions: activeExecutionPromises.size
+      };
     },
 
     async runTick() {

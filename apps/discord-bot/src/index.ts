@@ -15,14 +15,19 @@ import {
   type DiscordMessageLike
 } from "./discord/bridge";
 import { BotCommandHandler, buildAssistantSlashCommand } from "./discord/commands";
+import { createProactiveMessenger } from "./discord/proactive";
+import type { DiscordSendTarget } from "./discord/renderer";
 import { createHubClient } from "./hub/client";
+import { createProactiveEventEngine } from "./hub/proactive-triggers";
 import { createHubStream } from "./hub/stream";
 import { createMemctlBridge } from "./mcp/memctl";
 import { createMynoteBridge } from "./mynote/client";
+import { createPersonaStore } from "./persona/store";
 import { createProviderRegistry } from "./providers/registry";
 import { redactJsonValue, redactSecrets } from "./redact";
 import { createRoutineScheduler, type RoutineSchedulerHandle } from "./routines/scheduler";
-import type { LoggerPort } from "./types";
+import { createRoutineSyncStore } from "./routines/mynote-sync";
+import type { LoggerPort, ProactiveEventEnginePort } from "./types";
 
 const SHUTDOWN_TIMEOUT_MS = 20_000;
 
@@ -91,6 +96,11 @@ export async function main(): Promise<void> {
     config,
     logger
   });
+  const personaStore = createPersonaStore({
+    config,
+    mynoteBridge,
+    logger
+  });
 
   const intents = [
     GatewayIntentBits.Guilds,
@@ -113,6 +123,31 @@ export async function main(): Promise<void> {
     return channel as unknown as DiscordChannelLike;
   };
 
+  const resolveDmChannel = async (userId: string): Promise<DiscordSendTarget | null> => {
+    if (!config.allowDm || !config.allowedUserIds.includes(userId)) {
+      return null;
+    }
+    try {
+      const user =
+        client.users.cache.get(userId) ?? (await client.users.fetch(userId).catch(() => null));
+      if (!user) return null;
+      const dm = await user.createDM();
+      return dm as unknown as DiscordSendTarget;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn("discord_dm_resolve_failed", { userId, error: redactSecrets(msg) });
+      return null;
+    }
+  };
+
+  const proactiveMessenger = createProactiveMessenger({
+    config,
+    repo,
+    resolveChannel: resolveDiscordChannel,
+    resolveDmChannel,
+    logger
+  });
+
   const approvalUi = createDiscordApprovalUi({
     resolveChannel: resolveDiscordChannel,
     logger
@@ -120,6 +155,16 @@ export async function main(): Promise<void> {
 
   let harnessHandle: AssistantHarnessHandle | null = null;
   let routineScheduler: RoutineSchedulerHandle | undefined;
+  let proactiveEventEngine: ProactiveEventEnginePort | undefined;
+  const routineSyncStore = createRoutineSyncStore({
+    config,
+    repo,
+    mynoteBridge,
+    providerRegistry,
+    resolveChannel: resolveDiscordChannel,
+    onRoutinesChanged: () => routineScheduler?.reload(),
+    logger
+  });
   const hubStream = createHubStream({
     config,
     authMode,
@@ -129,6 +174,9 @@ export async function main(): Promise<void> {
     signalRunSettled: async (taskId, signalKey, payload) => {
       if (!harnessHandle) return "closed";
       return harnessHandle.signalRunSettled(taskId, signalKey, payload);
+    },
+    onStreamFrame: (frame) => {
+      proactiveEventEngine?.handleStreamFrame(frame);
     }
   });
 
@@ -141,6 +189,8 @@ export async function main(): Promise<void> {
     hubStream,
     memctlBridge,
     mynoteBridge,
+    personaStore,
+    routineSync: routineSyncStore,
     approvalUi,
     onRunDispatched: (info) =>
       sendRunDispatchedReceipt(
@@ -152,6 +202,19 @@ export async function main(): Promise<void> {
   });
 
   harnessHandle.harness.resume();
+
+  proactiveEventEngine = createProactiveEventEngine({
+    config,
+    authMode,
+    repo,
+    harness: harnessHandle.harness,
+    registry: harnessHandle.registry,
+    providerRegistry,
+    hubClient,
+    proactiveMessenger,
+    logger
+  });
+
   await hubStream.start();
 
   // Re-attach watches for any runs that were in flight before process restart.
@@ -166,6 +229,7 @@ export async function main(): Promise<void> {
     registry: harnessHandle.registry,
     providerRegistry,
     resolveChannel: resolveDiscordChannel,
+    proactiveMessenger,
     logger
   });
 
@@ -179,7 +243,10 @@ export async function main(): Promise<void> {
     hubStream,
     memctl: memctlBridge,
     mynote: mynoteBridge,
-    routineScheduler
+    personaStore,
+    proactiveEventEngine,
+    routineScheduler,
+    routineSync: routineSyncStore
   });
 
   const bridge = createDiscordBridge({
@@ -191,6 +258,7 @@ export async function main(): Promise<void> {
     logger,
     hubClient,
     approvalUi,
+    routineSync: routineSyncStore,
     getBotUserId: () => client.user?.id ?? ""
   });
 
@@ -209,6 +277,12 @@ export async function main(): Promise<void> {
           error: redactSecrets(msg)
         });
       }
+    }
+    try {
+      await routineSyncStore.start();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error("routine_sync_start_failed", { error: redactSecrets(msg) });
     }
     try {
       await routineScheduler?.start();
@@ -261,7 +335,9 @@ export async function main(): Promise<void> {
     safetyTimer.unref?.();
 
     try {
-      // RFC-0005 §11.1 shutdown sequence: scheduler & inbound -> stream & Discord -> memctl -> harness -> SQLite
+      // RFC-0005 §11.1 shutdown sequence: proactive events, routine sync, scheduler & inbound -> stream & Discord -> memctl -> harness -> SQLite
+      await proactiveEventEngine?.stop();
+      await routineSyncStore.stop();
       await routineScheduler?.stop();
       bridge.stop();
       await hubStream.stop();

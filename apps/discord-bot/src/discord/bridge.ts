@@ -15,7 +15,7 @@ import {
 } from "../agent/approval-gate";
 import type { RunDispatchedInfo } from "../agent/tools-hub";
 import type { BotStateRepo } from "../db/repo";
-import { redactSecrets } from "../redact";
+import { redactSecrets, sanitizePromptTagContent } from "../redact";
 import type {
   ApprovalUiPort,
   BotConfig,
@@ -23,6 +23,7 @@ import type {
   HubClientPort,
   LoggerPort,
   ProviderRegistryPort,
+  RoutineSyncPort,
   ThreadRow
 } from "../types";
 import {
@@ -432,6 +433,7 @@ export interface DiscordBridgeDeps {
   readonly getBotUserId: () => string;
   readonly hubClient?: HubClientPort;
   readonly approvalUi?: ApprovalUiPort;
+  readonly routineSync?: RoutineSyncPort;
   readonly onApprovalButton?: (
     interaction: ButtonInteractionLike,
     decoded: Extract<BotCustomId, { action: "approve" | "deny" }>
@@ -603,9 +605,26 @@ export function createDiscordBridge(deps: DiscordBridgeDeps): DiscordBridge {
         messageId: message.id
       });
 
+      let effectiveThreadRow = threadRow;
+      if (effectiveThreadRow.kind !== "chat") {
+        const upgraded = deps.repo.upgradeThreadToChat(targetChannel.id);
+        await conversation.configure(
+          { tools: null, instructions: null, maxTurns: null },
+          BACKGROUND_CONTEXT
+        );
+        if (upgraded) {
+          effectiveThreadRow = upgraded;
+        }
+        deps.logger.info("proactive_thread_upgraded_to_chat", {
+          discordChannelId: targetChannel.id,
+          previousKind: threadRow.kind,
+          piConversationId: String(conversation.id)
+        });
+      }
+
       const activeModelSpec = deps.providerRegistry.resolveModelSpec(
-        threadRow.model_provider && threadRow.model_id
-          ? { provider: threadRow.model_provider, modelId: threadRow.model_id }
+        effectiveThreadRow.model_provider && effectiveThreadRow.model_id
+          ? { provider: effectiveThreadRow.model_provider, modelId: effectiveThreadRow.model_id }
           : undefined
       );
       const modelMeta = deps.providerRegistry.models.getModel(
@@ -614,8 +633,14 @@ export function createDiscordBridge(deps: DiscordBridgeDeps): DiscordBridge {
       );
       const supportsImage = modelMeta?.input.includes("image") ?? false;
 
+      const pendingContext = deps.repo.consumeThreadPendingContext(targetChannel.id);
+      const basePromptText = promptText || "请分析附带的图片。";
+      const finalPromptText = pendingContext
+        ? `<proactive_context>\n${sanitizePromptTagContent(pendingContext, ["proactive_context", "assistant_boundary"])}\n</proactive_context>\n\n${basePromptText}`
+        : basePromptText;
+
       const userContent = await buildUserInputContent(
-        promptText || "请分析附带的图片。",
+        finalPromptText,
         message,
         supportsImage,
         deps.logger
@@ -779,6 +804,18 @@ export function createDiscordBridge(deps: DiscordBridgeDeps): DiscordBridge {
         }
         if (decoded.action === "cancelrun") {
           await deps.commands.handleCancelRunButton(btn, decoded.runId);
+          return;
+        }
+        if (decoded.action === "approve_rtn_fp" || decoded.action === "deny_rtn_fp") {
+          if (deps.routineSync) {
+            await deps.routineSync.resolvePinnedApprovalButton(btn, decoded);
+          } else {
+            await btn.reply({
+              content: "当前运行切片未启用 my-note 定时任务同步处理器。",
+              allowedMentions: SAFE_ALLOWED_MENTIONS,
+              flags: MessageFlags.Ephemeral
+            });
+          }
           return;
         }
         if (deps.onApprovalButton) {

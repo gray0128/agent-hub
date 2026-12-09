@@ -21,9 +21,14 @@ export const TYPING_HEARTBEAT_MS = 8000;
 
 export const SAFE_ALLOWED_MENTIONS = { parse: [] as readonly string[] } as const;
 
+export interface AllowedMentionsSpec {
+  readonly parse: readonly string[];
+  readonly users?: readonly string[];
+}
+
 export interface DiscordReplyPayload {
   readonly content: string;
-  readonly allowedMentions: { readonly parse: readonly string[] };
+  readonly allowedMentions: AllowedMentionsSpec;
   readonly files?: readonly AttachmentBuilder[];
   readonly components?: readonly ActionRowBuilder<ButtonBuilder>[];
 }
@@ -32,9 +37,15 @@ export interface DiscordEditableMessage {
   readonly id: string;
   edit(payload: DiscordReplyPayload): Promise<DiscordEditableMessage>;
   reply?(payload: DiscordReplyPayload): Promise<DiscordEditableMessage>;
+  startThread?(options: {
+    name: string;
+    autoArchiveDuration?: number;
+  }): Promise<DiscordSendTarget & { readonly id: string; readonly guildId?: string | null }>;
 }
 
 export interface DiscordSendTarget {
+  readonly id?: string;
+  readonly guildId?: string | null;
   send(payload: DiscordReplyPayload): Promise<DiscordEditableMessage>;
   sendTyping?(): Promise<void>;
 }
@@ -345,10 +356,12 @@ export async function deliverFinalResponse(opts: {
   readonly target: DiscordSendTarget;
   readonly placeholder?: DiscordEditableMessage;
   readonly sourceMessageId: string;
+  readonly allowedMentions?: AllowedMentionsSpec;
   readonly editWithRetry?: (msg: DiscordEditableMessage, payload: DiscordReplyPayload) => Promise<DiscordEditableMessage>;
 }): Promise<DiscordEditableMessage> {
   const redacted = formatOutboundText(opts.rawText);
   const chunks = splitMarkdownChunks(redacted, DISCORD_CHUNK_MAX_CHARS);
+  const allowedMentions = opts.allowedMentions ?? SAFE_ALLOWED_MENTIONS;
   const doEdit =
     opts.editWithRetry ??
     (async (msg: DiscordEditableMessage, payload: DiscordReplyPayload) => msg.edit(payload));
@@ -356,7 +369,7 @@ export async function deliverFinalResponse(opts: {
   if (redacted.length <= DISCORD_INLINE_MAX_CHARS && chunks.length <= DISCORD_INLINE_MAX_CHUNKS) {
     const firstPayload: DiscordReplyPayload = {
       content: chunks[0]!,
-      allowedMentions: SAFE_ALLOWED_MENTIONS
+      allowedMentions
     };
     const firstMsg = opts.placeholder
       ? await doEdit(opts.placeholder, firstPayload)
@@ -366,7 +379,7 @@ export async function deliverFinalResponse(opts: {
     for (let i = 1; i < chunks.length; i++) {
       const nextPayload: DiscordReplyPayload = {
         content: chunks[i]!,
-        allowedMentions: SAFE_ALLOWED_MENTIONS
+        allowedMentions
       };
       if (lastMsg.reply) {
         lastMsg = await lastMsg.reply(nextPayload);
@@ -384,7 +397,7 @@ export async function deliverFinalResponse(opts: {
 
   const attachPayload: DiscordReplyPayload = {
     content: summary,
-    allowedMentions: SAFE_ALLOWED_MENTIONS,
+    allowedMentions,
     files: [attachment]
   };
 

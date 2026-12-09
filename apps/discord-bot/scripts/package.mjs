@@ -115,7 +115,15 @@ export async function packageBot(options = {}) {
   });
 
   // Remove workspace source/test files that pnpm deploy may copy from app dir.
-  for (const extra of ["src", "test", "scripts", "tsconfig.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) {
+  for (const extra of [
+    "src",
+    "test",
+    "scripts",
+    "mynote-plugin",
+    "tsconfig.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml"
+  ]) {
     fs.rmSync(path.join(outDir, extra), { recursive: true, force: true });
   }
 

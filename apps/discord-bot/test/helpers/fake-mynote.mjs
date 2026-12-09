@@ -107,6 +107,248 @@ function emit(code, payload) {
 const cmd = positional[0];
 const sub = positional[1];
 
+const statefulFile = dataDir ? path.join(dataDir, "state.json") : "";
+const useStateful = Boolean(
+  dataDir && (process.env.FAKE_MYNOTE_STATEFUL === "1" || fs.existsSync(statefulFile))
+);
+
+if (useStateful) {
+  const loadState = () => {
+    if (fs.existsSync(statefulFile)) {
+      return JSON.parse(fs.readFileSync(statefulFile, "utf8"));
+    }
+    return {
+      seq: 10,
+      buffers: [
+        { id: "buf_scratch", name: "scratch", position: "a0", updated_at_ms: 1000, block_count: 1 }
+      ],
+      blocks: [
+        {
+          id: "blk_scratch_1",
+          buffer_id: "buf_scratch",
+          buffer_name: "scratch",
+          lang: "markdown",
+          is_locked: false,
+          redacted: false,
+          head_op_ids: ["op_s1"],
+          content: "# Scratch\npersonal note",
+          updated_at_ms: 1000
+        }
+      ],
+      forceNextUpdateMismatch: false
+    };
+  };
+  const saveState = (st) => {
+    fs.writeFileSync(statefulFile, JSON.stringify(st, null, 2), "utf8");
+  };
+
+  const st = loadState();
+
+  if (cmd === "sync" && sub === "status") {
+    emit(0, {
+      ok: true,
+      data: { sync_state: "synced", epoch: "ep_stateful", last_seq: st.seq, pending_ops: 0, key_self_check: { ok: true, blocks_missing_key: 0 } },
+      error: null,
+      meta: { sync_state: "synced" }
+    });
+  }
+  if (cmd === "sync" && (sub === "pull" || sub === "push")) {
+    const modeFile = dataDir ? path.join(dataDir, "sync_mode.txt") : "";
+    if (modeFile && fs.existsSync(modeFile) && fs.readFileSync(modeFile, "utf8").trim() === "offline") {
+      emit(6, {
+        ok: false,
+        data: null,
+        error: { code: "SYNC_OFFLINE", message: "Simulated offline relay", retryable: true },
+        meta: { sync_state: "pending_offline" }
+      });
+    }
+    emit(0, { ok: true, data: { action: sub, last_seq: sub === "push" ? st.seq : st.seq }, error: null, meta: { sync_state: "synced" } });
+  }
+  if (cmd === "buf" && sub === "ls") {
+    const out = st.buffers.map((b) => ({
+      ...b,
+      block_count: st.blocks.filter((blk) => blk.buffer_id === b.id && !blk.deleted).length
+    }));
+    emit(0, { ok: true, data: out, error: null, meta: { sync_state: "synced" } });
+  }
+  if (cmd === "buf" && sub === "create") {
+    const name = positional[2] ?? "";
+    if (!name) {
+      emit(2, { ok: false, data: null, error: { code: "INVALID_ARGUMENT", message: "missing buffer name" }, meta: {} });
+    }
+    const existing = st.buffers.find((b) => b.name === name);
+    if (existing) {
+      emit(0, { ok: true, data: existing, error: null, meta: { sync_state: "synced" } });
+    }
+    st.seq += 1;
+    const created = { id: `buf_${st.seq}`, name, position: `a${st.seq}`, updated_at_ms: Date.now(), block_count: 0 };
+    st.buffers.push(created);
+    saveState(st);
+    emit(0, { ok: true, data: created, error: null, meta: { sync_state: "synced" } });
+  }
+  if (cmd === "ls") {
+    const hasExplicitBuf = rawArgs.includes("--buf");
+    const targetBuf = st.buffers.find((b) => b.name === buf || b.id === buf);
+    if (hasExplicitBuf && !targetBuf) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Buffer ${buf} not found` }, meta: {} });
+    }
+    const matching = st.blocks
+      .filter((blk) => !blk.deleted && (!hasExplicitBuf ? true : blk.buffer_id === targetBuf.id))
+      .slice(0, limit)
+      .map((blk) => ({
+        id: blk.id,
+        buffer_id: blk.buffer_id,
+        buffer_name: blk.buffer_name,
+        position: "a0",
+        lang: blk.lang,
+        is_locked: blk.is_locked,
+        redacted: blk.redacted,
+        public_hint: "",
+        head_op_ids: blk.head_op_ids,
+        display_op_id: blk.head_op_ids[0],
+        has_conflict: blk.head_op_ids.length > 1,
+        byte_size: Buffer.byteLength(blk.content, "utf8"),
+        preview: blk.content.slice(0, 80),
+        actor,
+        updated_at_ms: blk.updated_at_ms
+      }));
+    emit(0, { ok: true, data: matching, error: null, meta: { sync_state: "synced" } });
+  }
+  if (cmd === "block" && sub === "get") {
+    const id = positional[2];
+    const blk = st.blocks.find((b) => b.id === id && !b.deleted);
+    if (!blk) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Block ${id} not found` }, meta: {} });
+    }
+    if (blk.is_locked) {
+      emit(5, { ok: false, data: null, error: { code: "BLOCK_LOCKED", message: "Block is locked" }, meta: {} });
+    }
+    emit(0, {
+      ok: true,
+      data: {
+        id: blk.id,
+        buffer_id: blk.buffer_id,
+        position: "a0",
+        lang: blk.lang,
+        is_locked: blk.is_locked,
+        redacted: blk.redacted,
+        has_unlocked_concurrent_version: false,
+        public_hint: null,
+        head_op_ids: blk.head_op_ids,
+        display_op_id: blk.head_op_ids[0],
+        has_conflict: blk.head_op_ids.length > 1,
+        content: blk.content,
+        updated_at_ms: blk.updated_at_ms
+      },
+      error: null,
+      meta: { sync_state: "synced" }
+    });
+  }
+  if (cmd === "add") {
+    const targetBuf = st.buffers.find((b) => b.name === buf || b.id === buf);
+    if (!targetBuf) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Buffer ${buf} not found` }, meta: {} });
+    }
+    st.seq += 1;
+    const blkId = `blk_${st.seq}`;
+    const opId = `op_${st.seq}`;
+    st.blocks.push({
+      id: blkId,
+      buffer_id: targetBuf.id,
+      buffer_name: targetBuf.name,
+      lang: langFlag || "text",
+      is_locked: false,
+      redacted: false,
+      head_op_ids: [opId],
+      content: stdinText,
+      updated_at_ms: Date.now()
+    });
+    saveState(st);
+    emit(0, {
+      ok: true,
+      data: { block_id: blkId, op_id: opId, head_op_ids: [opId], buf: targetBuf.name },
+      error: null,
+      meta: { sync_state: "pending_offline" }
+    });
+  }
+  if (cmd === "block" && sub === "append") {
+    const id = positional[2];
+    const blk = st.blocks.find((b) => b.id === id && !b.deleted);
+    if (!blk) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Block ${id} not found` }, meta: {} });
+    }
+    st.seq += 1;
+    const opId = `op_${st.seq}`;
+    blk.content = `${blk.content}\n${stdinText}`;
+    blk.head_op_ids = [opId];
+    blk.updated_at_ms = Date.now();
+    saveState(st);
+    emit(0, { ok: true, data: { block_id: id, op_id: opId, head_op_ids: [opId] }, error: null, meta: { sync_state: "pending_offline" } });
+  }
+  if (cmd === "block" && sub === "update") {
+    const id = positional[2];
+    const blk = st.blocks.find((b) => b.id === id && !b.deleted);
+    if (!blk) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Block ${id} not found` }, meta: {} });
+    }
+    if (st.forceNextUpdateMismatch) {
+      st.forceNextUpdateMismatch = false;
+      st.seq += 1;
+      const actualOp = `op_concurrent_${st.seq}`;
+      blk.head_op_ids = [actualOp];
+      blk.content = `${blk.content}\n- concurrent human note`;
+      saveState(st);
+      emit(4, {
+        ok: false,
+        data: null,
+        error: { code: "HEAD_MISMATCH", message: "Expected head mismatch", details: { actual_heads: [actualOp] } },
+        meta: { sync_state: "synced" }
+      });
+    }
+    const expectedOk =
+      expectedHeads.length === blk.head_op_ids.length &&
+      blk.head_op_ids.every((h) => expectedHeads.includes(h));
+    if (!expectedOk) {
+      emit(4, {
+        ok: false,
+        data: null,
+        error: { code: "HEAD_MISMATCH", message: "Expected head mismatch", details: { actual_heads: blk.head_op_ids } },
+        meta: { sync_state: "synced" }
+      });
+    }
+    st.seq += 1;
+    const opId = `op_${st.seq}`;
+    blk.content = stdinText;
+    blk.head_op_ids = [opId];
+    blk.updated_at_ms = Date.now();
+    saveState(st);
+    emit(0, { ok: true, data: { block_id: id, op_id: opId, head_op_ids: [opId], content: stdinText }, error: null, meta: { sync_state: "pending_offline" } });
+  }
+  if (cmd === "block" && sub === "delete") {
+    const id = positional[2];
+    const blk = st.blocks.find((b) => b.id === id && !b.deleted);
+    if (!blk) {
+      emit(3, { ok: false, data: null, error: { code: "NOT_FOUND", message: `Block ${id} not found` }, meta: {} });
+    }
+    if (expectedHeads.length > 0) {
+      const expectedOk =
+        expectedHeads.length === blk.head_op_ids.length &&
+        blk.head_op_ids.every((h) => expectedHeads.includes(h));
+      if (!expectedOk) {
+        emit(4, {
+          ok: false,
+          data: null,
+          error: { code: "HEAD_MISMATCH", message: "Expected head mismatch", details: { actual_heads: blk.head_op_ids } },
+          meta: { sync_state: "synced" }
+        });
+      }
+    }
+    blk.deleted = true;
+    saveState(st);
+    emit(0, { ok: true, data: { block_id: id, trashed: true }, error: null, meta: { sync_state: "pending_offline" } });
+  }
+}
+
 if (cmd === "sync" && sub === "status") {
   emit(0, {
     ok: true,

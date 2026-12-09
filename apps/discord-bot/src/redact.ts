@@ -350,3 +350,14 @@ export function wrapUntrustedMynoteOutput(input: UntrustedHubOutputInput): strin
     .replace(UNTRUSTED_CLOSE_TAG_RE, "&lt;/untrusted_hub_output&gt;");
   return `<untrusted_mynote_output source="${safeSource}" id="${safeId}" truncated="${safeTruncated}">\n${safeBody}\n</untrusted_mynote_output>`;
 }
+
+export function sanitizePromptTagContent(raw: string, tagNames: readonly string[]): string {
+  let safe = redactSecrets(raw)
+    .replace(UNTRUSTED_CLOSE_TAG_RE, "&lt;/untrusted_hub_output&gt;")
+    .replace(UNTRUSTED_MYNOTE_CLOSE_TAG_RE, "&lt;/untrusted_mynote_output&gt;");
+  for (const tag of tagNames) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    safe = safe.replace(new RegExp(`</${escaped}>`, "gi"), `&lt;/${tag}&gt;`);
+  }
+  return safe;
+}

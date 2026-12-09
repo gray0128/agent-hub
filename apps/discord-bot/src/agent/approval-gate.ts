@@ -17,6 +17,7 @@ import { encodeCustomId, type BotCustomId } from "../discord/custom-id";
 import { SAFE_ALLOWED_MENTIONS } from "../discord/renderer";
 import { HubApiError } from "../hub/client";
 import { isUngatedMynoteExtRun } from "../mynote/client";
+import { isSoulContent } from "../persona/store";
 import { redactJsonValue, redactSecrets } from "../redact";
 import type {
   ApprovalRow,
@@ -25,7 +26,10 @@ import type {
   BotConfig,
   HubClientPort,
   LoggerPort,
-  RoutineRow
+  PersonaStorePort,
+  RoutineRow,
+  RoutineSyncPort,
+  ThreadKind
 } from "../types";
 
 export const ApprovalDecision = defineSignal({
@@ -61,7 +65,7 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<string> = new Set([
 export interface ThreadGateContext {
   readonly requesterUserId: string;
   readonly discordChannelId: string;
-  readonly kind: "chat" | "routine";
+  readonly kind: ThreadKind;
   readonly routine?: RoutineRow;
 }
 
@@ -71,6 +75,8 @@ export interface CreateApprovalExtensionDeps {
   readonly hubClient: HubClientPort;
   readonly ui: ApprovalUiPort;
   readonly logger: LoggerPort;
+  readonly personaStore?: PersonaStorePort;
+  readonly routineSync?: RoutineSyncPort;
   readonly resolveThreadContext?: (conversationId: string) => ThreadGateContext | undefined;
 }
 
@@ -225,16 +231,109 @@ export function createApprovalExtension(deps: CreateApprovalExtensionDeps): Exte
     hooks: [
       hook(ToolTask, {
         async beforeTool(call, api, context) {
+          const args = (call.arguments ?? {}) as Record<string, unknown>;
+
+          // Hard protection for human-only SOUL blocks & # SOUL shadowing in assistant buffer
+          if (deps.personaStore?.enabled) {
+            if (call.name === "mynote_add_block") {
+              const bufArg = typeof args.buf === "string" ? args.buf : "";
+              const body = typeof args.content === "string" ? args.content : "";
+              if (deps.personaStore.isAssistantBufferTarget(bufArg) && isSoulContent(body)) {
+                return {
+                  block: "SOUL_PROTECTED: Cannot create a '# SOUL' block inside the assistant buffer. SOUL is human-only."
+                };
+              }
+            }
+            if (call.name === "mynote_delete_block" && typeof args.block_id === "string") {
+              const cls = await deps.personaStore.classifyBlock(args.block_id, context.abortSignal);
+              if (cls === "soul") {
+                return {
+                  block: "SOUL_PROTECTED: SOUL blocks are human-only and cannot be deleted by the assistant."
+                };
+              }
+            }
+            if (
+              (call.name === "mynote_update_block" || call.name === "mynote_append_block") &&
+              typeof args.block_id === "string"
+            ) {
+              const cls = await deps.personaStore.classifyBlock(args.block_id, context.abortSignal);
+              if (cls === "soul") {
+                return {
+                  block: "SOUL_PROTECTED: SOUL blocks are human-only and cannot be modified by the assistant."
+                };
+              }
+              if (
+                cls === "assistant_memory" &&
+                call.name === "mynote_update_block" &&
+                typeof args.content === "string" &&
+                isSoulContent(args.content)
+              ) {
+                return {
+                  block: "SOUL_PROTECTED: Cannot overwrite an assistant memory block into a '# SOUL' block."
+                };
+              }
+            }
+          }
+
+          // Hard protection for routines buffer: periodic routines must be managed via schedule_routine / toggle_routine / delete_routine
+          if (deps.routineSync?.enabled) {
+            if (call.name === "mynote_add_block") {
+              const bufArg = typeof args.buf === "string" ? args.buf : "";
+              if (deps.routineSync.isRoutinesBufferTarget(bufArg)) {
+                return {
+                  block: "ROUTINES_PROTECTED: Cannot directly add blocks to the routines buffer. Use `schedule_routine` instead."
+                };
+              }
+            }
+            if (
+              (call.name === "mynote_update_block" ||
+                call.name === "mynote_append_block" ||
+                call.name === "mynote_delete_block") &&
+              typeof args.block_id === "string"
+            ) {
+              if (await deps.routineSync.isRoutinesBlock(args.block_id, context.abortSignal)) {
+                return {
+                  block: "ROUTINES_PROTECTED: Cannot directly modify or delete blocks in the routines buffer. Use `schedule_routine`, `toggle_routine`, or `delete_routine`."
+                };
+              }
+            }
+            if (call.name === "mynote_ext_run") {
+              const pluginId = typeof args.plugin_id === "string" ? args.plugin_id.trim() : "";
+              const actionId = typeof args.action_id === "string" ? args.action_id.trim() : "";
+              const slot = typeof args.slot === "string" ? args.slot.trim() : "";
+              const blockId = typeof args.block_id === "string" ? args.block_id.trim() : "";
+              const isReadOnlyRoutineInspector =
+                actionId === "inspect-routines-table" ||
+                actionId === "inspect-routine-kv" ||
+                (actionId === "" && slot === "inspector");
+              if (pluginId === "ahub-routines" && !isReadOnlyRoutineInspector) {
+                return {
+                  block: "ROUTINES_PROTECTED: Cannot run mutating actions on `ahub-routines`. Use `schedule_routine` or `toggle_routine`."
+                };
+              }
+              if (blockId && slot !== "inspector" && (await deps.routineSync.isRoutinesBlock(blockId, context.abortSignal))) {
+                return {
+                  block: "ROUTINES_PROTECTED: Cannot run mutating plugin actions on a block inside the routines buffer."
+                };
+              }
+            }
+          }
+
           const isRoutineOnlyBlockedMynote = call.name === "mynote_append_block";
-          if (!GATED_TOOLS.has(call.name) && !isRoutineOnlyBlockedMynote) {
+          const isAutonomousOnlyBlocked = call.name === "schedule_reminder";
+          if (!GATED_TOOLS.has(call.name) && !isRoutineOnlyBlockedMynote && !isAutonomousOnlyBlocked) {
             return undefined;
           }
 
-          const args = (call.arguments ?? {}) as Record<string, unknown>;
           const threadCtx = resolveThread(String(api.conversationId));
 
-          // Belt-and-suspenders routine policy guard
-          if (threadCtx.kind === "routine") {
+          // Belt-and-suspenders autonomous policy guard (routine & event threads)
+          if (threadCtx.kind === "routine" || threadCtx.kind === "event") {
+            if (threadCtx.kind === "event") {
+              return {
+                block: `Tool '${call.name}' is blocked inside an autonomous event triage thread.`
+              };
+            }
             const routine = threadCtx.routine;
             if (!routine || routine.policy === "read_only") {
               return {
@@ -251,6 +350,24 @@ export function createApprovalExtension(deps: CreateApprovalExtensionDeps): Exte
               return { block: check.reason };
             }
             return undefined;
+          }
+
+          if (isAutonomousOnlyBlocked) {
+            // schedule_reminder is ungated inside interactive chat threads (A4)
+            return undefined;
+          }
+
+          // In interactive chat threads, updating/appending non-SOUL blocks inside the dedicated assistant buffer is ungated (A1)
+          if (
+            deps.personaStore?.enabled &&
+            (call.name === "mynote_update_block" || call.name === "mynote_append_block") &&
+            typeof args.block_id === "string"
+          ) {
+            const cls = await deps.personaStore.classifyBlock(args.block_id, context.abortSignal);
+            if (cls === "assistant_memory") {
+              deps.personaStore.invalidate();
+              return undefined;
+            }
           }
 
           if (isRoutineOnlyBlockedMynote) {
@@ -420,6 +537,17 @@ export function createApprovalExtension(deps: CreateApprovalExtensionDeps): Exte
               signals: [ApprovalDecision.key(approvalId)]
             }
           };
+        },
+        afterTool(call) {
+          if (
+            deps.personaStore?.enabled &&
+            (call.name === "mynote_add_block" ||
+              call.name === "mynote_append_block" ||
+              call.name === "mynote_update_block" ||
+              call.name === "mynote_delete_block")
+          ) {
+            deps.personaStore.invalidate();
+          }
         }
       })
     ]

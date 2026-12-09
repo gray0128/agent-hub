@@ -55,6 +55,7 @@ export interface HubStreamDeps {
     signalKey: string,
     payload: RunSettledPayload
   ) => Promise<string>;
+  readonly onStreamFrame?: (frame: StreamFrame) => void | Promise<void>;
   readonly logger: LoggerPort;
   readonly wsFactory?: (url: string, protocols: string[]) => HubWebSocketLike;
   readonly random?: () => number;
@@ -427,6 +428,16 @@ export function createHubStream(deps: HubStreamDeps): HubStreamPort {
         void handleRunUpdate(frame.run);
       } else if (frame.type === "snapshot") {
         void handleSnapshot(frame.runs, slot.runId);
+      }
+
+      if (deps.onStreamFrame) {
+        Promise.resolve(deps.onStreamFrame(frame)).catch((err: unknown) => {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+          deps.logger.warn("hub_stream_frame_callback_failed", {
+            frameType: frame.type,
+            error: msg
+          });
+        });
       }
     });
 

@@ -862,3 +862,143 @@ WantedBy=multi-user.target
    - [06-roadmap-and-verification.md](../06-roadmap-and-verification.md)：登记 `RFC-0005` 分期里程碑、独立部署说明与 `make test-discord-bot` 验收入口；
    - [07-eval-framework.md](../07-eval-framework.md)：在扩展门禁清单中登记 `B-01`–`B-10` 与 `MG-B1`–`MG-B6`（若后续涉及 `evals/` 改动，严格遵守 `[eval-only]` 独立提交流程）。
 4. 按 Slice 1 → Slice 2 → Slice 3 → Slice 4 顺序分批实现与验收；全部切片已在 `nuc` 完成端到端实测验收，[2026-12-08-discord-online-bot-architecture.md](../../research/converted/2026-12-08-discord-online-bot-architecture.md) 已移入 `research/converted/` 并更新 [research/README.md](../../research/README.md)。
+
+---
+
+## 15. v1.1 增补契约：主动发起会话、一次性唤醒、Hub 事件分诊与 `my-note` 专属人格记忆
+
+本节补充定义 `apps/discord-bot`（`@ahub/discord-bot`）的自主助手扩展能力；所有变更严格收敛于 `apps/discord-bot/**`，对 `apps/hub-worker`、D1 16 张核心表、`apps/web`、Go CLI 与 `evals/` 保持零改动、零耦合。
+
+### 15.1 裁决摘要（A1–A4）
+
+| 编号 | 决策主题 | 裁决结论 |
+| --- | --- | --- |
+| **A1** | `my-note` 人格与记忆隔离 | 启用专用 Buffer（`MYNOTE_ASSISTANT_BUFFER`，如 `assistant`）。`# SOUL` 块仅人类在 `my-note` 客户端编辑，对助手严格只读（禁止修改、追加、删除及新建同名 `# SOUL` 块遮蔽）；同 Buffer 内非 `SOUL` 块对助手开放免按钮写入（`assistant_memory_write` 在交互与自主回合均免确认，交互 `chat` 中对同 Buffer 记忆块的 `mynote_update_block` / `mynote_append_block` 亦免确认）。个人其他 Buffer 维持既有 `beforeTool` 按钮确认；`memctl` 继续作为跨三机客观工程/运维事实的唯一真相源 |
+| **A2** | 主动触达通道与静音策略 | 支持 `"thread"`、`"dm"`、`"channel"` 三种投递模式：定时巡检与 Hub 事件默认 `"thread"`（在授权父频道发首条消息并 `startThread()` 将真实 Thread ID 原地绑定至 `pi_conversation_id`，实现可续聊子区）；一次性延时提醒与显式私信诉求默认 `"dm"`（若 `ALLOW_DM=false` 则回退 `"thread"`）。支持 `[[NO_NOTIFY]]` 无异常静默退出与 `QUIET_HOURS` 静音时段 |
+| **A3** | Hub 事件驱动主动开聊 | 复用既有 `admin` `/ws/stream` 长连接，默认订阅 4 类（5 源）事件：`run_failed`、`run_needs_approval`（排除 `depth >= 1`、本 Bot 已监听任务及 `discord.source` 自派发）、`native_interaction_needed`（`native_event.upserted`）、`node_offline`（`node.status` 持续离线超防抖阈值）、`board_question`（`board.message_created` 且 `kind='question'` & `status='open'`，仅被动消费 WS 帧，严禁请求任何 board REST 端点） |
+| **A4** | 一次性唤醒与自主思考 | 新增只读专用工具 `schedule_reminder`（`schedule_kind = 'once'`，`policy = 'read_only'`），在交互 `chat` 中免按钮确认直建（受 `MAX_ONE_SHOT_ROUTINES` 与 `30s..30d` 护栏约束），并在自主回合（`routine` / `event`）中移除并硬拦截防套娃；周期性 `schedule_routine` 保持按钮确认；自主思考/复盘通过低频 `read_only` 定时反思任务配合 `silent_if_noop = true` 实现 |
+
+### 15.2 `bot-state.sqlite` Schema v2 与无损迁移
+
+`BOT_STATE_SCHEMA_VERSION` 升级至 `2`，在 `openBotStateDatabase` 内于单事务中执行 `v1 -> v2` 无损迁移：
+
+1. **`bot_threads` 扩展**：
+   - `kind` 放宽为 `CHECK (kind IN ('chat', 'routine', 'event'))`；
+   - 新增列：`proactive_source TEXT`、`upgraded_to_chat_at TEXT`、`pending_context_note TEXT`。
+2. **`bot_routines` 扩展**：
+   - 新增列：`schedule_kind TEXT NOT NULL DEFAULT 'cron' CHECK (schedule_kind IN ('cron', 'once'))`、`run_at TEXT`、`delivery_mode TEXT NOT NULL DEFAULT 'thread' CHECK (delivery_mode IN ('thread', 'dm', 'channel'))`、`silent_if_noop INTEGER NOT NULL DEFAULT 1 CHECK (silent_if_noop IN (0, 1))`、`respect_quiet_hours INTEGER NOT NULL DEFAULT 1 CHECK (respect_quiet_hours IN (0, 1))`。
+3. **新增 `bot_proactive_events` 表**：
+   - 记录 Hub 事件触发流水与去重审计：`id`（`pev_...`）、`dedup_key`（`UNIQUE`）、`source`、`entity_key`、`day_key`、`urgent`、`status`（`running | notified | silent | suppressed | failed`）、`suppress_reason`、`pi_conversation_id`、`discord_channel_id`、`discord_message_id`、`error_message`、`created_at`、`finished_at`；建索引 `(day_key, status)` 与 `(source, entity_key, created_at DESC)`。
+
+### 15.3 三层提示词体系与 `my-note` 人格记忆（`B-11` / `B-12`）
+
+1. **三层隔离顺序**：`assistant_boundary`（硬编码安全底座，最高优先级） → `assistant_persona`（仅注入来自 `MYNOTE_ASSISTANT_BUFFER` `# SOUL` 块的文本，声明仅作语气与性格偏好且不可覆盖安全边界） → `assistant_memory`（注入 `BOT_TIMEZONE` 本地当前时间、助手 `# MEMORY` 快照与专用 Buffer 摘要目录，并明确与 `memctl` 的分工）。
+2. **注入净化**：所有注入提示词的内容均先经 `redactSecrets` 脱敏并对 `</assistant_persona>`、`</assistant_memory>`、`</assistant_boundary>`、`</proactive_context>` 闭合标签执行 XML 转义；超长按 `PERSONA_SOUL_MAX_CHARS` / `PERSONA_MEMORY_MAX_CHARS` 截断。
+3. **兼容双 JSON 形态**：`PersonaStore` 同时兼容真实 `mynote` CLI 数组结构（`data: [...]`）及测试桩对象结构（`{ buffers }` / `{ blocks }`）。
+4. **`assistant_memory_write` 与门禁规则**：
+   - 支持 `append_memory`、`replace_memory`（均带 `--expected-head` 并在 `HEAD_MISMATCH` 退出码 `4` 时自动重读并重试 1 次）与 `add_journal`；
+   - 严禁写入以 `# SOUL` 开头的正文（防遮蔽）；每次写成功后立即失效内存缓存；
+   - 新增确定性指令 `!persona [status|refresh|init]` 与 `/assistant persona [action]`。
+
+### 15.4 统一主动发起与权限两阶段跃迁（`B-14` / `B-15` / `B-16`）
+
+1. **原地重绑定（In-Place Thread Rebinding）**：主动会话开出 Discord Thread 或新 DM 后，必须在同一事务内按 `pi_conversation_id` 原地 `UPDATE bot_threads.discord_channel_id`（及关联 `bot_run_watches.discord_channel_id`），不得新增重复 `pi_conversation_id` 行。
+2. **两阶段权限跃迁**：
+   - 无人值守首回合（`kind = 'routine' | 'event'`）按最小权限执行（`read_only` 或已确认 `pinned_dispatch`，允许 `assistant_memory_write`、`memory_append`、`mynote_add_block`，禁用远端取消/分叉/批量确认/定时管理/提醒创建/`mynote_update_block`）。
+   - 当白名单用户在该绑定的 Thread 或 DM 中发出第一条人工回复时，`bridge.ts` 立即将 `bot_threads.kind` 升级为 `'chat'`（记录 `upgraded_to_chat_at`）并调用 `conversation.configure({ tools: null, instructions: null, maxTurns: null })` 恢复完整交互工具集与正常 `beforeTool` 按钮确认门禁。
+3. **已有 DM 交接**：若主动 DM 发向已存在 `chat` 会话的私信频道，不打断或覆盖既有 `pi_conversation_id`，而是将摘要写入 `bot_threads.pending_context_note`；用户下一次回复 DM 时原子消费并包裹 `<proactive_context>` 注入当前回合。
+4. **静默协议与预算护栏**：
+   - 模型首行输出 `[[NO_NOTIFY]]` 时静默结束且不发送任何 Discord 消息；
+   - `QUIET_HOURS` 期间跳过非紧急周期巡检与非紧急 Hub 事件；`urgent` 事件（`run_needs_approval`、`native_interaction_needed`、`board_question`）与用户显式设立的一次性提醒仍正常触达；
+   - `/ws/stream` 断线重连 `snapshot` 仅更新本地水位线（已知节点状态、既有异常 `run_id` 与原生 `event_id`），不补发历史积压事件；
+   - 单实体冷却（`PROACTIVE_EVENT_COOLDOWN_SEC`）、节点离线防抖（`PROACTIVE_NODE_OFFLINE_DEBOUNCE_SEC`）、每日主动事件上限（`MAX_PROACTIVE_EVENTS_PER_DAY`）与最大并发分诊数（`MAX_PROACTIVE_CONCURRENCY`）在入场前强制裁决。
+
+### 15.5 新增环境变量契约（均可选，向后兼容）
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MYNOTE_ASSISTANT_BUFFER` | 空（不启用人格注入） | 助手专用 `my-note` Buffer 名称（如 `assistant`） |
+| `MYNOTE_SOUL_BLOCK_ID` | 空（按 `# SOUL` 标题识别） | 显式指定只读 `SOUL` 块 ULID |
+| `MYNOTE_PERSONA_TTL_SEC` | `60` | 人格/记忆快照缓存 TTL（秒，`10..3600`） |
+| `PERSONA_SOUL_MAX_CHARS` | `2400` | `SOUL` 注入最大字符数（`500..8000`） |
+| `PERSONA_MEMORY_MAX_CHARS` | `4000` | `MEMORY` 注入最大字符数（`500..12000`） |
+| `PROACTIVE_DEFAULT_CHANNEL_ID` | 空 | 主动开聊默认父频道 Snowflake（非空时须受 `ALLOWED_CHANNEL_IDS` 约束） |
+| `PROACTIVE_DM_USER_ID` | 空（回退首个白名单用户） | 主动 DM 默认接收人 Snowflake（须在 `ALLOWED_USER_IDS` 内） |
+| `PROACTIVE_MENTION_USER` | `false` | 主动开聊是否在首条消息精确 `<@userId>` 提醒（`allowedMentions.parse` 仍恒为 `[]`） |
+| `QUIET_HOURS` | 空 | 免打扰时段，格式 `HH:MM-HH:MM`（按 `BOT_TIMEZONE` 判定） |
+| `MAX_ONE_SHOT_ROUTINES` | `20` | 最大待触发一次性提醒上限（`1..50`） |
+| `MAX_PROACTIVE_EVENTS_PER_DAY` | `15` | 每日 Hub 事件主动开聊上限（`1..100`） |
+| `MAX_PROACTIVE_CONCURRENCY` | `2` | 同时运行的事件分诊会话上限（`1..5`） |
+| `PROACTIVE_EVENTS_ENABLED` | `false` | 是否开启 Hub 事件主动分诊引擎 |
+| `PROACTIVE_EVENT_SOURCES` | 全部 5 源 | 逗号分隔启用事件源：`run_failed,run_needs_approval,native_interaction_needed,node_offline,board_question` |
+| `PROACTIVE_EVENT_COOLDOWN_SEC` | `300` | 同 `(source, entity_key)` 最小触发间隔秒数（`30..86400`） |
+| `PROACTIVE_NODE_OFFLINE_DEBOUNCE_SEC` | `120` | 节点离线防抖秒数（`10..3600`） |
+| `PROACTIVE_EVENT_MODEL` | 空（沿用默认模型） | 事件分诊专用 `<provider>/<modelId>` |
+
+### 15.6 增补验收不变量（`B-11`–`B-16`）与变异门禁（`MG-B7`–`MG-B10`）
+
+| 编号 | 名称 | 核心断言 |
+| --- | --- | --- |
+| **B-11** | **人格记忆注入、预算与防逃逸** | 兼容数组/对象双形态 `mynote` 输出；按 `TTL` 缓存并在写后立即失效；`SOUL`/`MEMORY` 经脱敏并转义闭合标签；超预算截断 |
+| **B-12** | **`SOUL` 只读与专用 Buffer 隔离** | 对 `SOUL` 块的 `update`/`append`/`delete` 及 `# SOUL` 新建在任何会话均被硬拦截；`assistant_memory_write`（含 `HEAD_MISMATCH` 重试）与交互态专用 Buffer 记忆修改免按钮；个人其他 Buffer 仍弹确认按钮且在自主回合被拦截 |
+| **B-13** | **SQLite v1→v2 无损迁移** | 满载 v1 数据的库升级至 v2 后历史数据零丢失，新列与 `bot_proactive_events` 就绪 |
+| **B-14** | **主动 Thread/DM 续聊与权限跃迁** | `thread` 模式建子区并原地重绑定；用户首次回复自动升为 `chat` 并恢复完整写工具（需正常审批）；`[[NO_NOTIFY]]` 零消息发出；已有 DM 写入并消费 `<proactive_context>` |
+| **B-15** | **一次性提醒工具与单次触发停用** | `schedule_reminder` 交互态免确认、自主态禁用、受上限与时间范围约束，触发一次后原子置 `enabled=0, next_run_at=NULL` |
+| **B-16** | **Hub 事件水位线、防抖、冷却与限流** | 重连 `snapshot` 不重放旧异常；5 类事件准确路由；`node_offline` 防抖恢复取消；冷却、静音时段、日配额、并发上限与 `[[NO_NOTIFY]]` 均生效 |
+
+| 变异编号 | 注入变异 | 预期失败不变量 |
+| --- | --- | --- |
+| **MG-B7** | 放行对 `SOUL` 块的 `mynote_update_block` 或允许 `# SOUL` 新建 | `B-12` 必败 |
+| **MG-B8** | 自主 Thread 回复后跳过 `conversation.configure({ tools: null })` 恢复工具 | `B-14` 必败 |
+| **MG-B9** | `once` 提醒触发后不置 `enabled=0` 或在自主回合开放 `schedule_reminder` | `B-15` 必败 |
+| **MG-B10** | 在 `snapshot` 上直接触发历史 `failed` 任务或移除 `cooldown`/日限额检查 | `B-16` 必败 |
+
+---
+
+## 16. v1.2 补充规格：`my-note` 定时任务真源同步与桌面扩展（`R1`–`R5`）
+
+本节补充定义周期性定时任务（`schedule_kind = 'cron'`）的跨端 E2EE 声明真源同步及桌面端辅助插件；所有代码变更严格收敛于 `apps/discord-bot/**`，对 `my-note` 核心/云端/PWA 以及 `apps/hub-worker`、D1 16 表、`apps/web`、Go CLI 与 `evals/` 保持零改动、零耦合。
+
+### 16.1 裁决摘要（`R1`–`R5`）
+
+| 编号 | 决策主题 | 裁决结论 |
+| --- | --- | --- |
+| **R1** | 声明态与运行态职责隔离 | 周期性 `cron` 任务以 `MYNOTE_ROUTINES_BUFFER`（默认 `routines`）为 E2EE 声明式真源；运行态账本（`bot_routine_runs` 槽位幂等锁、30 分钟并发互斥、`last_slot_key`、`last_run_at`、`last_status`、`next_run_at`）及短命一次性提醒（`schedule_reminder`，`schedule_kind = 'once'`）留驻 `nuc` 的 `bot-state.sqlite`。严禁向 `my-note` 高频回写运行态遥测。 |
+| **R2** | 块存储形态与 `ahub-routine/v1` 契约 | 采用「独立 `routines` Buffer + 一任务一块（`lang = "markdown"` + 受控扁平 YAML Frontmatter + Markdown Prompt 正文）」。允许 16 个白名单键：`schema`（固定 `ahub-routine/v1`）、`name`、`cron`、`enabled`、`timezone`、`policy`、`delivery_mode`、`target_channel_id`、`silent_if_noop`、`respect_quiet_hours`、`missed_policy`、`model`、`thinking_level`、`pinned_node_id`、`pinned_workdir`、`pinned_agent`。不以 `---` 开头且不含 `ahub-routine/` 标记的普通说明块被静默忽略；遇未知键、重复键、嵌套缩进或非法字段值立即报错。 |
+| **R3** | 增量对账、Fail-Closed LKG 与 Discord 门控写穿 | `RoutineSyncReconciler` 周期（默认 `60s`）通过 `mynote sync pull` + `ls --buf` 比对 `head_op_ids` 增量同步（未变更块跳过 `block get`）。遇拉取失败、Buffer 缺失、多叶冲突（`has_conflict`）、加锁块（`BLOCK_LOCKED`）、解析错误或重名碰撞时严格 Fail-Closed：保留 `bot-state.sqlite` 中既有正常任务（Last Known Good）继续运行，并经 `bot_routine_sync_alerts` 去重向授权 Discord 频道告警。Discord 端 `schedule_routine` / `toggle_routine` / `delete_routine` 在 `beforeTool` 按钮确认通过后，携带 `--expected-head`（遇退出码 `4 HEAD_MISMATCH` 重读重试 1 次）写穿 `my-note` 并立即 `sync push` 与本地对账；块内改名保留原 `routine.id` 与历史 run 记录，删块同步清理关联任务（绝不误删 `once` 提醒或未绑定块）。 |
+| **R4** | 原始写工具隔离与 `pinned_dispatch` 指纹门禁 | 启动配置校验硬拒绝 `MYNOTE_ROUTINES_BUFFER === MYNOTE_ASSISTANT_BUFFER`。`approval-gate.ts` 在 `beforeTool` 顶部硬拦截 `mynote_add_block` / `mynote_update_block` / `mynote_append_block` / `mynote_delete_block` 及写态 `mynote_ext_run` 直接修改 `routines` Buffer（`ROUTINES_PROTECTED`）。在 `my-note` 桌面直接新建或修改 `policy = "pinned_dispatch"` 任务的 `(name, cron, timezone, pinned_node_id, pinned_workdir, pinned_agent, prompt)` 时，强制置 `enabled = 0`、`sync_status = 'pending_approval'` 并推送隔离审批按钮（`ahub-bot:v1:approve_rtn_fp:<token>` / `deny_rtn_fp:<token>`）；仅白名单用户点击「批准生效」后通过 CAS 原子激活。经 Discord `schedule_routine` / `toggle_routine` 人工按钮确认写穿的任务自动记录已批准指纹。 |
+| **R5** | 桌面辅助插件 `ahub-routines` | 独立维护于 `apps/discord-bot/mynote-plugin/ahub-routines/`（Python 3.10+ 标准库 `exec` / `worker`，`plugin.toml` 遵循 `my-note` D12 `PluginManifestV1`），仅安装至桌面编辑机 `~/.config/mynote/plugins/ahub-routines/`（`scripts/package.mjs` 从 `nuc` 运行包剔除 `mynote-plugin/`）。提供 `new-routine`、`toggle-routine`、`inspect-routines-table`、`inspect-routine-kv` 与按 `target_buffer` 严格隔离的 `on-routine-saved` 即时校验 `Toast`。 |
+
+### 16.2 `bot-state.sqlite` Schema v3 与无损迁移
+
+`BOT_STATE_SCHEMA_VERSION` 升级至 `3`，在 `openBotStateDatabase` 单事务内顺序支持 `v0 -> v3`、`v1 -> v2 -> v3`、`v2 -> v3` 无损迁移：
+
+1. **`bot_routines` 扩展列与局部唯一索引**：
+   - 新增列：`mynote_block_id TEXT`、`mynote_heads_json TEXT`、`spec_hash TEXT`、`approved_pinned_fingerprint TEXT`、`pending_pinned_fingerprint TEXT`、`pending_approval_id TEXT`、`pending_approval_message_id TEXT`、`sync_status TEXT NOT NULL DEFAULT 'local' CHECK (sync_status IN ('local', 'synced', 'pending_approval', 'denied', 'error', 'conflict'))`、`sync_error TEXT NOT NULL DEFAULT ''`；
+   - 新增局部唯一索引：`idx_bot_routines_mynote_block` ON `bot_routines (mynote_block_id) WHERE mynote_block_id IS NOT NULL`；`idx_bot_routines_pending_approval` ON `bot_routines (pending_approval_id) WHERE pending_approval_id IS NOT NULL`。
+2. **新增 `bot_routine_sync_alerts` 去重表**：
+   - 列：`alert_key TEXT PRIMARY KEY`、`error_hash TEXT NOT NULL`、`notified_at TEXT NOT NULL`。
+
+### 16.3 新增环境变量契约（均可选，向后兼容）
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `MYNOTE_ROUTINES_BUFFER` | 空（关闭同步，维持纯 SQLite） | 周期定时任务专属 `my-note` Buffer 名称（如 `routines`，硬禁与 `MYNOTE_ASSISTANT_BUFFER` 重名） |
+| `MYNOTE_ROUTINES_SYNC_INTERVAL_SEC` | `60` | `RoutineSyncReconciler` 周期拉取与对账间隔（秒，`15..3600`） |
+
+### 16.4 增补验收不变量（`B-17`–`B-21`）与变异门禁（`MG-B11`–`MG-B14`）
+
+| 编号 | 名称 | 核心断言 |
+| --- | --- | --- |
+| **B-17** | **编解码与增量对账** | `ahub-routine/v1` 双向转换一致；忽略非 Frontmatter 说明块；未变块跳过 `block get`；块内改名保留 `routine.id` 与历史 run；删块不误删 `once` 提醒与未绑定本地任务 |
+| **B-18** | **Fail-Closed LKG 与去重告警** | `sync pull` 失败、`has_conflict`、加锁块、非法语法与重名碰撞均保留既有 SQLite LKG 任务继续运行；同错去重告警并在恢复后清理 |
+| **B-19** | **`ROUTINES_PROTECTED` 与 `pinned_dispatch` 指纹门禁** | 配置禁止重名 Buffer；原始 `mynote_*` 写工具触碰 `routines` 硬拒绝；`my-note` 新增或变更 `pinned_dispatch` 强制 `enabled=0` + `pending_approval`，经白名单用户点按 CAS 批准后生效 |
+| **B-20** | **Discord 写穿与 SQLite v2→v3 迁移** | `schedule_routine`/`toggle_routine`/`delete_routine` 经 `--expected-head`（含 `HEAD_MISMATCH` 重试）写穿 `my-note`；`!routines init` 导出并绑定本地任务；满载 v2 库无损升至 v3 |
+| **B-21** | **`ahub-routines` 插件契约与实机烟雾** | Python NDJSON Worker 覆盖全部 5 项动作与跨 Buffer 隔离；隔离目录真实 `mynote` CLI 通过 `ext ls` 与 `ext run` 校验 |
+
+| 变异编号 | 注入变异 | 预期失败不变量 |
+| --- | --- | --- |
+| **MG-B11** | 放行 `mynote_update_block` 修改 `routines` 块 | `B-19` 必败 |
+| **MG-B12** | `my-note` 新建 `pinned_dispatch` 跳过指纹隔离直接 `enabled=1` | `B-19` 必败 |
+| **MG-B13** | 解析失败或 `sync pull` 失败时删除/停用既有 `bot_routines` | `B-18` 必败 |
+| **MG-B14** | `on-routine-saved` 跳过 `target_buffer` 校验对 `scratch` 触发 Toast | `B-21` 必败 |

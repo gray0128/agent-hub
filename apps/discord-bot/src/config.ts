@@ -5,7 +5,13 @@ import {
   SNOWFLAKE_RE
 } from "@ahub/contracts";
 import { redactSecrets } from "./redact";
-import type { BotConfig, BusyMode, ModelSpec, ThinkingLevel } from "./types";
+import type {
+  BotConfig,
+  BusyMode,
+  ModelSpec,
+  ProactiveEventSource,
+  ThinkingLevel
+} from "./types";
 
 const VALID_THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set([
   "off",
@@ -16,6 +22,17 @@ const VALID_THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set([
   "xhigh",
   "max"
 ]);
+
+const SAFE_BUFFER_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const QUIET_HOURS_RE = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+const ALL_PROACTIVE_EVENT_SOURCES: readonly ProactiveEventSource[] = [
+  "run_failed",
+  "run_needs_approval",
+  "native_interaction_needed",
+  "node_offline",
+  "board_question"
+];
+const VALID_PROACTIVE_EVENT_SOURCES: ReadonlySet<string> = new Set(ALL_PROACTIVE_EVENT_SOURCES);
 
 export class ConfigError extends Error {
   readonly exitCode = 2;
@@ -188,6 +205,43 @@ function parseTimezone(name: string, raw: string): string {
     throw new ConfigError(name, `${name} must be a valid IANA timezone.`);
   }
   return raw;
+}
+
+function parseQuietHours(name: string, raw: string): string {
+  assertNoControlChars(name, raw);
+  if (!QUIET_HOURS_RE.test(raw)) {
+    throw new ConfigError(name, `${name} must use "HH:MM-HH:MM" 24-hour format (e.g. "23:00-08:00").`);
+  }
+  return raw;
+}
+
+function parseProactiveEventSources(
+  env: Record<string, string | undefined>,
+  name: string
+): readonly ProactiveEventSource[] {
+  const raw = readOptionalTrimmed(env, name);
+  if (raw === undefined) {
+    return ALL_PROACTIVE_EVENT_SOURCES;
+  }
+  const parts = raw.split(",").map((p) => p.trim());
+  if (parts.some((p) => p === "")) {
+    throw new ConfigError(name, `${name} contains an empty entry.`);
+  }
+  const out: ProactiveEventSource[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (!VALID_PROACTIVE_EVENT_SOURCES.has(part)) {
+      throw new ConfigError(
+        name,
+        `${name} contains invalid source "${part}". Allowed: ${ALL_PROACTIVE_EVENT_SOURCES.join(", ")}.`
+      );
+    }
+    if (!seen.has(part)) {
+      seen.add(part);
+      out.push(part as ProactiveEventSource);
+    }
+  }
+  return out;
 }
 
 export function parseConfig(env: Record<string, string | undefined> = process.env): BotConfig {
@@ -363,6 +417,73 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     max: 3600,
     clamp: true
   });
+  const mynoteAssistantBufferRaw = readOptionalTrimmed(env, "MYNOTE_ASSISTANT_BUFFER");
+  let mynoteAssistantBuffer: string | undefined;
+  if (mynoteAssistantBufferRaw !== undefined) {
+    assertNoControlChars("MYNOTE_ASSISTANT_BUFFER", mynoteAssistantBufferRaw);
+    if (!SAFE_BUFFER_TOKEN_RE.test(mynoteAssistantBufferRaw)) {
+      throw new ConfigError(
+        "MYNOTE_ASSISTANT_BUFFER",
+        "MYNOTE_ASSISTANT_BUFFER must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/."
+      );
+    }
+    mynoteAssistantBuffer = mynoteAssistantBufferRaw;
+  }
+  const mynoteSoulBlockIdRaw = readOptionalTrimmed(env, "MYNOTE_SOUL_BLOCK_ID");
+  let mynoteSoulBlockId: string | undefined;
+  if (mynoteSoulBlockIdRaw !== undefined) {
+    assertNoControlChars("MYNOTE_SOUL_BLOCK_ID", mynoteSoulBlockIdRaw);
+    if (!SAFE_BUFFER_TOKEN_RE.test(mynoteSoulBlockIdRaw)) {
+      throw new ConfigError(
+        "MYNOTE_SOUL_BLOCK_ID",
+        "MYNOTE_SOUL_BLOCK_ID must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/."
+      );
+    }
+    mynoteSoulBlockId = mynoteSoulBlockIdRaw;
+  }
+  const mynotePersonaTtlSec = parseIntegerEnv(env, "MYNOTE_PERSONA_TTL_SEC", 60, {
+    min: 10,
+    max: 3600,
+    clamp: true
+  });
+  const mynoteRoutinesBufferRaw = readOptionalTrimmed(env, "MYNOTE_ROUTINES_BUFFER");
+  let mynoteRoutinesBuffer: string | undefined;
+  if (mynoteRoutinesBufferRaw !== undefined) {
+    assertNoControlChars("MYNOTE_ROUTINES_BUFFER", mynoteRoutinesBufferRaw);
+    if (!SAFE_BUFFER_TOKEN_RE.test(mynoteRoutinesBufferRaw)) {
+      throw new ConfigError(
+        "MYNOTE_ROUTINES_BUFFER",
+        "MYNOTE_ROUTINES_BUFFER must match /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/."
+      );
+    }
+    if (mynoteAssistantBuffer && mynoteRoutinesBufferRaw === mynoteAssistantBuffer) {
+      throw new ConfigError(
+        "MYNOTE_ROUTINES_BUFFER",
+        "MYNOTE_ROUTINES_BUFFER must not equal MYNOTE_ASSISTANT_BUFFER."
+      );
+    }
+    mynoteRoutinesBuffer = mynoteRoutinesBufferRaw;
+  }
+  const mynoteRoutinesSyncIntervalSec = parseIntegerEnv(
+    env,
+    "MYNOTE_ROUTINES_SYNC_INTERVAL_SEC",
+    60,
+    {
+      min: 15,
+      max: 3600,
+      clamp: true
+    }
+  );
+  const personaSoulMaxChars = parseIntegerEnv(env, "PERSONA_SOUL_MAX_CHARS", 2400, {
+    min: 500,
+    max: 8000,
+    clamp: true
+  });
+  const personaMemoryMaxChars = parseIntegerEnv(env, "PERSONA_MEMORY_MAX_CHARS", 4000, {
+    min: 500,
+    max: 12000,
+    clamp: true
+  });
 
   const botTimezone = parseTimezone(
     "BOT_TIMEZONE",
@@ -376,6 +497,71 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     min: 1,
     max: 50
   });
+  const maxOneShotRoutines = parseIntegerEnv(env, "MAX_ONE_SHOT_ROUTINES", 20, {
+    min: 1,
+    max: 50
+  });
+
+  const proactiveDefaultChannelId = readOptionalTrimmed(env, "PROACTIVE_DEFAULT_CHANNEL_ID");
+  if (proactiveDefaultChannelId !== undefined) {
+    if (!SNOWFLAKE_RE.test(proactiveDefaultChannelId)) {
+      throw new ConfigError(
+        "PROACTIVE_DEFAULT_CHANNEL_ID",
+        "PROACTIVE_DEFAULT_CHANNEL_ID must be a valid Discord snowflake."
+      );
+    }
+    if (allowedChannelIds.length > 0 && !allowedChannelIds.includes(proactiveDefaultChannelId)) {
+      throw new ConfigError(
+        "PROACTIVE_DEFAULT_CHANNEL_ID",
+        "PROACTIVE_DEFAULT_CHANNEL_ID must also be listed in ALLOWED_CHANNEL_IDS."
+      );
+    }
+  }
+
+  const proactiveDmUserId = readOptionalTrimmed(env, "PROACTIVE_DM_USER_ID");
+  if (proactiveDmUserId !== undefined) {
+    if (!SNOWFLAKE_RE.test(proactiveDmUserId)) {
+      throw new ConfigError(
+        "PROACTIVE_DM_USER_ID",
+        "PROACTIVE_DM_USER_ID must be a valid Discord snowflake."
+      );
+    }
+    if (!allowedUserIds.includes(proactiveDmUserId)) {
+      throw new ConfigError(
+        "PROACTIVE_DM_USER_ID",
+        "PROACTIVE_DM_USER_ID must also be listed in ALLOWED_USER_IDS."
+      );
+    }
+  }
+
+  const proactiveMentionUser = parseBooleanEnv(env, "PROACTIVE_MENTION_USER", false);
+  const quietHoursRaw = readOptionalTrimmed(env, "QUIET_HOURS");
+  const quietHours = quietHoursRaw !== undefined ? parseQuietHours("QUIET_HOURS", quietHoursRaw) : undefined;
+  const maxProactiveEventsPerDay = parseIntegerEnv(env, "MAX_PROACTIVE_EVENTS_PER_DAY", 15, {
+    min: 1,
+    max: 100
+  });
+  const maxProactiveConcurrency = parseIntegerEnv(env, "MAX_PROACTIVE_CONCURRENCY", 2, {
+    min: 1,
+    max: 5
+  });
+  const proactiveEventsEnabled = parseBooleanEnv(env, "PROACTIVE_EVENTS_ENABLED", false);
+  const proactiveEventSources = parseProactiveEventSources(env, "PROACTIVE_EVENT_SOURCES");
+  const proactiveEventCooldownSec = parseIntegerEnv(env, "PROACTIVE_EVENT_COOLDOWN_SEC", 300, {
+    min: 30,
+    max: 86400
+  });
+  const proactiveNodeOfflineDebounceSec = parseIntegerEnv(
+    env,
+    "PROACTIVE_NODE_OFFLINE_DEBOUNCE_SEC",
+    120,
+    { min: 10, max: 3600 }
+  );
+  const proactiveEventModelRaw = readOptionalTrimmed(env, "PROACTIVE_EVENT_MODEL");
+  const proactiveEventModel =
+    proactiveEventModelRaw !== undefined
+      ? parseModelSpec("PROACTIVE_EVENT_MODEL", proactiveEventModelRaw)
+      : undefined;
 
   return {
     discordBotToken,
@@ -408,9 +594,28 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     mynoteConfigDir,
     mynoteActor,
     mynotePullTtlSec,
+    mynoteAssistantBuffer,
+    mynoteSoulBlockId,
+    mynotePersonaTtlSec,
+    mynoteRoutinesBuffer,
+    mynoteRoutinesSyncIntervalSec,
+    personaSoulMaxChars,
+    personaMemoryMaxChars,
     botTimezone,
     approvalTtlSec,
-    maxRoutines
+    maxRoutines,
+    maxOneShotRoutines,
+    proactiveDefaultChannelId,
+    proactiveDmUserId,
+    proactiveMentionUser,
+    quietHours,
+    maxProactiveEventsPerDay,
+    maxProactiveConcurrency,
+    proactiveEventsEnabled,
+    proactiveEventSources,
+    proactiveEventCooldownSec,
+    proactiveNodeOfflineDebounceSec,
+    proactiveEventModel
   };
 }
 
@@ -439,9 +644,26 @@ export function formatSafeConfigSummary(cfg: BotConfig): string {
     mynoteEnabled: Boolean(cfg.mynoteEnabled),
     mynoteActor: cfg.mynoteActor ?? "agent:discord-bot",
     mynotePullTtlSec: cfg.mynotePullTtlSec ?? 30,
+    mynoteAssistantBuffer: cfg.mynoteAssistantBuffer ?? null,
+    mynotePersonaTtlSec: cfg.mynotePersonaTtlSec ?? 60,
+    mynoteRoutinesBuffer: cfg.mynoteRoutinesBuffer ?? null,
+    mynoteRoutinesSyncIntervalSec: cfg.mynoteRoutinesSyncIntervalSec ?? 60,
     botTimezone: cfg.botTimezone,
     approvalTtlSec: cfg.approvalTtlSec,
-    maxRoutines: cfg.maxRoutines
+    maxRoutines: cfg.maxRoutines,
+    maxOneShotRoutines: cfg.maxOneShotRoutines ?? 20,
+    proactiveDefaultChannelConfigured: Boolean(cfg.proactiveDefaultChannelId),
+    proactiveMentionUser: Boolean(cfg.proactiveMentionUser),
+    quietHours: cfg.quietHours ?? null,
+    proactiveEventsEnabled: Boolean(cfg.proactiveEventsEnabled),
+    proactiveEventSources: cfg.proactiveEventSources ?? ALL_PROACTIVE_EVENT_SOURCES,
+    proactiveEventCooldownSec: cfg.proactiveEventCooldownSec ?? 300,
+    proactiveNodeOfflineDebounceSec: cfg.proactiveNodeOfflineDebounceSec ?? 120,
+    maxProactiveEventsPerDay: cfg.maxProactiveEventsPerDay ?? 15,
+    maxProactiveConcurrency: cfg.maxProactiveConcurrency ?? 2,
+    proactiveEventModel: cfg.proactiveEventModel
+      ? `${cfg.proactiveEventModel.provider}/${cfg.proactiveEventModel.modelId}`
+      : null
   };
   return JSON.stringify(summary);
 }

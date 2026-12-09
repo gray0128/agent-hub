@@ -346,14 +346,16 @@ export async function createMynoteBridge(deps: CreateMynoteBridgeDeps): Promise<
     return parsed;
   };
 
-  const maybePullBefore = async (signal?: AbortSignal): Promise<void> => {
+  const maybePullBefore = async (signal?: AbortSignal, forcePull = false): Promise<void> => {
     if (!hasInitializedDb()) return;
-    if (pullTtlMs > 0 && lastPullAtMs > 0 && now() - lastPullAtMs < pullTtlMs) {
+    if (!forcePull && pullTtlMs > 0 && lastPullAtMs > 0 && now() - lastPullAtMs < pullTtlMs) {
       return;
     }
     if (inflightPull) {
       await inflightPull;
-      return;
+      if (!forcePull) {
+        return;
+      }
     }
 
     inflightPull = (async () => {
@@ -428,8 +430,8 @@ export async function createMynoteBridge(deps: CreateMynoteBridgeDeps): Promise<
         return uninitializedResult(dataDir);
       }
 
-      if (opts?.pullBefore) {
-        await maybePullBefore(opts.signal);
+      if (opts?.pullBefore || opts?.forcePull) {
+        await maybePullBefore(opts.signal, Boolean(opts?.forcePull));
       }
 
       const res = await runRaw(args, {

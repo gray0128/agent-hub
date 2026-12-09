@@ -5,14 +5,16 @@ import {
   type ToolExecutionResult,
   type ToolRegistration
 } from "@earendil-works/pi-durable";
-import { bool, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type { BotStateRepo } from "../db/repo";
+import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { newBotId, type BotStateRepo } from "../db/repo";
 import { redactJsonValue, redactSecrets } from "../redact";
-import { validateCronSchedule } from "../routines/scheduler";
+import { computeSlotKey, validateCronSchedule } from "../routines/scheduler";
 import type {
   BotConfig,
+  ProactiveDeliveryMode,
   ProviderRegistryPort,
   RoutineRow,
+  RoutineSyncPort,
   ThinkingLevel
 } from "../types";
 
@@ -31,6 +33,7 @@ export interface CreateRoutineToolsDeps {
   readonly config: BotConfig;
   readonly repo: BotStateRepo;
   readonly providerRegistry: ProviderRegistryPort;
+  readonly routineSync?: RoutineSyncPort;
   readonly onRoutinesChanged?: () => Promise<void> | void;
   readonly nowMs?: () => number;
 }
@@ -51,9 +54,14 @@ function projectRoutineSummary(routine: RoutineRow): Record<string, unknown> {
   return {
     id: routine.id,
     name: routine.name,
+    schedule_kind: routine.schedule_kind,
     cron_expr: routine.cron_expr,
+    run_at: routine.run_at,
     timezone: routine.timezone,
     target_channel_id: routine.target_channel_id,
+    delivery_mode: routine.delivery_mode,
+    silent_if_noop: routine.silent_if_noop,
+    respect_quiet_hours: routine.respect_quiet_hours,
     enabled: routine.enabled,
     policy: routine.policy,
     pinned_node_id: routine.pinned_node_id,
@@ -69,6 +77,9 @@ function projectRoutineSummary(routine: RoutineRow): Record<string, unknown> {
     last_run_at: routine.last_run_at,
     last_status: routine.last_status,
     next_run_at: routine.next_run_at,
+    mynote_block_id: routine.mynote_block_id,
+    sync_status: routine.sync_status,
+    sync_error: routine.sync_error || undefined,
     prompt: routine.prompt,
     created_at: routine.created_at,
     updated_at: routine.updated_at
@@ -198,6 +209,22 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         oneOf(["skip", "catch_up_once"], {
           description: "Overdue recovery policy: 'skip' (default) or 'catch_up_once'."
         })
+      ),
+      delivery_mode: opt(
+        oneOf(["thread", "dm", "channel"], {
+          description:
+            "Delivery mode: 'thread' (default, opens a continuable Discord Thread), 'dm' (direct message), or 'channel' (one-way post)."
+        })
+      ),
+      silent_if_noop: opt(
+        bool({
+          description: "When true (default), assistant may emit [[NO_NOTIFY]] to stay silent when nothing needs attention."
+        })
+      ),
+      respect_quiet_hours: opt(
+        bool({
+          description: "When true (default), skip execution during configured QUIET_HOURS."
+        })
       )
     }),
     async execute(args, api, context: Context): Promise<ToolExecutionResult> {
@@ -211,6 +238,12 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         }
 
         const existing = deps.repo.getRoutineByName(name);
+        if (existing && existing.schedule_kind === "once") {
+          return textResult(
+            `INVALID_ROUTINE_KIND: '${name}' is a one-shot reminder; use schedule_reminder or delete_routine.`,
+            true
+          );
+        }
         const currentMs = nowMs();
         const currentIso = new Date(currentMs).toISOString();
         const timezone = (args.timezone ?? existing?.timezone ?? deps.config.botTimezone).trim();
@@ -223,13 +256,25 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
           return textResult(`INVALID_SCHEDULE: ${redactSecrets(msg)}`, true);
         }
 
+        const deliveryMode: ProactiveDeliveryMode =
+          args.delivery_mode ?? existing?.delivery_mode ?? "thread";
+        if (deliveryMode === "dm" && !deps.config.allowDm) {
+          return textResult(
+            "DM_DISABLED: ALLOW_DM is false; choose delivery_mode='thread' or enable ALLOW_DM=true.",
+            true
+          );
+        }
+
         const thread = deps.repo.getThreadByConversationId(String(api.conversationId));
         const fallbackChannelId =
           thread?.parent_channel_id && SNOWFLAKE_RE.test(thread.parent_channel_id)
             ? thread.parent_channel_id
-            : thread && SNOWFLAKE_RE.test(thread.discord_channel_id)
+            : thread && thread.guild_id !== null && SNOWFLAKE_RE.test(thread.discord_channel_id)
               ? thread.discord_channel_id
-              : existing?.target_channel_id;
+              : existing?.target_channel_id ??
+                deps.config.proactiveDefaultChannelId ??
+                deps.config.allowedChannelIds[0] ??
+                (deliveryMode === "dm" ? thread?.discord_channel_id : undefined);
         const targetChannelId = args.target_channel_id ?? fallbackChannelId;
 
         if (!targetChannelId || !SNOWFLAKE_RE.test(targetChannelId)) {
@@ -240,6 +285,7 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         }
 
         if (
+          deliveryMode !== "dm" &&
           deps.config.allowedChannelIds.length > 0 &&
           !deps.config.allowedChannelIds.includes(targetChannelId)
         ) {
@@ -287,6 +333,8 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
             ? args.thinking_level
             : (existing?.thinking_level ?? null);
         const missedPolicy = args.missed_policy ?? existing?.missed_policy ?? "skip";
+        const silentIfNoop = args.silent_if_noop ?? existing?.silent_if_noop ?? true;
+        const respectQuietHours = args.respect_quiet_hours ?? existing?.respect_quiet_hours ?? true;
         const enabled = args.enabled ?? existing?.enabled ?? true;
 
         if (enabled && (!existing || !existing.enabled)) {
@@ -300,7 +348,40 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         }
 
         let saved: RoutineRow;
-        if (existing) {
+        let action: "created" | "updated";
+        if (deps.routineSync?.enabled) {
+          const createdByUserId =
+            existing?.created_by_user_id ??
+            (thread?.owner_user_id || deps.config.allowedUserIds[0] || "system");
+          const syncedRes = await deps.routineSync.upsertRoutineBlock(
+            {
+              name,
+              cronExpr: args.cron_expr.trim(),
+              timezone,
+              prompt: args.prompt,
+              targetChannelId,
+              enabled,
+              policy,
+              deliveryMode,
+              silentIfNoop,
+              respectQuietHours,
+              pinnedNodeId,
+              pinnedWorkdir,
+              pinnedAgent,
+              modelProvider,
+              modelId,
+              thinkingLevel,
+              missedPolicy,
+              createdByUserId,
+              nextRunAt,
+              approvePinnedDispatch: true,
+              nowIso: currentIso
+            },
+            context.abortSignal
+          );
+          saved = syncedRes.routine;
+          action = syncedRes.action;
+        } else if (existing) {
           const updated = deps.repo.updateRoutineByName(name, {
             cronExpr: args.cron_expr.trim(),
             timezone,
@@ -308,6 +389,11 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
             targetChannelId,
             enabled,
             policy,
+            scheduleKind: "cron",
+            runAt: null,
+            deliveryMode,
+            silentIfNoop,
+            respectQuietHours,
             pinnedNodeId,
             pinnedWorkdir,
             pinnedAgent,
@@ -322,6 +408,8 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
             return textResult("Failed to update routine.", true);
           }
           saved = updated;
+          action = "updated";
+          await deps.onRoutinesChanged?.();
         } else {
           const createdByUserId =
             thread?.owner_user_id || deps.config.allowedUserIds[0] || "system";
@@ -333,6 +421,11 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
             targetChannelId,
             enabled,
             policy,
+            scheduleKind: "cron",
+            runAt: null,
+            deliveryMode,
+            silentIfNoop,
+            respectQuietHours,
             pinnedNodeId,
             pinnedWorkdir,
             pinnedAgent,
@@ -344,11 +437,12 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
             nextRunAt,
             now: currentIso
           });
+          action = "created";
+          await deps.onRoutinesChanged?.();
         }
 
-        await deps.onRoutinesChanged?.();
         const result = {
-          action: existing ? "updated" : "created",
+          action,
           routine: projectRoutineSummary(saved)
         };
         return textResult(JSON.stringify(redactJsonValue(result), null, 2));
@@ -387,29 +481,59 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         let nextRunAt: string | undefined;
 
         if (args.enabled && !existing.enabled) {
-          const enabledCount = deps.repo.countEnabledRoutines();
-          if (enabledCount >= deps.config.maxRoutines) {
-            return textResult(
-              `MAX_ROUTINES_EXCEEDED: Cannot enable routine; limit of ${deps.config.maxRoutines} enabled routines reached.`,
-              true
-            );
+          if (existing.schedule_kind === "once") {
+            const enabledOneShots = deps.repo.countEnabledOneShotRoutines();
+            const cap = deps.config.maxOneShotRoutines ?? 20;
+            if (enabledOneShots >= cap) {
+              return textResult(
+                `MAX_ONE_SHOT_EXCEEDED: Cannot enable reminder; limit of ${cap} active one-shot reminders reached.`,
+                true
+              );
+            }
+            if (!existing.run_at || Date.parse(existing.run_at) <= currentMs) {
+              return textResult(
+                "REMINDER_EXPIRED: One-shot reminder run_at is in the past; create a new reminder via schedule_reminder.",
+                true
+              );
+            }
+            nextRunAt = existing.run_at;
+          } else {
+            const enabledCount = deps.repo.countEnabledRoutines();
+            if (enabledCount >= deps.config.maxRoutines) {
+              return textResult(
+                `MAX_ROUTINES_EXCEEDED: Cannot enable routine; limit of ${deps.config.maxRoutines} enabled routines reached.`,
+                true
+              );
+            }
+            nextRunAt = validateCronSchedule(existing.cron_expr, existing.timezone, currentMs).nextRunAt;
           }
-          nextRunAt = validateCronSchedule(existing.cron_expr, existing.timezone, currentMs).nextRunAt;
         } else if (args.enabled) {
-          nextRunAt = validateCronSchedule(existing.cron_expr, existing.timezone, currentMs).nextRunAt;
+          nextRunAt =
+            existing.schedule_kind === "once"
+              ? (existing.run_at ?? undefined)
+              : validateCronSchedule(existing.cron_expr, existing.timezone, currentMs).nextRunAt;
         }
 
-        const updated = deps.repo.setRoutineEnabled(
-          existing.id,
-          args.enabled,
-          nextRunAt,
-          currentIso
-        );
-        if (!updated) {
-          return textResult(`ROUTINE_NOT_FOUND: No routine found for "${redactSecrets(key)}".`, true);
+        let updated: RoutineRow | undefined;
+        if (deps.routineSync?.enabled && existing.schedule_kind === "cron" && existing.mynote_block_id) {
+          updated = await deps.routineSync.toggleRoutineBlock(
+            existing,
+            args.enabled,
+            nextRunAt,
+            context.abortSignal
+          );
+        } else {
+          updated = deps.repo.setRoutineEnabled(
+            existing.id,
+            args.enabled,
+            nextRunAt,
+            currentIso
+          );
+          if (!updated) {
+            return textResult(`ROUTINE_NOT_FOUND: No routine found for "${redactSecrets(key)}".`, true);
+          }
+          await deps.onRoutinesChanged?.();
         }
-
-        await deps.onRoutinesChanged?.();
         return textResult(
           JSON.stringify(redactJsonValue({ routine: projectRoutineSummary(updated) }), null, 2)
         );
@@ -441,8 +565,13 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
         if (!existing) {
           return textResult(`ROUTINE_NOT_FOUND: No routine found for "${redactSecrets(key)}".`, true);
         }
-        const deleted = deps.repo.deleteRoutine(existing.id);
-        await deps.onRoutinesChanged?.();
+        let deleted: boolean;
+        if (deps.routineSync?.enabled && existing.schedule_kind === "cron" && existing.mynote_block_id) {
+          deleted = await deps.routineSync.deleteRoutineBlock(existing, context.abortSignal);
+        } else {
+          deleted = deps.repo.deleteRoutine(existing.id);
+          await deps.onRoutinesChanged?.();
+        }
         return textResult(
           JSON.stringify(
             redactJsonValue({
@@ -464,9 +593,223 @@ export function createRoutineTools(deps: CreateRoutineToolsDeps): readonly ToolR
     }
   });
 
+  const scheduleReminderTool = defineTool({
+    name: "schedule_reminder",
+    description:
+      "Schedule a one-shot delayed reminder or proactive follow-up (read_only, fires once then disables itself). Ungated in interactive chat threads; blocked inside autonomous routines/events. Specify exactly one of delay_minutes (1..43200) or run_at (ISO-8601 timestamp).",
+    parameters: obj({
+      prompt: str({
+        minLength: 1,
+        maxLength: 16_000,
+        description: "What to remind or check and proactively bring up with the user."
+      }),
+      delay_minutes: opt(
+        int({
+          minimum: 1,
+          maximum: 43_200,
+          description: "Relative delay in minutes (1..43200, up to 30 days)."
+        })
+      ),
+      run_at: opt(
+        str({
+          minLength: 10,
+          maxLength: 64,
+          description: "Absolute ISO-8601 trigger timestamp with timezone (e.g. 2026-12-09T09:00:00+08:00)."
+        })
+      ),
+      name: opt(
+        str({
+          minLength: 1,
+          maxLength: 64,
+          description: "Optional short unique name (auto-generated if omitted)."
+        })
+      ),
+      delivery_mode: opt(
+        oneOf(["dm", "thread", "channel"], {
+          description: "Delivery mode: defaults to 'dm' when ALLOW_DM=true, otherwise 'thread'."
+        })
+      ),
+      target_channel_id: opt(
+        str({
+          pattern: "^[0-9]{17,22}$",
+          description: "Optional Discord channel ID for thread/channel delivery."
+        })
+      ),
+      model: opt(
+        str({
+          maxLength: 128,
+          description: "Optional model override in '<provider>/<modelId>' format."
+        })
+      ),
+      thinking_level: opt(
+        oneOf(THINKING_LEVELS, {
+          description: "Optional thinking level override."
+        })
+      )
+    }),
+    async execute(args, api, context: Context): Promise<ToolExecutionResult> {
+      try {
+        const hasDelay = args.delay_minutes !== undefined;
+        const hasRunAt = args.run_at !== undefined && args.run_at.trim() !== "";
+        if (hasDelay === hasRunAt) {
+          return textResult(
+            "INVALID_SCHEDULE: Provide exactly one of delay_minutes or run_at.",
+            true
+          );
+        }
+
+        const currentMs = nowMs();
+        const currentIso = new Date(currentMs).toISOString();
+        const timezone = deps.config.botTimezone;
+        let targetMs: number;
+        if (hasDelay) {
+          targetMs = currentMs + args.delay_minutes! * 60_000;
+        } else {
+          targetMs = Date.parse(args.run_at!.trim());
+          if (!Number.isFinite(targetMs)) {
+            return textResult("INVALID_SCHEDULE: run_at must be a valid ISO-8601 timestamp.", true);
+          }
+        }
+
+        const deltaMs = targetMs - currentMs;
+        if (deltaMs < 30_000 || deltaMs > 30 * 86_400_000) {
+          return textResult(
+            "INVALID_SCHEDULE: One-shot reminder must be scheduled between 30 seconds and 30 days in the future.",
+            true
+          );
+        }
+
+        const cap = deps.config.maxOneShotRoutines ?? 20;
+        if (deps.repo.countEnabledOneShotRoutines() >= cap) {
+          return textResult(
+            `MAX_ONE_SHOT_EXCEEDED: Limit of ${cap} active one-shot reminders reached.`,
+            true
+          );
+        }
+
+        const deliveryMode: ProactiveDeliveryMode =
+          args.delivery_mode ?? (deps.config.allowDm ? "dm" : "thread");
+        if (deliveryMode === "dm" && !deps.config.allowDm) {
+          return textResult(
+            "DM_DISABLED: ALLOW_DM is false; pass delivery_mode='thread' or enable ALLOW_DM=true.",
+            true
+          );
+        }
+
+        const thread = deps.repo.getThreadByConversationId(String(api.conversationId));
+        const fallbackChannelId =
+          thread?.parent_channel_id && SNOWFLAKE_RE.test(thread.parent_channel_id)
+            ? thread.parent_channel_id
+            : thread && thread.guild_id !== null && SNOWFLAKE_RE.test(thread.discord_channel_id)
+              ? thread.discord_channel_id
+              : deps.config.proactiveDefaultChannelId ??
+                deps.config.allowedChannelIds[0] ??
+                (deliveryMode === "dm" ? thread?.discord_channel_id : undefined);
+        const targetChannelId = args.target_channel_id ?? fallbackChannelId;
+
+        if (!targetChannelId || !SNOWFLAKE_RE.test(targetChannelId)) {
+          return textResult(
+            "INVALID_CHANNEL: Unable to resolve a valid target Discord channel snowflake.",
+            true
+          );
+        }
+        if (
+          deliveryMode !== "dm" &&
+          deps.config.allowedChannelIds.length > 0 &&
+          !deps.config.allowedChannelIds.includes(targetChannelId)
+        ) {
+          return textResult(
+            `CHANNEL_NOT_ALLOWED: target_channel_id ${targetChannelId} is not in ALLOWED_CHANNEL_IDS.`,
+            true
+          );
+        }
+
+        let modelProvider: string | null = null;
+        let modelId: string | null = null;
+        if (args.model !== undefined && args.model.trim() !== "") {
+          const parsedModel = parseModelOverride(args.model, deps.providerRegistry);
+          if (!parsedModel.ok) {
+            return textResult(`INVALID_MODEL: ${redactSecrets(parsedModel.error)}`, true);
+          }
+          modelProvider = parsedModel.provider;
+          modelId = parsedModel.modelId;
+        }
+
+        const rawName = args.name?.trim();
+        const name =
+          rawName && rawName.length > 0
+            ? rawName
+            : `reminder-${computeSlotKey(targetMs, timezone)}-${newBotId("rtn").slice(-6)}`;
+        if (name.length > 64 || CONTROL_CHARS_RE.test(name)) {
+          return textResult("Invalid reminder name: must be 1..64 non-control characters.", true);
+        }
+        if (deps.repo.getRoutineByName(name)) {
+          return textResult(`REMINDER_EXISTS: A routine or reminder named '${name}' already exists.`, true);
+        }
+
+        const runAtIso = new Date(targetMs).toISOString();
+        const createdByUserId =
+          thread?.owner_user_id || deps.config.proactiveDmUserId || deps.config.allowedUserIds[0] || "system";
+
+        const saved = deps.repo.createRoutine({
+          name,
+          cronExpr: "@once",
+          timezone,
+          prompt: args.prompt,
+          targetChannelId,
+          enabled: true,
+          policy: "read_only",
+          scheduleKind: "once",
+          runAt: runAtIso,
+          deliveryMode,
+          silentIfNoop: false,
+          respectQuietHours: false,
+          modelProvider,
+          modelId,
+          thinkingLevel: args.thinking_level ?? null,
+          missedPolicy: "catch_up_once",
+          createdByUserId,
+          nextRunAt: runAtIso,
+          now: currentIso
+        });
+
+        await deps.onRoutinesChanged?.();
+        const localTriggerTime = new Intl.DateTimeFormat("sv-SE", {
+          timeZone: timezone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hourCycle: "h23"
+        }).format(new Date(targetMs));
+
+        return textResult(
+          JSON.stringify(
+            redactJsonValue({
+              action: "scheduled_once",
+              local_trigger_time: `${localTriggerTime} (${timezone})`,
+              routine: projectRoutineSummary(saved)
+            }),
+            null,
+            2
+          )
+        );
+      } catch (err) {
+        if (context.abortSignal?.aborted) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        return textResult(redactSecrets(msg), true);
+      }
+    }
+  });
+
   return [
     listRoutinesTool as ToolRegistration,
     scheduleRoutineTool as ToolRegistration,
+    scheduleReminderTool as ToolRegistration,
     toggleRoutineTool as ToolRegistration,
     deleteRoutineTool as ToolRegistration
   ];
