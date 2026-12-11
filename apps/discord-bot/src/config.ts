@@ -304,11 +304,11 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
 
   const defaultModel = parseModelSpec(
     "DEFAULT_MODEL",
-    readOptionalTrimmed(env, "DEFAULT_MODEL") ?? "minimax-cn/MiniMax-M4"
+    readOptionalTrimmed(env, "DEFAULT_MODEL") ?? "omc/deepseek-v4.1-flash"
   );
   const defaultThinkingLevel = parseThinkingLevel(
     "DEFAULT_THINKING_LEVEL",
-    readOptionalTrimmed(env, "DEFAULT_THINKING_LEVEL") ?? "medium"
+    readOptionalTrimmed(env, "DEFAULT_THINKING_LEVEL") ?? "high"
   );
   const defaultBusyMode = parseBusyMode(
     "DEFAULT_BUSY_MODE",
@@ -335,6 +335,20 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
   const omcApiKey = readOptionalTrimmed(env, "OMC_API_KEY");
   if (omcApiKey !== undefined) {
     assertNoControlChars("OMC_API_KEY", omcApiKey);
+  }
+  if (defaultModel.provider === "omc") {
+    if (omcBaseUrl === undefined) {
+      throw new ConfigError(
+        "OMC_BASE_URL",
+        "OMC_BASE_URL is required when DEFAULT_MODEL uses omc."
+      );
+    }
+    if (omcApiKey === undefined) {
+      throw new ConfigError(
+        "OMC_API_KEY",
+        "OMC_API_KEY is required when DEFAULT_MODEL uses omc."
+      );
+    }
   }
   if (omcBaseUrl !== undefined && omcApiKey === undefined) {
     throw new ConfigError(
@@ -366,6 +380,16 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     "MEMCTL_DEVICE",
     readOptionalTrimmed(env, "MEMCTL_DEVICE") ?? "nuc"
   );
+  const memctlSyncIntervalSec = parseIntegerEnv(env, "MEMCTL_SYNC_INTERVAL_SEC", 600, {
+    min: 0,
+    max: 86_400
+  });
+  if (memctlSyncIntervalSec !== 0 && memctlSyncIntervalSec < 30) {
+    throw new ConfigError(
+      "MEMCTL_SYNC_INTERVAL_SEC",
+      "MEMCTL_SYNC_INTERVAL_SEC must be 0 (disabled) or between 30 and 86400."
+    );
+  }
   const agentMemoryDir = readOptionalTrimmed(env, "AGENT_MEMORY_DIR");
   const agentMemoryState = readOptionalTrimmed(env, "AGENT_MEMORY_STATE");
   if (agentMemoryDir !== undefined) {
@@ -586,6 +610,7 @@ export function parseConfig(env: Record<string, string | undefined> = process.en
     memctlEnabled,
     memctlBin,
     memctlDevice,
+    memctlSyncIntervalSec,
     agentMemoryDir,
     agentMemoryState,
     mynoteEnabled,
@@ -641,6 +666,7 @@ export function formatSafeConfigSummary(cfg: BotConfig): string {
     omcModelsTtlSec: cfg.omcModelsTtlSec,
     memctlEnabled: cfg.memctlEnabled,
     memctlDevice: cfg.memctlDevice,
+    memctlSyncIntervalSec: cfg.memctlSyncIntervalSec ?? 600,
     mynoteEnabled: Boolean(cfg.mynoteEnabled),
     mynoteActor: cfg.mynoteActor ?? "agent:discord-bot",
     mynotePullTtlSec: cfg.mynotePullTtlSec ?? 30,

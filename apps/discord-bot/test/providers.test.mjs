@@ -5,11 +5,14 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 
+const { ConfigError, parseConfig } = await import("../src/config");
 const {
   buildOmcModelsEndpoint,
   createOmcProvider,
+  DEEPSEEK_V41_FLASH_MODEL_ID,
+  DEEPSEEK_V41_FLASH_THINKING_LEVEL_MAP,
   parseOmcProtocolRules,
   resolveOmcModelBaseUrl,
   resolveOmcProtocol
@@ -341,6 +344,13 @@ test("omc mock HTTP server: /models discovery, TTL cache, force refresh, HTTP 50
     assert.equal(gpt5Model?.baseUrl, server.baseUrl);
     assert.equal(deepseekModel?.api, "openai-completions");
     assert.equal(deepseekModel?.baseUrl, server.baseUrl);
+    assert.equal(deepseekModel?.id, DEEPSEEK_V41_FLASH_MODEL_ID);
+    assert.equal(deepseekModel?.reasoning, true);
+    assert.equal(deepseekModel?.contextWindow, 1_000_000);
+    assert.equal(deepseekModel?.maxTokens, 128_000);
+    assert.deepEqual(deepseekModel?.thinkingLevelMap, DEEPSEEK_V41_FLASH_THINKING_LEVEL_MAP);
+    assert.deepEqual(getSupportedThinkingLevels(deepseekModel), ["low", "high", "max"]);
+    assert.equal(clampThinkingLevel(deepseekModel, "medium"), "high");
     assert.equal(registry.hasModel("omc", "gpt-5"), true);
 
     // Within TTL (10s < 30s): non-forced refresh hits cache without HTTP request
@@ -431,4 +441,37 @@ test("omc startup failure is non-fatal and standalone createOmcProvider refresh 
   } finally {
     await server.close();
   }
+});
+
+test("parseConfig defaults to omc/deepseek-v4.1-flash (high) and fails closed without OMC credentials", () => {
+  const baseEnv = {
+    DISCORD_BOT_TOKEN: "test-discord-bot-token-placeholder",
+    ALLOWED_USER_IDS: "100000000000000001",
+    ALLOWED_GUILD_IDS: "200000000000000001",
+    AHUB_TOKEN: "ahub_adm_fake_token_for_unit_tests",
+    MEMCTL_ENABLED: "false"
+  };
+
+  assert.throws(
+    () => parseConfig(baseEnv),
+    (err) => err instanceof ConfigError && err.exitCode === 2 && err.field === "OMC_BASE_URL"
+  );
+
+  assert.throws(
+    () =>
+      parseConfig({
+        ...baseEnv,
+        OMC_BASE_URL: "https://proxy.example.com/v1"
+      }),
+    (err) => err instanceof ConfigError && err.exitCode === 2 && err.field === "OMC_API_KEY"
+  );
+
+  const cfg = parseConfig({
+    ...baseEnv,
+    OMC_BASE_URL: "https://proxy.example.com/v1",
+    OMC_API_KEY: "sk-omc-fake-default-test-key"
+  });
+  assert.deepEqual(cfg.defaultModel, { provider: "omc", modelId: "deepseek-v4.1-flash" });
+  assert.equal(cfg.defaultThinkingLevel, "high");
+  assert.equal(cfg.minimaxCnApiKey, undefined);
 });

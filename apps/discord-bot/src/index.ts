@@ -92,6 +92,21 @@ export async function main(): Promise<void> {
     repo,
     logger
   });
+  if (memctlBridge.enabled) {
+    void memctlBridge.syncWait().then(
+      (res) => {
+        if (res.ok) {
+          logger.info("memctl_startup_sync_ok", { output: redactSecrets(res.output) });
+        } else {
+          logger.warn("memctl_startup_sync_failed", { output: redactSecrets(res.output) });
+        }
+      },
+      (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn("memctl_startup_sync_failed", { error: redactSecrets(msg) });
+      }
+    );
+  }
   const mynoteBridge = await createMynoteBridge({
     config,
     logger

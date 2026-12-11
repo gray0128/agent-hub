@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { compile } from "@earendil-works/pi-schema";
 
+const { ASSISTANT_SYSTEM_PROMPT } = await import("../src/agent/harness");
+const { ConfigError, parseConfig } = await import("../src/config");
 const { BotStateRepo } = await import("../src/db/repo");
 const { openBotStateDatabase } = await import("../src/db/schema");
 const {
@@ -628,4 +630,219 @@ describe("Wave 2 (Slice 3): memctl MCP bridge and tools", () => {
       await runB07ContractSuite(REAL_MEMCTL_BIN, ws);
     });
   }
+
+  it("pre-write sync runs only on writes, fails closed on conflict, degrades on transient errors, and single-flights periodic sync", async () => {
+    const ws = createFakeMemctlWorkspace("ahub-memctl-sync-guard-");
+    tempRoots.push(ws.root);
+
+    const syncLogFile = path.join(ws.root, "sync-calls.txt");
+    const syncModeFile = path.join(ws.root, "sync-mode.txt");
+    const syncDelayFile = path.join(ws.root, "sync-delay-ms.txt");
+    const wrapperBin = path.join(ws.root, "memctl-sync-wrapper.mjs");
+
+    fs.writeFileSync(syncLogFile, "", "utf8");
+    fs.writeFileSync(syncModeFile, "ok", "utf8");
+    fs.writeFileSync(syncDelayFile, "0", "utf8");
+
+    fs.writeFileSync(
+      wrapperBin,
+      [
+        `#!${process.execPath}`,
+        'import { spawn } from "node:child_process";',
+        'import fs from "node:fs";',
+        `const targetBin = ${JSON.stringify(FAKE_MEMCTL_BIN)};`,
+        `const syncLogFile = ${JSON.stringify(syncLogFile)};`,
+        `const syncModeFile = ${JSON.stringify(syncModeFile)};`,
+        `const syncDelayFile = ${JSON.stringify(syncDelayFile)};`,
+        'if (process.argv[2] === "sync" && process.argv.includes("--wait")) {',
+        "  fs.appendFileSync(syncLogFile, 'sync\\n', 'utf8');",
+        "  const delayMs = Number(fs.readFileSync(syncDelayFile, 'utf8').trim() || '0');",
+        "  const mode = fs.readFileSync(syncModeFile, 'utf8').trim();",
+        "  setTimeout(() => {",
+        "    if (mode === 'conflict') {",
+        "      process.stdout.write('remote: conflict\\n');",
+        "      process.stderr.write('CONTENT_CONFLICT: sync stopped on conflict cf-123\\n');",
+        "      process.exit(1);",
+        "    }",
+        "    if (mode === 'transient_fail') {",
+        "      process.stderr.write('NETWORK_UNAVAILABLE: connection timed out\\n');",
+        "      process.exit(1);",
+        "    }",
+        "    process.stdout.write('remote: synced\\n');",
+        "    process.exit(0);",
+        "  }, delayMs);",
+        "} else {",
+        '  const child = spawn(targetBin, process.argv.slice(2), { stdio: "inherit", env: process.env });',
+        '  child.on("exit", (code, signal) => {',
+        "    if (signal) process.kill(process.pid, signal);",
+        "    process.exit(code ?? 1);",
+        "  });",
+        "}"
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+
+    const warnings = [];
+    const logger = {
+      info() {},
+      warn(event, fields) {
+        warnings.push({ event, fields });
+      },
+      error() {}
+    };
+
+    const db = openBotStateDatabase(path.join(ws.dataDir, "bot-state.sqlite"));
+    const repo = new BotStateRepo(db);
+    const config = makeConfig({
+      memctlBin: wrapperBin,
+      memctlDevice: "test-nuc",
+      agentMemoryDir: ws.memDir,
+      agentMemoryState: ws.stateDir
+    });
+
+    const bridge = await createMemctlBridge({
+      config,
+      repo,
+      logger,
+      env: {
+        PATH: buildTestPath(),
+        HOME: ws.fakeHome
+      },
+      syncIntervalMs: 80
+    });
+
+    const countSyncCalls = () =>
+      fs
+        .readFileSync(syncLogFile, "utf8")
+        .split("\n")
+        .filter((line) => line.trim() === "sync").length;
+
+    try {
+      // Single-flight deduplication: 3 concurrent syncWait calls invoke memctl once
+      fs.writeFileSync(syncDelayFile, "40", "utf8");
+      const [s1, s2, s3] = await Promise.all([
+        bridge.syncWait(),
+        bridge.syncWait(),
+        bridge.syncWait()
+      ]);
+      assert.equal(s1.ok, true);
+      assert.equal(s2.ok, true);
+      assert.equal(s3.ok, true);
+      assert.equal(countSyncCalls(), 1);
+      fs.writeFileSync(syncDelayFile, "0", "utf8");
+
+      // Wait for at least one periodic background sync tick
+      const beforePeriodic = countSyncCalls();
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      assert.ok(countSyncCalls() > beforePeriodic, "expected periodic sync tick");
+
+      // Disable periodic noise by testing pre-write sync with a separate zero-interval bridge
+      await bridge.close();
+      const afterClose = countSyncCalls();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(countSyncCalls(), afterClose, "periodic sync must stop after close()");
+
+      const writeGuardBridge = await createMemctlBridge({
+        config,
+        repo,
+        logger,
+        env: {
+          PATH: buildTestPath(),
+          HOME: ws.fakeHome
+        },
+        syncIntervalMs: 0
+      });
+
+      try {
+        const baselineSyncs = countSyncCalls();
+        // Reads do NOT trigger pre-write sync
+        const readRes = await writeGuardBridge.callTool(
+          "memory_read",
+          { path: "MEMORY.md" },
+          "discord-thread-1"
+        );
+        assert.equal(readRes.isError, false);
+        const entriesRes = await writeGuardBridge.callTool(
+          "memory_entries",
+          { q: "anything" },
+          "discord-thread-1"
+        );
+        assert.equal(entriesRes.isError, false);
+        assert.equal(countSyncCalls(), baselineSyncs);
+
+        // Conflict fails closed on memory_append without modifying disk
+        fs.writeFileSync(syncModeFile, "conflict", "utf8");
+        const conflictAppend = await writeGuardBridge.callTool(
+          "memory_append",
+          { path: "MEMORY.md", fact: "must not be written during conflict" },
+          "discord-thread-1"
+        );
+        assert.equal(conflictAppend.isError, true);
+        assert.match(conflictAppend.text, /^MEMCTL_SYNC_CONFLICT:/);
+        assert.equal(countSyncCalls(), baselineSyncs + 1);
+        assert.equal(
+          fs.readFileSync(path.join(ws.memDir, "MEMORY.md"), "utf8").includes("must not be written"),
+          false
+        );
+
+        // Conflict fails closed on memory_write too
+        const parsedRead = JSON.parse(readRes.text);
+        const conflictWrite = await writeGuardBridge.callTool(
+          "memory_write",
+          {
+            path: "MEMORY.md",
+            base: parsedRead.fileRevision,
+            content: `${parsedRead.rawContent}- never written\n`
+          },
+          "discord-thread-1"
+        );
+        assert.equal(conflictWrite.isError, true);
+        assert.match(conflictWrite.text, /^MEMCTL_SYNC_CONFLICT:/);
+
+        // Transient network error warns and degrades to local write
+        fs.writeFileSync(syncModeFile, "transient_fail", "utf8");
+        const transientAppend = await writeGuardBridge.callTool(
+          "memory_append",
+          { path: "MEMORY.md", fact: "written despite transient sync failure" },
+          "discord-thread-1"
+        );
+        assert.equal(transientAppend.isError, false, transientAppend.text);
+        assert.ok(
+          fs
+            .readFileSync(path.join(ws.memDir, "MEMORY.md"), "utf8")
+            .includes("written despite transient sync failure")
+        );
+        assert.ok(warnings.some((w) => w.event === "memctl_pre_write_sync_failed"));
+      } finally {
+        await writeGuardBridge.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("ASSISTANT_SYSTEM_PROMPT assigns delegated run memctl ownership to remote agent and parses MEMCTL_SYNC_INTERVAL_SEC", () => {
+    assert.match(ASSISTANT_SYSTEM_PROMPT, /dispatch_run/);
+    assert.match(ASSISTANT_SYSTEM_PROMPT, /Do NOT duplicate/);
+    assert.match(ASSISTANT_SYSTEM_PROMPT, /assistant_memory_write/);
+
+    const baseEnv = {
+      DISCORD_BOT_TOKEN: "test-discord-bot-token-placeholder",
+      ALLOWED_USER_IDS: "123456789012345678",
+      ALLOWED_GUILD_IDS: "223456789012345678",
+      AHUB_TOKEN: "ahub_adm_testtoken_123456",
+      OMC_BASE_URL: "https://proxy.example.com/v1",
+      OMC_API_KEY: "test-omc-key",
+      AGENT_MEMORY_DIR: "/tmp/memory",
+      AGENT_MEMORY_STATE: "/tmp/memctl-state"
+    };
+
+    assert.equal(parseConfig(baseEnv).memctlSyncIntervalSec, 600);
+    assert.equal(parseConfig({ ...baseEnv, MEMCTL_SYNC_INTERVAL_SEC: "0" }).memctlSyncIntervalSec, 0);
+    assert.equal(parseConfig({ ...baseEnv, MEMCTL_SYNC_INTERVAL_SEC: "120" }).memctlSyncIntervalSec, 120);
+    assert.throws(
+      () => parseConfig({ ...baseEnv, MEMCTL_SYNC_INTERVAL_SEC: "10" }),
+      (err) => err instanceof ConfigError && err.field === "MEMCTL_SYNC_INTERVAL_SEC"
+    );
+  });
 });

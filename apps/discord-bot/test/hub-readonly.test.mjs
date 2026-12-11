@@ -21,6 +21,7 @@ function makeTestConfig(ahubUrl, ahubToken = "ahub_adm_testtoken_123456") {
     ALLOWED_GUILD_IDS: "223456789012345678",
     AHUB_URL: ahubUrl,
     AHUB_TOKEN: ahubToken,
+    DEFAULT_MODEL: "minimax-cn/MiniMax-M4",
     MINIMAX_CN_API_KEY: "test-minimax-key",
     MEMCTL_ENABLED: "false"
   });

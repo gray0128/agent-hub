@@ -43,6 +43,17 @@ const DEFAULT_OMC_FETCH_TIMEOUT_MS = 10_000;
 const DEFAULT_OMC_CONTEXT_WINDOW = 128_000;
 const DEFAULT_OMC_MAX_TOKENS = 16_384;
 
+export const DEEPSEEK_V41_FLASH_MODEL_ID = "deepseek-v4.1-flash";
+export const DEEPSEEK_V41_FLASH_THINKING_LEVEL_MAP = {
+  off: null,
+  minimal: null,
+  low: "low",
+  medium: null,
+  high: "high",
+  xhigh: null,
+  max: "max"
+} as const;
+
 const VALID_OMC_APIS: ReadonlySet<OmcSupportedApi> = new Set([
   "anthropic-messages",
   "openai-completions",
@@ -192,15 +203,24 @@ function buildOmcModel(
   const id = rawId.trim();
   if (!id) return null;
 
+  const isDeepSeekV41Flash = id.toLowerCase() === DEEPSEEK_V41_FLASH_MODEL_ID;
   const api = resolveOmcProtocol(id, rules);
   const baseUrl = resolveOmcModelBaseUrl(omcBaseUrl, api);
   const rawName = rawEntry["name"];
   const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : id;
   const contextWindow = parsePositiveInt(
     rawEntry["contextWindow"] ?? rawEntry["context_window"],
-    DEFAULT_OMC_CONTEXT_WINDOW
+    isDeepSeekV41Flash ? 1_000_000 : DEFAULT_OMC_CONTEXT_WINDOW
   );
-  const maxTokens = parsePositiveInt(rawEntry["maxTokens"] ?? rawEntry["max_tokens"], DEFAULT_OMC_MAX_TOKENS);
+  const maxTokens = parsePositiveInt(
+    rawEntry["maxTokens"] ?? rawEntry["max_tokens"],
+    isDeepSeekV41Flash ? 128_000 : DEFAULT_OMC_MAX_TOKENS
+  );
+  const reasoning = isDeepSeekV41Flash
+    ? typeof rawEntry["reasoning"] === "boolean"
+      ? rawEntry["reasoning"]
+      : true
+    : inferOmcReasoning(id, rawEntry["reasoning"]);
 
   return {
     type: "chat",
@@ -209,11 +229,14 @@ function buildOmcModel(
     api,
     provider: "omc",
     baseUrl,
-    reasoning: inferOmcReasoning(id, rawEntry["reasoning"]),
+    reasoning,
     input: parseInputModalities(rawEntry["input"]),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
-    maxTokens
+    maxTokens,
+    ...(isDeepSeekV41Flash
+      ? { thinkingLevelMap: { ...DEEPSEEK_V41_FLASH_THINKING_LEVEL_MAP } }
+      : {})
   };
 }
 

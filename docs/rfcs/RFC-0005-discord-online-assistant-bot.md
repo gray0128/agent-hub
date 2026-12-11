@@ -53,7 +53,7 @@
 2. **零阻塞跨机长任务编排**：通过 `pi-durable` 的 `Tools that park`、`api.memo` 幂等键与 `Signals`，在派发 `10` 至 `120` 分钟远端受控任务后释放执行回合；任务到达终态或 `needs_approval` 时由 `/ws/stream` 亚秒级唤醒（叠加定时对账查询防丢帧），自动回到原 Discord Thread 汇总结果并继续协作。
 3. **受管个人长期记忆接入**：通过 `@earendil-works/pi-mcp` `StdioTransport` 挂载本机 `memctl mcp --agent discord-bot`，由宿主按会话自动注入 `sid`，所有记忆读写走 `memctl` 应用级排他锁与 Git 提交协议，禁止直接操作记忆仓库文件。
 4. **可持久化定时巡检引擎**：内建 `croner` + SQLite 定时任务表，支持在 Discord 中通过自然语言或确定性指令创建、查看、启停、修改与删除定时任务，支持按任务单独指定模型与目标播报频道，重启不丢失、断电恢复不产生补跑风暴。
-5. **可切换双 Provider 模型层**：默认使用 `minimax-cn/MiniMax-M4`，并通过环境变量接入 `omc` 多协议聚合端点（动态刷新模型列表），支持会话级与定时任务级动态切换模型和推理档位。
+5. **可切换双 Provider 模型层**：默认使用 `omc/deepseek-v4.1-flash`（`high` 推理档位），通过环境变量接入 `omc` 多协议聚合端点（动态刷新模型列表），并保留 `minimax-cn/MiniMax-M4` 显式补录与双 Provider 会话级/定时任务级动态切换能力。
 6. **最小爆炸半径与可回滚运维**：单进程部署于 `nuc` 并受 `systemd` 硬限流与反向 OOM 保护；应用状态库与 `pi-durable` 事务库物理分离，升级前自动执行在线快照备份，支持秒级回滚。
 
 ### 2.2 明确不做（Non-Goals）
@@ -85,7 +85,7 @@ flowchart TB
         subgraph Bot["apps/discord-bot (@ahub/discord-bot, Node 22.19+)"]
             Bridge["Discord Bridge\n(discord.js + 鉴权白名单 + 节流/分片)"]
             Harness["pi-durable@1.8.0 Harness\n(会话 / Tools that park / Signals / beforeTool)"]
-            Providers["Model Registry\n(minimax-cn/MiniMax-M4 + omc 多协议)"]
+            Providers["Model Registry\n(omc/deepseek-v4.1-flash 默认 + minimax-cn/MiniMax-M4)"]
             HubClient["Hub Adapter\n(REST Client + /ws/stream 监听与对账)"]
             RoutineMgr["Routine Scheduler\n(croner + 幂等槽位锁)"]
             McpBridge["memctl MCP Bridge\n(@earendil-works/pi-mcp StdioTransport)"]
@@ -100,7 +100,7 @@ flowchart TB
         Worker["hub-worker (v0.5.3+)\nREST / RFC-0002 / D1 / NodeHub DO"]
     end
 
-    LLM["出站 LLM API\n(api.minimaxi.com / OMC_BASE_URL)"]
+    LLM["出站 LLM API\n(OMC_BASE_URL / api.minimaxi.com)"]
     Nodes["受管工作节点机群\n(macmini / mbp / linux-dev)"]
 
     User <--> GW
@@ -218,8 +218,8 @@ CREATE TABLE IF NOT EXISTS bot_threads (
   kind TEXT NOT NULL DEFAULT 'chat'
     CHECK (kind IN ('chat', 'routine')),            -- chat: 人工对话; routine: 定时任务会话
   routine_id TEXT,                                  -- kind='routine' 时关联的 routine_id
-  model_provider TEXT,                              -- NULL 表示继承默认 minimax-cn
-  model_id TEXT,                                    -- NULL 表示继承默认 MiniMax-M4
+  model_provider TEXT,                              -- NULL 表示继承默认 omc
+  model_id TEXT,                                    -- NULL 表示继承默认 deepseek-v4.1-flash
   thinking_level TEXT,                              -- NULL 表示继承默认档位
   last_discord_message_id TEXT,
   created_at TEXT NOT NULL,
@@ -540,9 +540,12 @@ RunSettled = defineSignal({
 3. **子进程崩溃监督与优雅降级**：
    - 监听 `StdioTransport` 关闭与异常退出事件，按指数退避（`1 s -> 30 s`，`5` 分钟内最多连续重启 `5` 次）自动重建 `McpClient`；超过重启阈值后进入降级态，记忆工具返回明确错误 `MEMCTL_UNAVAILABLE`，不影响 Discord 对话与 `agent-hub` 任务调度继续工作。
    - 若配置 `MEMCTL_ENABLED=false`（如 CI 或无记忆仓库的测试环境），启动时不拉起 `memctl` 子进程并从工具集省略记忆工具。
-4. **同步语义**：
-   - 常规 `memory_append` / `memory_write` 依赖 `memctl` 内置的排他锁、本地 Git 提交与后台异步推送；
-   - 用户显式执行 `/assistant mem-sync`（或 `!mem sync`）时，宿主调用 `execFile(MEMCTL_BIN, ["sync", "--wait"])`（超时 `30 s`，同样剥离敏感 Bot 凭据），向用户返回最新分支、HEAD 与同步状态。
+4. **同步语义与写归属分工**：
+   - 启动同步与定时拉取：当 `MEMCTL_ENABLED=true` 时，进程启动后异步触发一次尽力而为的前景拉取（不阻塞 Discord 网关就绪）；`MEMCTL_SYNC_INTERVAL_SEC`（默认 `600`，`0` 关闭，有效范围 `30..86400`）控制常驻后台定时拉取频率，防止长期运行的 Bot 仓库滞后于其他主机；
+   - 单飞（Single-Flight）去重：`memctlBridge.syncWait()` 对并发调用（启动同步、定时拉取、写前同步与手动 `!mem sync`）执行单飞合并，避免同时拉起多个 `memctl sync --wait` 子进程争抢仓库排他锁；
+   - 写前强制先拉取与冲突 Fail-Closed 护栏：在执行 `memory_append` 或 `memory_write` 前，宿主先执行一次带上限（`15 s`）的前景同步；若返回 `CONTENT_CONFLICT` / `CONFLICT_PENDING`，直接拒绝本次写入并透传 `MEMCTL_SYNC_CONFLICT`，防止在已冲突仓库继续叠加本地分叉提交；若遇瞬时网络或超时失败，记录告警并放行本地提交，由 `memctl` 排他锁与后台同步后续收敛；
+   - 委派任务共享记忆归属：Bot 经 `dispatch_run` 派发给远端节点的编码、部署或运维任务，由执行端 Agent 负责向 `memctl` 沉淀跨机工程事实；`discord-bot` 不得对同一委派产出重复调用 `memory_append` / `memory_write` 写入项目专题文件，自身跟进线索与主观记录统一写入私有 `assistant_memory_write`；
+   - 用户显式执行 `/assistant mem-sync`（或 `!mem sync`）时，宿主调用 `memctlBridge.syncWait()`（`execFile(MEMCTL_BIN, ["sync", "--wait"])`，超时 `30 s`，剥离敏感 Bot 凭据），向用户返回最新分支、HEAD 与同步状态。
 
 ### 7.2 `nuc` 首次初始化前置契约（闭合调研报告 §6 缺口 5）
 
@@ -615,9 +618,9 @@ RunSettled = defineSignal({
 
 ---
 
-## 9. 模型 Provider 与切换契约（`minimax-cn/MiniMax-M4` + `omc`）
+## 9. 模型 Provider 与切换契约（`omc/deepseek-v4.1-flash` + `minimax-cn/MiniMax-M4`）
 
-### 9.1 默认 Provider：`minimax-cn` 显式补录 `MiniMax-M4`
+### 9.1 备用 Provider：`minimax-cn` 显式补录 `MiniMax-M4`
 
 基于 `@earendil-works/pi-ai@1.8.0` 源码核验（`packages/ai/src/providers/minimax-cn.ts` 与 `catalog/providers/minimax.ts`），上游内置目录尚未收录 `MiniMax-M4`，且支持推理档位的 MiniMax 模型通过 Anthropic 兼容协议接收自适应思考（`output_config.effort`）并拒绝 `thinking.type = "disabled"`。
 
@@ -625,8 +628,8 @@ RunSettled = defineSignal({
 
 | 字段 | 契约值 | 说明 |
 | --- | --- | --- |
-| `id` | `"MiniMax-M4"` | 默认主模型 ID |
-| `provider` | `"minimax-cn"` | 默认 Provider ID，鉴权读取 `MINIMAX_CN_API_KEY` |
+| `id` | `"MiniMax-M4"` | MiniMax 主模型 ID |
+| `provider` | `"minimax-cn"` | Provider ID，当 `DEFAULT_MODEL` 为 `minimax-cn/*` 时鉴权必填 `MINIMAX_CN_API_KEY` |
 | `api` | `"anthropic-messages"` | 与 `minimaxCnProvider()` 一致 |
 | `baseUrl` | `"https://api.minimaxi.com/anthropic"` | 支持由 `MINIMAX_CN_BASE_URL` 覆盖用于本地 Mock 评测 |
 | `reasoning` | `true` | 开启推理能力标记 |
@@ -638,16 +641,21 @@ RunSettled = defineSignal({
 
 > **上游演进兼容**：若后续升级 `@earendil-works/pi-ai` 时上游目录已原生收录 `MiniMax-M4`，注册逻辑应优先检测并合并（不产生重复模型条目），同时保留 `maxTokens` 与 `compat` 回归单测。严禁导入 `@earendil-works/pi-ai/providers/all` 防止拉入无关厂商目录与依赖。
 
-### 9.2 第二聚合 Provider：`omc` 多协议适配
+### 9.2 默认聚合 Provider：`omc` 多协议适配与 `deepseek-v4.1-flash` 校准
 
-`omc` 为可选聚合端点 Provider，完全通过环境变量驱动，**仓库内严禁出现任何私有域名或真实凭据**：
+`omc` 为默认聚合端点 Provider，完全通过环境变量驱动，**仓库内严禁出现任何私有域名或真实凭据**：
 
 | 环境变量 | 必填性 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `OMC_BASE_URL` | 可选 | 未设置 | 聚合网关根地址（示例 `https://proxy.example.com/v1`）；未设置时不注册 `omc` Provider |
-| `OMC_API_KEY` | 当 `OMC_BASE_URL` 非空时必填 | — | 仅支持环境变量注入；`OMC_BASE_URL` 非空而 `OMC_API_KEY` 缺失时启动 Fail-Fast（exit 2） |
+| `OMC_BASE_URL` | 当 `DEFAULT_MODEL` 为 `omc/*` 时必填 | 未设置 | 聚合网关根地址（示例 `https://proxy.example.com/v1`）；未设置时不注册 `omc` Provider |
+| `OMC_API_KEY` | 当 `OMC_BASE_URL` 非空或 `DEFAULT_MODEL` 为 `omc/*` 时必填 | — | 仅支持环境变量注入；缺失时启动 Fail-Fast（exit 2） |
 | `OMC_MODELS_TTL_SEC` | 可选 | `300` | `/v1/models` 动态目录缓存 TTL（夹逼 `30..3600` 秒） |
 | `OMC_PROTOCOL_RULES` | 可选 | 内置默认映射 | JSON 或逗号规则，覆盖模型 ID 前缀到协议的映射 |
+
+**`deepseek-v4.1-flash` 能力校准**：聚合网关 `/v1/models` 往往仅返回 `{ id, object, owned_by }`，且部分上游渠道（如 CPA `workbuddy`）对 `deepseek-v4.1-flash` 的 `reasoning_effort` 仅支持 `low` / `high` / `max`（传入 `medium` 会返回 HTTP 400）。当 `buildOmcModel` 解析 `id` 为 `deepseek-v4.1-flash`（不区分大小写）时，在上游字段缺省情况下自动校准：
+
+- `contextWindow`: `1_000_000`、`maxTokens`: `128_000`、`reasoning`: `true`；
+- `thinkingLevelMap`: `{ off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" }`，由 `@earendil-works/pi-ai` `clampThinkingLevel` 自动将 `medium` 等未支持档位钳位至合法档位（如 `high`），避免触发上游 HTTP 400。
 
 **协议路由规则**：`omc` 同时支持三条 `pi-ai` 原生传输协议（无需引入 `pi-coding-agent`）：
 
@@ -657,7 +665,7 @@ RunSettled = defineSignal({
 
 **目录刷新与故障容错**：
 
-- 启动时以 `AbortSignal.timeout(10_000)` 请求 `GET ${OMC_BASE_URL}/models`（携带 `Authorization: Bearer ${OMC_API_KEY}`）填充模型列表；启动阶段若 `omc` 端点暂不可达，**记录 `stderr` 告警但不阻塞 Bot 启动**（主模型 `minimax-cn/MiniMax-M4` 照常服务）。
+- 启动时以 `AbortSignal.timeout(10_000)` 请求 `GET ${OMC_BASE_URL}/models`（携带 `Authorization: Bearer ${OMC_API_KEY}`）填充模型列表；启动阶段若 `omc` 端点暂不可达，**记录 `stderr` 告警但不阻塞 Bot 启动**（若已配置 `minimax-cn` 则可由 `/assistant model` 临时切换）。
 - TTL 过期后在后台刷新目录；刷新失败保留上一份有效缓存（`stale-while-error`），并允许 `/assistant model` 触发按需强制刷新。
 
 ### 9.3 模型选择与覆写优先级
@@ -666,7 +674,7 @@ RunSettled = defineSignal({
 
 1. 当前定时任务的显式 `bot_routines.(model_provider, model_id, thinking_level)`（仅定时任务会话）；
 2. 当前 Thread 经 `/assistant model` 设置的 `bot_threads.(model_provider, model_id, thinking_level)`；
-3. 全局默认环境变量 `DEFAULT_MODEL`（默认 `minimax-cn/MiniMax-M4`）与 `DEFAULT_THINKING_LEVEL`（默认 `medium`）。
+3. 全局默认环境变量 `DEFAULT_MODEL`（默认 `omc/deepseek-v4.1-flash`）与 `DEFAULT_THINKING_LEVEL`（默认 `high`）。
 
 ---
 
@@ -713,14 +721,15 @@ RunSettled = defineSignal({
 | `AHUB_TOKEN` | 是 | — | 专用 `admin` 或 `client` API Key（禁止 `node` Key） |
 | `MINIMAX_CN_API_KEY` | 是（当默认模型为 `minimax-cn/*`） | — | MiniMax CN 鉴权密钥 |
 | `MINIMAX_CN_BASE_URL` | 否 | `https://api.minimaxi.com/anthropic` | 测试或镜像覆写用 |
-| `OMC_BASE_URL` | 否 | 空 | 可选 `omc` 聚合端点基地址（示例 `https://proxy.example.com/v1`） |
-| `OMC_API_KEY` | 条件必填 | — | `OMC_BASE_URL` 非空时必填 |
-| `DEFAULT_MODEL` | 否 | `minimax-cn/MiniMax-M4` | 全局默认 `<provider>/<modelId>` |
-| `DEFAULT_THINKING_LEVEL` | 否 | `medium` | 全局默认推理档位 |
+| `OMC_BASE_URL` | 是（当默认模型为 `omc/*`） | 空 | `omc` 聚合端点基地址（示例 `https://proxy.example.com/v1`） |
+| `OMC_API_KEY` | 是（当 `OMC_BASE_URL` 非空或默认模型为 `omc/*`） | — | `omc` 聚合端点鉴权密钥 |
+| `DEFAULT_MODEL` | 否 | `omc/deepseek-v4.1-flash` | 全局默认 `<provider>/<modelId>` |
+| `DEFAULT_THINKING_LEVEL` | 否 | `high` | 全局默认推理档位 |
 | `DEFAULT_BUSY_MODE` | 否 | `steer` | 忙态默认提交模式（`steer` \| `followUp`，`Q2 = A` 默认 `steer`） |
 | `DATA_DIR` | 否 | `./data` | `pi-durable.sqlite` 与 `bot-state.sqlite` 存放目录（生产建议 `/var/lib/ahub-discord-bot/data`） |
 | `MEMCTL_ENABLED` | 否 | `true` | 设为 `false` 时关闭 `memctl` 集成 |
 | `MEMCTL_BIN` | 否 | `memctl` | `memctl` 可执行文件路径 |
+| `MEMCTL_SYNC_INTERVAL_SEC` | 否 | `600` | 后台定时 `memctl sync --wait` 间隔秒数（`0` 关闭，非零须在 `30..86400`） |
 | `AGENT_MEMORY_DIR` | 条件必填 | — | `MEMCTL_ENABLED=true` 时指向本地私有记忆 Git 仓目录 |
 | `AGENT_MEMORY_STATE` | 条件必填 | — | `MEMCTL_ENABLED=true` 时指向 `memctl` 状态锁目录 |
 | `MYNOTE_ENABLED` | 否 | `false` | 设为 `true` 时启用 `my-note` 本地受管 CLI 集成 |

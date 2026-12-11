@@ -45,6 +45,7 @@ export interface BotConfig {
   readonly memctlEnabled: boolean;
   readonly memctlBin: string;
   readonly memctlDevice: string;
+  readonly memctlSyncIntervalSec?: number;
   readonly agentMemoryDir: string | undefined;
   readonly agentMemoryState: string | undefined;
   readonly mynoteEnabled?: boolean;

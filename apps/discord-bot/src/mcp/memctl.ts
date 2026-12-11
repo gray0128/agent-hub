@@ -35,12 +35,15 @@ const MEMCTL_ALLOWED_TOOL_SET: ReadonlySet<string> = new Set(MEMCTL_ALLOWED_TOOL
 
 export const MEMCTL_CALL_TIMEOUT_MS = 15_000;
 export const MEMCTL_SYNC_TIMEOUT_MS = 30_000;
+export const MEMCTL_DEFAULT_SYNC_INTERVAL_MS = 600_000;
+export const MEMCTL_PRE_WRITE_SYNC_TIMEOUT_MS = 15_000;
 export const MEMCTL_BACKOFF_BASE_MS = 1_000;
 export const MEMCTL_BACKOFF_MAX_MS = 30_000;
 export const MEMCTL_RESTART_WINDOW_MS = 5 * 60_000;
 export const MEMCTL_MAX_RESTARTS_IN_WINDOW = 5;
 
 const CONTROL_OR_WS_RE = /[\s\u0000-\u001F\u007F]/;
+const MEMCTL_CONFLICT_RE = /\b(CONTENT_CONFLICT|CONFLICT_PENDING)\b/i;
 
 export interface CreateMemctlBridgeDeps {
   readonly config: BotConfig;
@@ -49,6 +52,9 @@ export interface CreateMemctlBridgeDeps {
   readonly env?: Record<string, string | undefined>;
   readonly callTimeoutMs?: number;
   readonly syncTimeoutMs?: number;
+  readonly syncIntervalMs?: number;
+  readonly preWriteSync?: boolean;
+  readonly preWriteSyncTimeoutMs?: number;
   readonly backoffBaseMs?: number;
   readonly backoffMaxMs?: number;
   readonly restartWindowMs?: number;
@@ -100,6 +106,71 @@ function stripModelSid<T extends Record<string, unknown> = Record<string, unknow
 
 function isValidHostSid(sid: string): boolean {
   return typeof sid === "string" && sid.length > 0 && !CONTROL_OR_WS_RE.test(sid);
+}
+
+function isMemctlConflictOutput(output: string): boolean {
+  return MEMCTL_CONFLICT_RE.test(output);
+}
+
+function awaitSyncPromise(
+  promise: Promise<{ readonly ok: boolean; readonly output: string }>,
+  options: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+): Promise<{ readonly ok: boolean; readonly output: string }> {
+  const { timeoutMs, signal } = options;
+  if (signal?.aborted) {
+    return Promise.reject(new McpAbortError("Aborted while waiting for memctl sync"));
+  }
+  if (!signal && timeoutMs === undefined) {
+    return promise;
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new McpAbortError("Aborted while waiting for memctl sync"));
+    };
+
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({
+          ok: false,
+          output: `memctl sync timed out after ${timeoutMs}ms.`
+        });
+      }, timeoutMs);
+    }
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    promise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    );
+  });
 }
 
 function createDisabledBridge(): MemctlBridgePort {
@@ -205,6 +276,14 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
 
   const callTimeoutMs = deps.callTimeoutMs ?? MEMCTL_CALL_TIMEOUT_MS;
   const syncTimeoutMs = deps.syncTimeoutMs ?? MEMCTL_SYNC_TIMEOUT_MS;
+  const configuredIntervalMs =
+    config.memctlSyncIntervalSec !== undefined
+      ? config.memctlSyncIntervalSec * 1_000
+      : MEMCTL_DEFAULT_SYNC_INTERVAL_MS;
+  const syncIntervalMs = Math.max(0, deps.syncIntervalMs ?? configuredIntervalMs);
+  const preWriteSync = deps.preWriteSync ?? true;
+  const preWriteSyncTimeoutMs =
+    deps.preWriteSyncTimeoutMs ?? Math.min(syncTimeoutMs, MEMCTL_PRE_WRITE_SYNC_TIMEOUT_MS);
   const backoffBaseMs = deps.backoffBaseMs ?? MEMCTL_BACKOFF_BASE_MS;
   const backoffMaxMs = deps.backoffMaxMs ?? MEMCTL_BACKOFF_MAX_MS;
   const restartWindowMs = deps.restartWindowMs ?? MEMCTL_RESTART_WINDOW_MS;
@@ -224,6 +303,9 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
 
   let reconnectPromise: Promise<boolean> | null = null;
   let sleepCancel: (() => void) | null = null;
+  const closeController = new AbortController();
+  let inFlightSync: Promise<{ readonly ok: boolean; readonly output: string }> | null = null;
+  let syncTimer: ReturnType<typeof setInterval> | null = null;
 
   const abortableSleep = (ms: number): Promise<void> =>
     new Promise((resolve) => {
@@ -412,9 +494,75 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
     }
   };
 
+  const runSingleFlightSync = (
+    options: { readonly signal?: AbortSignal; readonly waitTimeoutMs?: number } = {}
+  ): Promise<{ readonly ok: boolean; readonly output: string }> => {
+    if (closed) {
+      return Promise.resolve({ ok: false, output: "memctl bridge is closed." });
+    }
+    if (options.signal?.aborted) {
+      return Promise.reject(new McpAbortError("Aborted while waiting for memctl sync"));
+    }
+    if (!inFlightSync) {
+      inFlightSync = (async () => {
+        try {
+          const { stdout, stderr } = await runExecFile(config.memctlBin, ["sync", "--wait"], {
+            env: childEnv,
+            timeout: syncTimeoutMs,
+            maxBuffer: 512 * 1024,
+            signal: closeController.signal
+          });
+          const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+          return {
+            ok: true,
+            output: redactSecrets(combined || "memctl sync completed.")
+          };
+        } catch (err) {
+          const execErr = err as Error & { stdout?: string; stderr?: string };
+          const details = [
+            execErr.stdout?.trim(),
+            execErr.stderr?.trim(),
+            execErr.message
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return {
+            ok: false,
+            output: redactSecrets(details || "memctl sync failed.")
+          };
+        } finally {
+          inFlightSync = null;
+        }
+      })();
+    }
+    return awaitSyncPromise(inFlightSync, {
+      timeoutMs: options.waitTimeoutMs,
+      signal: options.signal
+    });
+  };
+
   const initialOk = await connectOnce();
   if (!initialOk && !closed) {
     void ensureReconnect();
+  }
+
+  if (syncIntervalMs > 0 && !closed) {
+    syncTimer = setInterval(() => {
+      if (closed || inFlightSync) return;
+      void runSingleFlightSync().then(
+        (res) => {
+          if (!res.ok && !closed) {
+            logger.warn("memctl_periodic_sync_failed", { output: redactSecrets(res.output) });
+          }
+        },
+        (err) => {
+          if (closed) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn("memctl_periodic_sync_failed", { error: redactSecrets(msg) });
+        }
+      );
+    }, syncIntervalMs);
+    syncTimer.unref?.();
   }
 
   return {
@@ -440,6 +588,29 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
           text: "MEMCTL_UNAVAILABLE: memctl MCP bridge is degraded or closed.",
           isError: true
         };
+      }
+
+      if (preWriteSync && (name === "memory_append" || name === "memory_write")) {
+        const preSyncRes = await runSingleFlightSync({
+          signal,
+          waitTimeoutMs: preWriteSyncTimeoutMs
+        });
+        if (!preSyncRes.ok) {
+          if (isMemctlConflictOutput(preSyncRes.output)) {
+            logger.warn("memctl_pre_write_sync_conflict", {
+              tool: name,
+              output: redactSecrets(preSyncRes.output)
+            });
+            return {
+              text: `MEMCTL_SYNC_CONFLICT: memctl repository has an unresolved conflict; refusing "${name}" to avoid compounding conflicts. Run memctl resolve first. Details: ${redactSecrets(preSyncRes.output)}`,
+              isError: true
+            };
+          }
+          logger.warn("memctl_pre_write_sync_failed", {
+            tool: name,
+            output: redactSecrets(preSyncRes.output)
+          });
+        }
       }
 
       if (!activeClient) {
@@ -507,35 +678,7 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
     },
 
     async syncWait(signal) {
-      if (closed) {
-        return { ok: false, output: "memctl bridge is closed." };
-      }
-      try {
-        const { stdout, stderr } = await runExecFile(config.memctlBin, ["sync", "--wait"], {
-          env: childEnv,
-          timeout: syncTimeoutMs,
-          maxBuffer: 512 * 1024,
-          signal
-        });
-        const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-        return {
-          ok: true,
-          output: redactSecrets(combined || "memctl sync completed.")
-        };
-      } catch (err) {
-        const execErr = err as Error & { stdout?: string; stderr?: string };
-        const details = [
-          execErr.stdout?.trim(),
-          execErr.stderr?.trim(),
-          execErr.message
-        ]
-          .filter(Boolean)
-          .join("\n");
-        return {
-          ok: false,
-          output: redactSecrets(details || "memctl sync failed.")
-        };
-      }
+      return runSingleFlightSync({ signal });
     },
 
     async close() {
@@ -543,6 +686,11 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
       closed = true;
       healthy = false;
       generation += 1;
+      if (syncTimer) {
+        clearInterval(syncTimer);
+        syncTimer = null;
+      }
+      closeController.abort();
       sleepCancel?.();
 
       const clientToClose = activeClient;
@@ -552,6 +700,9 @@ export async function createMemctlBridge(deps: CreateMemctlBridgeDeps): Promise<
       }
       if (reconnectPromise) {
         await reconnectPromise.catch(() => {});
+      }
+      if (inFlightSync) {
+        await inFlightSync.catch(() => {});
       }
     }
   };
