@@ -526,9 +526,10 @@ describe("discord-bot Slice 1 bridge, commands, renderer, and custom-id", () => 
       assert.equal(firstMsg.createdThreads[0].name.includes("ahub_adm_supersecret_999"), false);
       assert.ok(firstMsg.createdThreads[0].name.includes("ahub_adm_[REDACTED]"));
       assert.equal(llm.getCallCount(), 1);
-      assert.ok(
-        llm.getSeenSystemPrompts()[0].includes("<untrusted_hub_output>")
-      );
+      assert.ok(Buffer.byteLength(ASSISTANT_SYSTEM_PROMPT) <= 950, "assistant-prompt-budget");
+      for (const tag of ["untrusted_hub_output", "untrusted_mynote_output", "assistant_persona", "assistant_memory", "proactive_context"]) {
+        assert.ok(llm.getSeenSystemPrompts()[0].includes(`<${tag}>`), `Missing data boundary: ${tag}`);
+      }
 
       const boundThread = repo.getThreadByChannelId("thr_1001");
       assert.ok(boundThread);

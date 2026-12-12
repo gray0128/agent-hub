@@ -1,0 +1,303 @@
+{
+  "entities": {
+    "invariant.clean_env": {
+      "verifier_symbols": {
+        "internal::runner::env_test::TestBuildSanitizedEnvStripsSecretsAndInjectsLineage": {
+          "file": "internal/runner/env_test.go",
+          "signature_hash": "5c89c9473eab25076a58ed81df1a6cbd50e31681a7e12c18385671a661369c96",
+          "body_hash": "73ab1436ce20e238d04061010d21cd0cb60699701b374e7dc71cbbf3bbb9185e"
+        }
+      }
+    },
+    "invariant.descendants": {
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::I5_ProcessGroupCancelKillsGrandchild": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "a9edd0b4b2206bfe27a8ae0465879bad597bcbd2dd283b329f1fe7dfde03e54e"
+        }
+      }
+    },
+    "invariant.exclusive": {
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::I1_V02_WorkdirMutexAndConcurrency": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "e07f9096f34163da9d838a83fdc80041d1baf140d7d79ef2b3953d3d51704a17"
+        }
+      }
+    },
+    "invariant.freshness": {
+      "verifier_files": {
+        "apps/web/test/wave0-web.test.mjs": {
+          "content_hash": "d4a8cfce75011535506eb419948c804d7f6b5c01abc3c4149d190995b72ab69a"
+        }
+      }
+    },
+    "invariant.no_replay": {
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::V05_LeaseExpireAndReap": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "71de100d03ebe7c3f17b23e13f800e9562ab6e7d25e71eff3d4908d6688dae4a"
+        }
+      }
+    },
+    "invariant.origin": {
+      "verifier_files": {
+        "apps/hub-worker/src/auth.test.mjs": {
+          "content_hash": "3c247bc2195da81b3691bf5fde8c5ec5e8ad0417cba3d20892271d2e515b605e"
+        }
+      }
+    },
+    "invariant.terminal": {
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariant_I2_TerminalImmutability": {
+          "file": "evals/substrate/invariants_test.go",
+          "signature_hash": "7c14bf873bb199bd9c417d99e85349eb5601f6cb5045fe7840d877d919b14302",
+          "body_hash": "61667eb8b56232117f83ac596bcb882615b2ec08cb7c61c5962374d0f506514e"
+        }
+      }
+    },
+    "interface.node_frames": {
+      "signatures": {
+        "packages::contracts::src::ws::NodeHelloFrame": {
+          "file": "packages/contracts/src/ws.ts",
+          "signature_hash": "d461895864e551d3a75f56d169f24da94090addabb2a37a0458555caf2bc37af"
+        },
+        "packages::contracts::src::ws::RunStateFrame": {
+          "file": "packages/contracts/src/ws.ts",
+          "signature_hash": "eff3fccca581bcd84c0dfcb3dcf5c20f5119723af2d03e3669c9456ec708cb15"
+        }
+      },
+      "verifier_symbols": {
+        "internal::daemon::daemon_test::TestServeClaimsImmediatelyAfterHello": {
+          "file": "internal/daemon/daemon_test.go",
+          "signature_hash": "06dd5d7621500c569de669785ca5f1b089aafaccf8136132570646f0fb6a0e20",
+          "body_hash": "5d40d03ece5832a6bec1e3c1abe6e84c570553a77f8be861392cc972d3496219"
+        },
+        "internal::daemon::daemon_test::TestServeClaimsImmediatelyOnHubWake": {
+          "file": "internal/daemon/daemon_test.go",
+          "signature_hash": "b7919a2fad98292b81a101f18a89d1945d092190fe5264224c3d50b97143f8c2",
+          "body_hash": "24e1da1cf586b6d0a298ebe09ebcef7ff25e0c60ceb2d68a7c4720c84c53d16d"
+        }
+      }
+    },
+    "state.console::tasks": {
+      "signatures": {
+        "apps::web::src::stores::task-store::TaskState": {
+          "file": "apps/web/src/stores/task-store.ts",
+          "signature_hash": "5b00431b14a47e39ea2676f1398e2b0b05d4855a8efbba1696c524b4ab7f56a6"
+        }
+      }
+    },
+    "operation.console::hydrate": {
+      "signatures": {
+        "apps::web::src::hooks::useHubSession::useHubSession": {
+          "file": "apps/web/src/hooks/useHubSession.ts",
+          "signature_hash": "5e7a492be44f3fa3fbdf5cd0da36a127ac4e920a7cb413c947a47d06b032f268"
+        }
+      },
+      "verifier_files": {
+        "apps/web/test/wave0-web.test.mjs": {
+          "content_hash": "d4a8cfce75011535506eb419948c804d7f6b5c01abc3c4149d190995b72ab69a"
+        }
+      }
+    },
+    "operation.console::merge": {
+      "signatures": {
+        "apps::web::src::stores::task-store::mergeRunRecordWithMeta": {
+          "file": "apps/web/src/stores/task-store.ts",
+          "signature_hash": "9805803d1a3be7a0886ecca9e06dbc3bf1eb56c57ba2e5e2b537d6017f352a5e"
+        },
+        "apps::web::src::stores::task-store::useTaskStore": {
+          "file": "apps/web/src/stores/task-store.ts",
+          "signature_hash": "62f953b02be4e7895da42f80f555c95a110f0b534336a76f1f1709983a658968"
+        }
+      },
+      "verifier_files": {
+        "apps/web/test/wave0-web.test.mjs": {
+          "content_hash": "d4a8cfce75011535506eb419948c804d7f6b5c01abc3c4149d190995b72ab69a"
+        }
+      }
+    },
+    "operation.executor::environment": {
+      "signatures": {
+        "internal::runner::env::BuildBaseSanitizedEnv": {
+          "file": "internal/runner/env.go",
+          "signature_hash": "fa0a6e703692a9e76f9450b453913f2474e27675e651efa79230e493a01be8a6"
+        },
+        "internal::runner::env::BuildSanitizedEnv": {
+          "file": "internal/runner/env.go",
+          "signature_hash": "ad22145872d4bd82fe7be45c8baafc8c8ff745c32207b8fd1a0631a583c458f9"
+        }
+      },
+      "verifier_symbols": {
+        "internal::runner::env_test::TestBuildSanitizedEnvStripsSecretsAndInjectsLineage": {
+          "file": "internal/runner/env_test.go",
+          "signature_hash": "5c89c9473eab25076a58ed81df1a6cbd50e31681a7e12c18385671a661369c96",
+          "body_hash": "73ab1436ce20e238d04061010d21cd0cb60699701b374e7dc71cbbf3bbb9185e"
+        }
+      }
+    },
+    "operation.executor::stop": {
+      "signatures": {
+        "internal::runner::procgroup_posix::killProcessGroup": {
+          "file": "internal/runner/procgroup_posix.go",
+          "signature_hash": "e8b5e87c7414621c43e31333c79bf03cacdcc5b7cff756813ef4a7a43cddb04b"
+        },
+        "internal::runner::procgroup_posix::startManagedProcess": {
+          "file": "internal/runner/procgroup_posix.go",
+          "signature_hash": "41d2c2e03a654e721fa45ea250a3760a58c66850a132b94482c99be83d49a0d1"
+        }
+      },
+      "verifier_symbols": {
+        "internal::runner::procgroup_test::TestStartManagedProcessKillsGrandchildProcessGroup": {
+          "file": "internal/runner/procgroup_test.go",
+          "signature_hash": "204c72f2b9b8e9ea3357765437aca894b18b83a7a652ccaa90ef1fa84d916534",
+          "body_hash": "8ddf130068d90c81618a675a181cf3d9967974ae8b73926b47254314dd86a17b"
+        }
+      }
+    },
+    "operation.hub::authenticate": {
+      "signatures": {
+        "apps::hub-worker::src::auth::authenticateRequest": {
+          "file": "apps/hub-worker/src/auth.ts",
+          "signature_hash": "d33d9bf1cb9fba4357026114a6de5dcc43108e81c37f8e837c637212a81d2f74"
+        },
+        "apps::hub-worker::src::auth::requireScope": {
+          "file": "apps/hub-worker/src/auth.ts",
+          "signature_hash": "e87cada979a7cc0a89516f1e323de4872cd458ed1f3fd73c2a33df64779ede00"
+        }
+      },
+      "verifier_files": {
+        "apps/hub-worker/src/auth.test.mjs": {
+          "content_hash": "3c247bc2195da81b3691bf5fde8c5ec5e8ad0417cba3d20892271d2e515b605e"
+        }
+      }
+    },
+    "operation.hub::cancel": {
+      "signatures": {
+        "apps::hub-worker::src::domains::runs::repo::cancelRun": {
+          "file": "apps/hub-worker/src/domains/runs/repo.ts",
+          "signature_hash": "29be1ba15eea0c6308e7776285bf6356bc81856ba098434b239c86c40083fdbb"
+        }
+      },
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::I5_ProcessGroupCancelKillsGrandchild": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "a9edd0b4b2206bfe27a8ae0465879bad597bcbd2dd283b329f1fe7dfde03e54e"
+        }
+      }
+    },
+    "operation.hub::claim": {
+      "signatures": {
+        "apps::hub-worker::src::domains::runs::repo::claimRunsForNode": {
+          "file": "apps/hub-worker/src/domains/runs/repo.ts",
+          "signature_hash": "a5bea461526767190158da75a59824330c028f7f497846c535f20e3dc8c13018"
+        }
+      },
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::I1_V02_WorkdirMutexAndConcurrency": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "e07f9096f34163da9d838a83fdc80041d1baf140d7d79ef2b3953d3d51704a17"
+        }
+      }
+    },
+    "operation.hub::complete": {
+      "signatures": {
+        "apps::hub-worker::src::domains::runs::repo::completeRun": {
+          "file": "apps/hub-worker/src/domains/runs/repo.ts",
+          "signature_hash": "c69ab54908fbac596df5ddae84caf166605a7457ae9fc6bbe0cf651ca7c9704a"
+        }
+      },
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariant_I2_TerminalImmutability": {
+          "file": "evals/substrate/invariants_test.go",
+          "signature_hash": "7c14bf873bb199bd9c417d99e85349eb5601f6cb5045fe7840d877d919b14302",
+          "body_hash": "61667eb8b56232117f83ac596bcb882615b2ec08cb7c61c5962374d0f506514e"
+        }
+      }
+    },
+    "operation.hub::expire": {
+      "signatures": {
+        "apps::hub-worker::src::domains::runs::repo::reapExpiredLeases": {
+          "file": "apps/hub-worker/src/domains/runs/repo.ts",
+          "signature_hash": "eb59a5a362fd3718de3a820a490535e318fb5642a9a571ab78c8171d8baf52a0"
+        }
+      },
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::V05_LeaseExpireAndReap": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "71de100d03ebe7c3f17b23e13f800e9562ab6e7d25e71eff3d4908d6688dae4a"
+        }
+      }
+    },
+    "operation.node::admit": {
+      "signatures": {
+        "internal::daemon::daemon::Daemon::claimAndSpawn": {
+          "file": "internal/daemon/daemon.go",
+          "signature_hash": "88543395d18e288f166293ff00c16f5ca000353a9d046449e00997a5cc99bec2"
+        },
+        "internal::daemon::daemon::Daemon::trySpawnRun": {
+          "file": "internal/daemon/daemon.go",
+          "signature_hash": "00c8e8d7e087459dfd15fa697c6112d5a92b1756df77c94346971cc583546f41"
+        }
+      },
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::I1_V02_WorkdirMutexAndConcurrency": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "e07f9096f34163da9d838a83fdc80041d1baf140d7d79ef2b3953d3d51704a17"
+        }
+      }
+    },
+    "operation.node::connect": {
+      "signatures": {
+        "internal::daemon::daemon::Daemon::connectAndServeSession": {
+          "file": "internal/daemon/daemon.go",
+          "signature_hash": "407824d83d87aae76ff70393da7de0afd520bdfeb72b4a2801757862008e2a68"
+        }
+      },
+      "verifier_symbols": {
+        "internal::daemon::daemon_test::TestServeClaimsImmediatelyAfterHello": {
+          "file": "internal/daemon/daemon_test.go",
+          "signature_hash": "06dd5d7621500c569de669785ca5f1b089aafaccf8136132570646f0fb6a0e20",
+          "body_hash": "5d40d03ece5832a6bec1e3c1abe6e84c570553a77f8be861392cc972d3496219"
+        }
+      }
+    },
+    "operation.node::finish": {
+      "signatures": {
+        "internal::daemon::daemon::Daemon::finishRun": {
+          "file": "internal/daemon/daemon.go",
+          "signature_hash": "e821b68a661f8e13652d4dc241e569f1bdf01e8a9f1902c11c67b582743d82a2"
+        }
+      },
+      "verifier_symbols": {
+        "internal::daemon::daemon_retry_test::TestFinishRunRetriesTransientErrors": {
+          "file": "internal/daemon/daemon_retry_test.go",
+          "signature_hash": "574cd6858d638db19b6c5de64fd0182ff5d853473c95f5fcc0f30a32bb459abc",
+          "body_hash": "ec17f9ffa768d59e22455f1087a41f35e582142502e85952de0027967815b9c2"
+        }
+      }
+    },
+    "flow.disconnect": {
+      "verifier_symbols": {
+        "evals::substrate::invariants_test::TestInvariantSuite::V05_LeaseExpireAndReap": {
+          "file": "evals/substrate/invariants_test.go",
+          "body_hash": "71de100d03ebe7c3f17b23e13f800e9562ab6e7d25e71eff3d4908d6688dae4a"
+        },
+        "evals::substrate::invariants_test::TestInvariant_I4_DisconnectZeroStarvation": {
+          "file": "evals/substrate/invariants_test.go",
+          "signature_hash": "2404c0c3f46f23d3507bc0ababa559612b94c10af7239484d31c700ed5238343",
+          "body_hash": "9ce69930a27fc66cde0ab36ebd58426f7fb155f5c61a6afd31cf343e8a1936f0"
+        }
+      }
+    },
+    "config.settings::max_concurrency": {
+      "signatures": {
+        "internal::config::config::normalizeNodeConfig": {
+          "file": "internal/config/config.go",
+          "signature_hash": "84223c4b58027a6950e448b6ed43f365a3a91dd413c60d3507cd0c317008fbd2"
+        }
+      }
+    }
+  }
+}

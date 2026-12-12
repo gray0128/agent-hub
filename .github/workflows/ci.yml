@@ -26,6 +26,10 @@ jobs:
           cache: "pnpm"
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Check AEL boundaries and locked verifiers
+        run: |
+          npm install --global @0xff-ai/ael@0.2.0
+          make ael-check
       - name: Run Tier 0 fast evaluation & unit gate (< 10s)
         run: make eval-fast
       - name: Run Tier 1 substrate invariant gate (I-01..I-21)

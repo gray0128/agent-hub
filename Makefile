@@ -6,7 +6,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 .PHONY: build-go build-fakeagent build-cross build-web build-web-eval \
 	build-discord-bot test-discord-bot \
 	test-unit _test-go _test-contracts _test-worker _test-web \
-	eval-immutability eval-schema lint-hygiene eval-selftest \
+	eval-immutability eval-schema lint-hygiene lint-context ael-check eval-selftest \
 	eval-fast eval-substrate eval-contract eval-agent eval-live \
 	eval-ui-smoke eval-ui
 
@@ -42,7 +42,7 @@ test-discord-bot:
 	pnpm --filter @ahub/discord-bot test
 
 _test-go:
-	go test ./cmd/... ./internal/...
+	CGO_ENABLED=0 go test ./cmd/... ./internal/...
 
 _test-contracts:
 	pnpm --filter @ahub/contracts test
@@ -65,12 +65,19 @@ eval-schema:
 lint-hygiene:
 	node evals/web/lint-hygiene.mjs
 
+lint-context:
+	node --test scripts/context-policy.test.mjs
+	node scripts/context-policy.mjs
+
+ael-check:
+	ael check --no-daemon --strict --depth
+
 eval-selftest:
 	node evals/selftest.mjs
 
 # Tier 0 (< 10s): Edit-cycle fast gate (schemas + hygiene + planted-error selftest + contracts + Go/Worker/Web unit tests)
 eval-fast:
-	@$(MAKE) --no-print-directory -j8 eval-schema lint-hygiene eval-selftest _test-contracts _test-worker _test-web _test-go
+	@$(MAKE) --no-print-directory -j8 lint-context eval-schema lint-hygiene eval-selftest _test-contracts _test-worker _test-web _test-go
 
 # Tier 1 (~35-45s): Real workerd + migrated D1 + Go daemon + fakeagent invariants (I-01..I-21 + M1 + ACP)
 eval-substrate: build-go build-fakeagent
@@ -79,6 +86,7 @@ eval-substrate: build-go build-fakeagent
 
 # Tier 1 (~20-35s): Single-pass isolated Plane 2 CLI contract gate (E-01..E-15, zero LLM)
 eval-contract: build-go build-fakeagent
+	node --test scripts/list-cli.test.mjs
 	mkdir -p apps/web/dist
 	python3 evals/agent-cli/harness.py --driver cli-contract-replay --repeat 1
 

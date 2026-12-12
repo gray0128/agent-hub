@@ -50,12 +50,12 @@ test("handleClientBootstrapMd injects HUB_PUBLIC_URL and enforces client isolati
   assert.equal(text.includes("读取 `prompt`"), false);
 });
 
-test("handleSkillMd includes redacted dispatched prompt reporting rule and stays <= 2500 B", async () => {
+test("handleSkillMd includes redacted dispatched prompt reporting rule and stays <= 1800 B", async () => {
   const resp = handleSkillMd();
   assert.equal(resp.status, 200);
   assert.equal(resp.headers.get("Content-Type"), "text/markdown; charset=utf-8");
   const text = await resp.text();
-  assert.ok(Buffer.byteLength(text, "utf8") <= 2500, `SKILL.md exceeded 2500 bytes: ${Buffer.byteLength(text, "utf8")}`);
+  assert.ok(Buffer.byteLength(text, "utf8") <= 1800, `SKILL.md exceeded 1800 bytes: ${Buffer.byteLength(text, "utf8")}`);
   assert.equal(text.includes("masked prompt"), true);
   assert.match(text, /mask tokens, passwords, keys, and webhook secrets/i);
   assert.match(text, /(?:at|on) dispatch/);
@@ -64,15 +64,15 @@ test("handleSkillMd includes redacted dispatched prompt reporting rule and stays
   assert.equal(text.includes("references/coordination-and-dag.md"), true);
 });
 
-test("handleSkillReference serves coordination-and-dag.md <= 3000 B and rejects traversal/unknown/prototype keys with JSON 404", async () => {
+test("handleSkillReference serves coordination-and-dag.md <= 1800 B and rejects traversal/unknown/prototype keys with JSON 404", async () => {
   const refResp = handleSkillReference("coordination-and-dag.md");
   assert.equal(refResp.status, 200);
   assert.equal(refResp.headers.get("Content-Type"), "text/markdown; charset=utf-8");
   assert.equal(refResp.headers.get("Cache-Control"), "public, max-age=60");
   const refText = await refResp.text();
   assert.ok(
-    Buffer.byteLength(refText, "utf8") <= 3000,
-    `coordination-and-dag.md exceeded 3000 bytes: ${Buffer.byteLength(refText, "utf8")}`
+    Buffer.byteLength(refText, "utf8") <= 1800,
+    `coordination-and-dag.md exceeded 1800 bytes: ${Buffer.byteLength(refText, "utf8")}`
   );
   assert.equal(refText.includes("ahub board ask"), true);
   assert.equal(refText.includes("ahub plan"), true);
@@ -174,5 +174,22 @@ test("handleVersionJson sets Cache-Control: public, max-age=60 on both upstream 
     assert.equal(proxyBody.version, "v9.9.9");
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("bootstrap assets isolate client commands and bound the agent context", async () => {
+  const request = new Request("https://hub.custom.example/dl/bootstrap.md");
+  const node = await handleBootstrapMd(request, {}).text();
+  const client = await handleClientBootstrapMd(request, {}).text();
+  assert.ok(Buffer.byteLength(node) <= 5000, "node-bootstrap-budget");
+  assert.ok(Buffer.byteLength(client) <= 2500, "client-bootstrap-budget");
+  const scripts = [...client.matchAll(/```sh\n([\s\S]*?)```/g)].map(match => match[1]).join("\n");
+  assert.match(scripts, /auth login .*--token-stdin/);
+  assert.doesNotMatch(scripts, /\bnode\s+(?:init|serve|service)\b/);
+  assert.ok(scripts.indexOf("AHUB_CONFIG_DIR") >= 0 && scripts.indexOf("AHUB_CONFIG_DIR") < scripts.indexOf("auth status"));
+  for (const body of [node, client]) {
+    assert.match(body, /skill install/);
+    assert.match(body, /references\/coordination-and-dag\.md/);
+    assert.doesNotMatch(body, /--token(?:[ =]|$)/m);
   }
 });
