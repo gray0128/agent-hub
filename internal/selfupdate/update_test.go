@@ -23,7 +23,7 @@ func TestNormalizeVersion(t *testing.T) {
 func TestCheckAndApplyVersionComparison(t *testing.T) {
 	assetKey := runtime.GOOS + "_" + runtime.GOARCH
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/dl/version.json" {
+		if r.URL.Path != "/version.json" {
 			http.NotFound(w, r)
 			return
 		}
@@ -36,7 +36,8 @@ func TestCheckAndApplyVersionComparison(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := api.NewClient(srv.URL, "")
+	t.Setenv("AHUB_RELEASE_BASE_URL", srv.URL)
+	client := api.NewClient("https://hub.example.ts.net", "")
 
 	sameNoPrefix, err := CheckAndApply(context.Background(), client, "0.1.0", true, "")
 	if err != nil {

@@ -64,10 +64,6 @@ func Execute(args []string, version string) int {
 		return runNodes(g, subArgs)
 	case "run":
 		return runRun(g, subArgs)
-	case "plan":
-		return runPlan(g, subArgs)
-	case "retry":
-		return runRetry(g, subArgs)
 	case "wait":
 		return runWait(g, subArgs)
 	case "result":
@@ -78,8 +74,6 @@ func Execute(args []string, version string) int {
 		return runThreads(g, subArgs)
 	case "activity":
 		return runActivity(g, subArgs)
-	case "board":
-		return runBoard(g, subArgs)
 	case "cancel":
 		return runCancel(g, subArgs)
 	case "resolve":
@@ -788,12 +782,10 @@ func runRuns(g globalOpts, args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	runs, err := client.ListRunsWithOptions(ctx, api.ListRunsOptions{
-		NodeID:       nodeID,
-		Status:       status,
-		PlanID:       planID,
-		BoardTopicID: topicID,
-		Labels:       labelsFilter,
-		Limit:        limit,
+		NodeID: nodeID,
+		Status: status,
+		Labels: labelsFilter,
+		Limit:  limit,
 	})
 	if err != nil {
 		return failErr(g.JSON, err)

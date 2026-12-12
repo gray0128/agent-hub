@@ -10,93 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Enforce immutable verifier guard ([eval-only] / Eval-Break-Glass)
-        run: node scripts/check-eval-immutability.mjs
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: "10"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Check AEL boundaries and locked verifiers
+      - name: Verify cmd/ahub stays SQLite-free
         run: |
-          npm install --global @0xff-ai/ael@0.2.0
-          make ael-check
-      - name: Run Tier 0 fast evaluation & unit gate (< 10s)
-        run: make eval-fast
-      - name: Run Tier 1 substrate invariant gate (I-01..I-21)
-        run: make eval-substrate
-      - name: Run Tier 1 CLI contract gate (E-01..E-15)
-        run: make eval-contract
-      - name: Run Tier 1 browser UI smoke gate (dist-eval)
-        run: make eval-ui-smoke
-      - name: Build production web console bundle (verify zero __AHUB_EVAL__)
-        run: make build-web
-      - name: Cross-compile static ahub binaries
+          if go list -deps ./cmd/ahub | grep -qi sqlite; then
+            echo "ERROR: cmd/ahub must not import SQLite drivers"
+            exit 1
+          fi
+      - name: Run Go test suite with race detector
+        run: make test
+      - name: Cross-compile static binaries
         run: make build-cross
-      - name: Apply remote D1 migrations (when CLOUDFLARE_API_TOKEN is configured)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CLOUDFLARE_API_TOKEN != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm --filter @ahub/hub-worker exec wrangler d1 migrations apply DB --remote
-      - name: Deploy Worker & Web Console (when CLOUDFLARE_API_TOKEN is configured)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.CLOUDFLARE_API_TOKEN != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: pnpm --filter @ahub/hub-worker exec wrangler deploy
-
-  verify-discord-bot:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Detect discord-bot relevant changes
-        id: changes
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
-          elif [ "${{ github.event.before }}" != "" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
-            BASE="${{ github.event.before }}"
-            HEAD="${{ github.sha }}"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            BASE="HEAD~1"
-            HEAD="HEAD"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --name-only "$BASE" "$HEAD" | grep -Eq '^(apps/discord-bot/|packages/contracts/|pnpm-lock\.yaml$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: pnpm/action-setup@v4
-        if: steps.changes.outputs.run == 'true'
-        with:
-          version: "10"
-      - uses: actions/setup-node@v4
-        if: steps.changes.outputs.run == 'true'
-        with:
-          node-version: "22"
-          cache: "pnpm"
-      - name: Install dependencies
-        if: steps.changes.outputs.run == 'true'
-        run: pnpm install --frozen-lockfile
-      - name: Run @ahub/discord-bot tests
-        if: steps.changes.outputs.run == 'true'
-        run: pnpm --filter @ahub/discord-bot test
-      - name: Build @ahub/discord-bot bundle
-        if: steps.changes.outputs.run == 'true'
-        run: pnpm --filter @ahub/discord-bot build

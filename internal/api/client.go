@@ -211,6 +211,42 @@ func (c *Client) ListRuns(ctx context.Context, nodeID, status string, limit int)
 	})
 }
 
+func (c *Client) ListRunsWithOptions(ctx context.Context, opts ListRunsOptions) ([]RunRecord, error) {
+	q := url.Values{}
+	if opts.NodeID != "" {
+		q.Set("node_id", opts.NodeID)
+	}
+	if opts.ThreadID != "" {
+		q.Set("thread_id", opts.ThreadID)
+	}
+	if opts.Status != "" {
+		q.Set("status", opts.Status)
+	}
+	for _, label := range opts.Labels {
+		if strings.TrimSpace(label) != "" {
+			q.Add("label", label)
+		}
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	path := "/api/v1/runs"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var res struct {
+		OK   bool        `json:"ok"`
+		Runs []RunRecord `json:"runs"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &res, nil); err != nil {
+		return nil, err
+	}
+	if res.Runs == nil {
+		res.Runs = []RunRecord{}
+	}
+	return res.Runs, nil
+}
+
 func (c *Client) ListThreads(ctx context.Context, nodeID, keyword string, limit int) ([]ThreadRecord, error) {
 	q := url.Values{}
 	if nodeID != "" {

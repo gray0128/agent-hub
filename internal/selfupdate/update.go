@@ -4,17 +4,48 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/gray0128/agent-hub/internal/api"
 )
+
+const DefaultReleaseBaseURL = "https://github.com/gray0128/agent-hub/releases/latest/download"
+
+func resolveReleaseBaseURL() string {
+	if raw := strings.TrimSpace(os.Getenv("AHUB_RELEASE_BASE_URL")); raw != "" {
+		return strings.TrimRight(raw, "/")
+	}
+	return DefaultReleaseBaseURL
+}
+
+func fetchManifest(ctx context.Context, httpClient *http.Client, baseURL string) (*api.VersionManifest, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/version.json", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("fetch version.json failed with HTTP %d", resp.StatusCode)
+	}
+	var manifest api.VersionManifest
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&manifest); err != nil {
+		return nil, err
+	}
+	return &manifest, nil
+}
 
 type UpdateResult struct {
 	CurrentVersion  string `json:"current_version"`
@@ -28,7 +59,12 @@ type UpdateResult struct {
 }
 
 func CheckAndApply(ctx context.Context, client *api.Client, currentVersion string, checkOnly bool, targetBinary string) (*UpdateResult, error) {
-	manifest, err := client.GetVersionManifest(ctx)
+	httpClient := http.DefaultClient
+	if client != nil && client.HTTPClient != nil {
+		httpClient = client.HTTPClient
+	}
+	releaseBase := resolveReleaseBaseURL()
+	manifest, err := fetchManifest(ctx, httpClient, releaseBase)
 	if err != nil {
 		return nil, err
 	}
@@ -59,16 +95,16 @@ func CheckAndApply(ctx context.Context, client *api.Client, currentVersion strin
 	}
 	res.BinaryPath = targetBinary
 
-	downloadURL := asset.URL
-	if strings.HasPrefix(downloadURL, "/") {
-		downloadURL = strings.TrimRight(client.BaseURL, "/") + downloadURL
+	downloadURL := strings.TrimSpace(asset.URL)
+	if !strings.HasPrefix(downloadURL, "http://") && !strings.HasPrefix(downloadURL, "https://") {
+		downloadURL = releaseBase + "/" + path.Base(downloadURL)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.HTTPClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

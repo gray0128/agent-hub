@@ -267,37 +267,6 @@ func TestExecuteRunResultFileIgnoredAndCleanedOnNonDoneOutcomes(t *testing.T) {
 		}
 	})
 
-	t.Run("needs_approval", func(t *testing.T) {
-		t.Parallel()
-		tmpDir := t.TempDir()
-		workdir := filepath.Join(tmpDir, "repo")
-		_ = os.MkdirAll(workdir, 0o755)
-		rfCapture := filepath.Join(tmpDir, "rfpath.txt")
-		bin := filepath.Join(tmpDir, "agy-approval.sh")
-		script := "#!/usr/bin/env bash\n" +
-			`if [[ "${1:-}" == "remote-control" ]]; then exit 1; fi` + "\n" +
-			`printf '%s' "$AHUB_RESULT_FILE" > "` + rfCapture + `"` + "\n" +
-			`printf '{"ignored":true}' > "$AHUB_RESULT_FILE"` + "\n" +
-			`printf '{"status":"NEEDS_HUMAN_APPROVAL","remote_control_url":"https://ahub.bobocai.win/rc/1"}\n'` + "\n"
-		_ = os.WriteFile(bin, []byte(script), 0o755)
-
-		res := ExecuteRun(context.Background(), api.RunRecord{
-			ID: "run_app", ThreadID: "thr", RootRunID: "run_app",
-			Agent: "agy", Workdir: workdir, Prompt: "approve", TimeoutSec: 15,
-		}, &config.NodeConfig{}, config.AgentConfig{Enabled: true, Command: bin}, Callbacks{})
-
-		if res.Status != "needs_approval" {
-			t.Fatalf("expected needs_approval, got %+v", res)
-		}
-		if res.StructuredResult != nil || res.ResultError != "" {
-			t.Fatalf("expected no structured result on needs_approval, got %+v", res)
-		}
-		rfBytes, _ := os.ReadFile(rfCapture)
-		if _, err := os.Stat(filepath.Dir(string(rfBytes))); !os.IsNotExist(err) {
-			t.Fatalf("expected temp dir cleaned on needs_approval")
-		}
-	})
-
 	t.Run("hub_abort_cancelled", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()

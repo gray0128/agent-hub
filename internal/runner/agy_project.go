@@ -5,10 +5,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
+	"github.com/gray0128/agent-hub/internal/api"
 	"github.com/gray0128/agent-hub/internal/config"
 )
+
+var agyLabelTierRe = regexp.MustCompile(`(?i)\s*\((low|medium|high|xhigh|max)\)\s*$`)
 
 const defaultCLIProjectID = "default-cli-project"
 
@@ -263,4 +267,90 @@ func hasAgyProjectFlag(args []string) bool {
 		}
 	}
 	return false
+}
+
+// ParseAgyModelsOutput parses `agy models` stdout into grouped capability entries.
+func ParseAgyModelsOutput(raw string) []api.ModelCapability {
+	lines := strings.Split(raw, "\n")
+	order := []string{}
+	grouped := make(map[string]*api.ModelCapability)
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "fetching ") {
+			continue
+		}
+
+		var rawID, rawLabel string
+		if strings.Contains(trimmed, "\t") {
+			parts := strings.SplitN(trimmed, "\t", 2)
+			rawID = strings.TrimSpace(parts[0])
+			if len(parts) > 1 {
+				rawLabel = strings.TrimSpace(parts[1])
+			}
+		} else {
+			fields := strings.Fields(trimmed)
+			if len(fields) == 0 {
+				continue
+			}
+			rawID = fields[0]
+			if len(fields) > 1 {
+				rawLabel = strings.Join(fields[1:], " ")
+			}
+		}
+		if rawID == "" || strings.ContainsAny(rawID, " \t") {
+			continue
+		}
+
+		stem, effort, hasSuffix := SplitAgyEffortSuffix(rawID)
+		if !hasSuffix {
+			if _, exists := grouped[rawID]; !exists {
+				label := strings.TrimSpace(rawLabel)
+				if label == "" {
+					label = rawID
+				}
+				order = append(order, rawID)
+				grouped[rawID] = &api.ModelCapability{
+					ID:      rawID,
+					Label:   label,
+					Efforts: []string{},
+				}
+			}
+			continue
+		}
+
+		entry, exists := grouped[stem]
+		if !exists {
+			label := cleanAgyGroupLabel(rawLabel, stem)
+			order = append(order, stem)
+			entry = &api.ModelCapability{
+				ID:      stem,
+				Label:   label,
+				Efforts: []string{},
+			}
+			grouped[stem] = entry
+		}
+		if !sliceContains(entry.Efforts, effort) {
+			entry.Efforts = append(entry.Efforts, effort)
+		}
+	}
+
+	out := make([]api.ModelCapability, 0, len(order))
+	for _, id := range order {
+		entry := grouped[id]
+		if len(entry.Efforts) > 0 {
+			sortCapabilityEfforts(entry.Efforts)
+			entry.DefaultEffort = pickPreferredEffort(entry.Efforts, "high", "medium")
+		}
+		out = append(out, *entry)
+	}
+	return SanitizeModelCapabilities(out)
+}
+
+func cleanAgyGroupLabel(rawLabel, fallbackStem string) string {
+	cleaned := strings.TrimSpace(agyLabelTierRe.ReplaceAllString(rawLabel, ""))
+	if cleaned == "" {
+		return fallbackStem
+	}
+	return cleaned
 }

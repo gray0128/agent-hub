@@ -1,0 +1,32 @@
+[Unit]
+Description=agent-hub Single-Binary Control Plane (SQLite WAL + WS Broker)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ahub-hub
+Group=ahub-hub
+WorkingDirectory=/var/lib/ahub-hub
+EnvironmentFile=/etc/ahub-hub/hub.env
+ExecStart=/usr/local/bin/ahub-hub serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# 旁路由安全底线：极端内存压力下优先让位给 mihomo / radvd / tailscaled
+OOMScoreAdjust=400
+MemoryHigh=128M
+MemoryMax=256M
+CPUQuota=30%
+Nice=10
+
+# 最小权限文件系统隔离
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ahub-hub
+
+[Install]
+WantedBy=multi-user.target

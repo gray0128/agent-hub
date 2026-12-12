@@ -13,34 +13,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Enforce immutable verifier guard ([eval-only] / Eval-Break-Glass)
-        run: node scripts/check-eval-immutability.mjs
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: "10"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Check AEL boundaries and locked verifiers
-        run: |
-          npm install --global @0xff-ai/ael@0.2.0
-          make ael-check
-      - name: Run Tier 0 fast evaluation & unit gate (< 10s)
-        run: make eval-fast
-      - name: Run Tier 1 substrate invariant gate (I-01..I-21)
-        run: make eval-substrate
-      - name: Run Tier 1 CLI contract gate (E-01..E-15)
-        run: make eval-contract
-      - name: Build production web console bundle (verify zero __AHUB_EVAL__)
-        run: make build-web
+      - name: Run Go test suite with race detector
+        run: make test
       - name: Cross-compile static binaries
         run: make build-cross VERSION="${GITHUB_REF_NAME}"
       - name: Generate SHA-256 manifest (version.json)
@@ -79,11 +56,6 @@ jobs:
             }
           }
           EOF
-      - name: Prepare Agent bootstrap guides (bootstrap.md & client-bootstrap.md)
-        shell: bash
-        run: |
-          sed "s|__HUB_URL__|https://ahub.bobocai.win|g" apps/hub-worker/src/bootstrap.md > bin/dist/bootstrap.md
-          sed "s|__HUB_URL__|https://ahub.bobocai.win|g" apps/hub-worker/src/client-bootstrap.md > bin/dist/client-bootstrap.md
       - uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -92,6 +64,6 @@ jobs:
             bin/dist/ahub-linux-amd64
             bin/dist/ahub-linux-arm64
             bin/dist/ahub-windows-amd64.exe
+            bin/dist/ahub-hub-linux-amd64
+            bin/dist/ahub-hub-linux-arm64
             bin/dist/version.json
-            bin/dist/bootstrap.md
-            bin/dist/client-bootstrap.md

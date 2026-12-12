@@ -84,18 +84,8 @@ func NewCLIDriver(agentName string) *CLIDriver {
 
 func cliAdapterFor(agentName string) cliAdapter {
 	switch strings.TrimSpace(agentName) {
-	case "agy":
-		return agyCLIAdapter{}
-	case "codex":
-		return codexCLIAdapter{}
-	case "claude":
-		return claudeCLIAdapter{}
-	case "codebuddy":
-		return codebuddyCLIAdapter{}
 	case "pi":
 		return piCLIAdapter{}
-	case "omp":
-		return ompCLIAdapter{}
 	default:
 		if config.IsValidAgentName(strings.TrimSpace(agentName)) {
 			return genericCLIAdapter{name: strings.TrimSpace(agentName)}
@@ -389,47 +379,8 @@ func (d *CLIDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 				rawStdoutLines = append(rawStdoutLines, trimmed)
 				rawStdoutBytes += len(trimmed) + 1
 			}
-			events, stateUpdate, needApprovalProbe := parser.ParseLine(trimmed, &state)
+			events, stateUpdate, _ := parser.ParseLine(trimmed, &state)
 			mu.Unlock()
-
-			if needApprovalProbe && d.adapter.SupportsRemoteControlProbe() {
-				probedURL, probedReason := probeRemoteControlURL(ctx, spec.AgentConfig)
-				mu.Lock()
-				if state.RemoteControlURL == "" {
-					state.RemoteControlURL = probedURL
-					state.RemoteControlUnavailableReason = probedReason
-				}
-				curURL := state.RemoteControlURL
-				curReason := state.RemoteControlUnavailableReason
-				curModel := state.ResolvedModel
-				curEffort := state.ResolvedEffort
-				mu.Unlock()
-
-				payload := map[string]interface{}{
-					"remote_control_url":       curURL,
-					"remote_control_available": curURL != "",
-				}
-				if curURL == "" && curReason != "" {
-					payload["reason"] = curReason
-					events = append(events, cliEvent{
-						Kind: "system",
-						Payload: map[string]interface{}{
-							"stage":  "remote_control_unavailable",
-							"reason": curReason,
-						},
-					})
-				}
-				events = append(events, cliEvent{
-					Kind:    "approval_needed",
-					Payload: payload,
-				})
-				stateUpdate = &cliStateUpdate{
-					Status:           "needs_approval",
-					RemoteControlURL: curURL,
-					ResolvedModel:    curModel,
-					ResolvedEffort:   curEffort,
-				}
-			}
 
 			for _, ev := range events {
 				emitEvent(ev.Kind, ev.Payload)
@@ -549,27 +500,16 @@ func (d *CLIDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 	}
 
 	if state.NeedsApproval {
-		if state.RemoteControlURL == "" && d.adapter.SupportsRemoteControlProbe() {
-			state.RemoteControlURL, state.RemoteControlUnavailableReason = probeRemoteControlURL(ctx, spec.AgentConfig)
-		}
-		summary := buildSummary(state.FinalOutput.String(), "Waiting for human approval via remote-control")
-		if state.RemoteControlURL == "" && state.RemoteControlUnavailableReason != "" {
-			if strings.TrimSpace(state.FinalOutput.String()) == "" {
-				summary = fmt.Sprintf("Waiting for human approval (remote-control unavailable: %s)", state.RemoteControlUnavailableReason)
-			} else {
-				summary = truncateStr(fmt.Sprintf("%s (remote-control unavailable: %s)", summary, state.RemoteControlUnavailableReason), 280)
-			}
-		}
+		summary := buildSummary(state.FinalOutput.String(), "Waiting for human approval")
 		return Result{
-			Status:           "needs_approval",
-			NativeSessionID:  state.NativeSessionID,
-			ResolvedModel:    state.ResolvedModel,
-			ResolvedEffort:   state.ResolvedEffort,
-			RemoteControlURL: state.RemoteControlURL,
-			Summary:          summary,
-			OutputMD:         outputMD,
-			OutputBytes:      len(outputMD),
-			DurationMs:       durationMs,
+			Status:          "needs_approval",
+			NativeSessionID: state.NativeSessionID,
+			ResolvedModel:   state.ResolvedModel,
+			ResolvedEffort:  state.ResolvedEffort,
+			Summary:         summary,
+			OutputMD:        outputMD,
+			OutputBytes:     len(outputMD),
+			DurationMs:      durationMs,
 		}
 	}
 
@@ -685,4 +625,13 @@ func RunCommandOutputBounded(ctx context.Context, timeout time.Duration, env []s
 		return stdout.Bytes(), waitErr
 	}
 	return stdout.Bytes(), nil
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

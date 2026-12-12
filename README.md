@@ -1,17 +1,45 @@
 # agent-hub
 
-通过 Web 或 `ahub` 把编码任务发给工作机。工作机只需出站连接，断线时未领取的任务留在云端。失联前已领取的任务可能已经改过文件，租约过期后请先检查工作区再重试。
+纯 Go 跨机 Coding Agent 调度与执行底座，由两个零运行时依赖的静态二进制构成：
 
-## 接入
+- `ahub-hub`：单机控制面（SQLite WAL + 内存 WebSocket Broker + 30s 租约回收 + 内嵌极简单页 UI），推荐绑定本机回环并经 Tailscale Serve 在私网内暴露 HTTPS/WSS。
+- `ahub`：节点守护进程（`ahub node serve`，支持 ACP / `agy-desktop` / `pi` / 通用 CLI）与命令行客户端。
 
-默认控制面为 [ahub.bobocai.win](https://ahub.bobocai.win)。自建实例请替换域名并设置 `AHUB_URL`。
+## 快速构建与测试
 
-- 执行任务的机器使用[节点安装指南](https://ahub.bobocai.win/dl/bootstrap.md)（[模板](apps/hub-worker/src/bootstrap.md)）。
-- 只派单的 Bot 使用[调用端安装指南](https://ahub.bobocai.win/dl/client-bootstrap.md)（[模板](apps/hub-worker/src/client-bootstrap.md)），每个 Bot 使用独立凭据。Webhook 回调指令从控制台复制。
-- 调度入口见 [ahub 技能](skills/ahub/SKILL.md)，协作、定时与结构化结果见[扩展参考](skills/ahub/references/coordination-and-dag.md)。
+```bash
+make test         # go test -race ./...
+make build        # 构建 bin/ahub
+make build-hub    # 构建 bin/ahub-hub
+make build-cross  # 交叉编译 5 平台 ahub 与 Linux ahub-hub
+```
 
-## 开发与运维
+## 部署控制面 (`ahub-hub`)
 
-使用 Go 1.24、Node.js 22、pnpm 10 和 `npm i -g @0xff-ai/ael@0.2.0`。运行 `pnpm install --frozen-lockfile`，再运行 `make eval-fast ael-check`。其他入口见 [Makefile](Makefile)、[仓库指引](AGENTS.md) 和 [AEL 契约](.ael/system.k)。
+参见 `deploy/nuc/` 中的 systemd 单元与环境变量示例：
 
-部署前核对[生产边界](docs/operations.md)和[扩展域冻结决策](docs/retention.md)。Discord Bot 独立部署，可选安装 [my-note 桌面插件](apps/discord-bot/mynote-plugin/README.md)。
+```bash
+# 1. 启动服务（仅监听 127.0.0.1:8787）
+ahub-hub serve --listen 127.0.0.1:8787 --db /var/lib/ahub-hub/hub.db
+
+# 2. 签发受管 API Key（仅存 SHA-256 摘要）
+ahub-hub key create --db /var/lib/ahub-hub/hub.db --name admin --scope admin --allow-unsandboxed
+ahub-hub key create --db /var/lib/ahub-hub/hub.db --name node-workstation --scope node --node workstation
+
+# 3. 经 Tailscale 私网暴露 HTTPS/WSS（零公网暴露）
+tailscale serve --bg http://127.0.0.1:8787
+```
+
+## 常用 CLI
+
+```bash
+ahub auth login --url https://hub.example.ts.net --token-stdin
+ahub nodes
+ahub run --node workstation --dir ~/workspace/demo --agent agy-desktop --prompt "检查构建状态"
+ahub runs --limit 20
+ahub wait <run_id>
+ahub result <run_id>
+ahub cancel <run_id>
+ahub activity
+ahub update
+```

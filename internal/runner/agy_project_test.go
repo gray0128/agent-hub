@@ -5,12 +5,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-
-	"github.com/gray0128/agent-hub/internal/api"
-	"github.com/gray0128/agent-hub/internal/config"
 )
 
 func writeSyntheticProjectFile(t *testing.T, projectsDir, filename string, payload map[string]interface{}) {
@@ -294,53 +290,10 @@ func TestBuildCommandSpecAgyProjectInjection(t *testing.T) {
 		},
 	})
 
-	_, args, _, err := BuildCommandSpec(api.RunRecord{
-		Agent:   "agy",
-		Workdir: matchedDir,
-		Sandbox: true,
-		Prompt:  "inspect",
-	}, config.AgentConfig{Command: "agy"})
-	if err != nil {
-		t.Fatalf("BuildCommandSpec matched error: %v", err)
+	if got := ResolveAgyProjectID(matchedDir); got != projID {
+		t.Fatalf("ResolveAgyProjectID(matched) = %q, want %q", got, projID)
 	}
-	idx := slices.Index(args, "--project")
-	if idx == -1 || idx+1 >= len(args) || args[idx+1] != projID {
-		t.Fatalf("expected --project %s in args, got %v", projID, args)
-	}
-
-	_, unmatchedArgs, _, err := BuildCommandSpec(api.RunRecord{
-		Agent:   "agy",
-		Workdir: unmatchedDir,
-		Prompt:  "inspect",
-	}, config.AgentConfig{Command: "agy"})
-	if err != nil {
-		t.Fatalf("BuildCommandSpec unmatched error: %v", err)
-	}
-	if slices.Contains(unmatchedArgs, "--project") {
-		t.Fatalf("did not expect --project for unmatched workdir, got %v", unmatchedArgs)
-	}
-
-	for _, override := range [][]string{
-		{"--project", "custom-proj"},
-		{"--project=custom-proj"},
-		{"--new-project"},
-	} {
-		_, overrideArgs, _, err := BuildCommandSpec(api.RunRecord{
-			Agent:   "agy",
-			Workdir: matchedDir,
-			Prompt:  "inspect",
-		}, config.AgentConfig{Command: "agy", Args: override})
-		if err != nil {
-			t.Fatalf("BuildCommandSpec override %v error: %v", override, err)
-		}
-		count := 0
-		for _, a := range overrideArgs {
-			if a == "--project" || strings.HasPrefix(a, "--project=") || a == "--new-project" || strings.HasPrefix(a, "--new-project=") {
-				count++
-			}
-		}
-		if count != 1 {
-			t.Fatalf("expected exactly 1 project flag when agentCfg.Args=%v, got %v", override, overrideArgs)
-		}
+	if got := ResolveAgyProjectID(unmatchedDir); got != "" {
+		t.Fatalf("ResolveAgyProjectID(unmatched) = %q, want empty", got)
 	}
 }
