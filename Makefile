@@ -1,10 +1,13 @@
-.PHONY: test build build-hub build-cross clean
+.PHONY: test ael-check build build-hub build-cross clean
 
 VERSION ?= dev
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 test:
 	go test -race ./...
+
+ael-check:
+	ael --no-daemon check --strict --depth
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ahub ./cmd/ahub

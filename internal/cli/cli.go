@@ -37,10 +37,10 @@ type globalOpts struct {
 func Execute(args []string, version string) int {
 	g, rest := extractGlobalFlags(args)
 	if len(rest) == 0 {
-		printRootUsage()
 		if g.JSON {
 			return failUsage(true, "subcommand is required")
 		}
+		printRootUsage()
 		return api.ExitBadUsageOrInput
 	}
 
@@ -49,7 +49,11 @@ func Execute(args []string, version string) int {
 
 	switch sub {
 	case "-h", "--help", "help":
-		printRootUsage()
+		if g.JSON {
+			writeJSON(map[string]interface{}{"ok": true, "usage": rootUsageText})
+		} else {
+			printRootUsage()
+		}
 		return api.ExitOK
 	case "version", "--version":
 		if g.JSON {
@@ -924,7 +928,11 @@ func runSkill(g globalOpts, args []string) int {
 	}
 	switch args[0] {
 	case "print":
-		fmt.Print(skills.AhubSkillMD)
+		if g.JSON {
+			writeJSON(map[string]interface{}{"ok": true, "skill": skills.AhubSkillMD})
+		} else {
+			fmt.Print(skills.AhubSkillMD)
+		}
 		return api.ExitOK
 	case "install":
 		fs := flag.NewFlagSet("skill install", flag.ContinueOnError)
@@ -947,8 +955,7 @@ func runSkill(g globalOpts, args []string) int {
 		if err != nil {
 			return failErr(g.JSON, err)
 		}
-		refsDir := filepath.Join(dir, "references")
-		if err := os.MkdirAll(refsDir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return failErr(g.JSON, err)
 		}
 		dest := filepath.Join(dir, "SKILL.md")
@@ -956,12 +963,18 @@ func runSkill(g globalOpts, args []string) int {
 			return failErr(g.JSON, err)
 		}
 		refPaths := make([]string, 0, len(refs))
-		for _, ref := range refs {
-			refDest := filepath.Join(refsDir, ref.Name)
-			if err := os.WriteFile(refDest, []byte(ref.Content), 0o644); err != nil {
+		if len(refs) > 0 {
+			refsDir := filepath.Join(dir, "references")
+			if err := os.MkdirAll(refsDir, 0o755); err != nil {
 				return failErr(g.JSON, err)
 			}
-			refPaths = append(refPaths, refDest)
+			for _, ref := range refs {
+				refDest := filepath.Join(refsDir, ref.Name)
+				if err := os.WriteFile(refDest, []byte(ref.Content), 0o644); err != nil {
+					return failErr(g.JSON, err)
+				}
+				refPaths = append(refPaths, refDest)
+			}
 		}
 		if g.JSON {
 			writeJSON(map[string]interface{}{"ok": true, "path": dest, "references": refPaths})
@@ -1621,34 +1634,33 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func printRootUsage() {
-	fmt.Fprintln(os.Stderr, `ahub - agent-hub CLI and node daemon
+const rootUsageText = `ahub - agent-hub CLI and node daemon
 
 Usage:
   ahub [--url <url>] [--token <token>] [--json] <command> [args]
 
 Commands:
-  auth login      Validate and save client credentials (0600, supports --token-stdin)
-  auth status     Inspect redacted client credentials and optional --verify connectivity
-  nodes           List registered nodes and workspaces
-  run             Create and dispatch a run (supports --after, --in, --topic, --as, --label, --result-schema, '-' stdin)
-  plan            Submit a cross-machine DAG plan from JSON file or '-' stdin
-  retry           Retry a failed or cancelled run and rebind waiting dependents
-  wait            Wait for a run over WebSocket until terminal or needs_approval
-  result          Fetch run summary, --data structured result, or --full output
-  runs            List recent runs (supports --status, --plan, --topic, --label)
-  threads         List threads
-  activity        Inspect read-only native agent activity across nodes (admin only)
-  board           Post, read, ask, or wait on cross-machine coordination board
-  cancel          Cancel a run (or entire tree with --cascade)
-  resolve         Mark a needs_approval run resolved and release locks
-  native-emit     Emit an official hook or CLI native Agent event for node default Bot notify
-  skill           Print or install embedded SKILL.md
-  update          Check or apply atomic self-update (auto-reloads daemon unless --no-restart)
-  node init       Idempotently create or update node.json (supports --token-stdin)
-  node status     Inspect redacted node config, daemon PID, and service/app status
-  node serve      Run node daemon over outbound WebSocket
-  node shim       Supervise target ahub binary for wrapper app (macOS/Windows)
-  node service    Install/uninstall/status for LaunchAgent, systemd --user, or Windows Task Scheduler
-  node agy-desktop Opt-in Antigravity Desktop Sidecar bridge (install/status/uninstall/sidecar/acp)`)
+  auth login       Validate and save client credentials (0600, supports --token-stdin)
+  auth status      Inspect redacted client credentials and optional --verify connectivity
+  nodes            List registered nodes and workspaces
+  run              Create and dispatch a run (supports --thread, --label, --idempotency-key, '-' stdin)
+  wait             Wait for a run over WebSocket until terminal or needs_approval
+  result           Fetch run summary, --data structured result, or --full output
+  runs             List recent runs (supports --node, --status, --label, --limit)
+  threads          List threads (supports --node, -q, --limit)
+  activity         Inspect read-only native agent activity across nodes (admin only)
+  cancel           Cancel a queued or active run
+  resolve          Mark a needs_approval run resolved and release locks (supports --summary '-')
+  native-emit      Emit an official hook or CLI native Agent event
+  skill            Print or install embedded SKILL.md
+  update           Check or apply atomic self-update (auto-reloads daemon unless --no-restart)
+  node init        Idempotently create or update node.json (supports --token-stdin)
+  node status      Inspect redacted node config, daemon PID, and service/app status
+  node serve       Run node daemon over outbound WebSocket
+  node shim        Supervise target ahub binary for wrapper app (macOS/Windows)
+  node service     Install/uninstall/status for LaunchAgent, systemd --user, or Windows Task Scheduler
+  node agy-desktop Opt-in Antigravity Desktop Sidecar bridge (install/status/uninstall/sidecar/acp)`
+
+func printRootUsage() {
+	fmt.Fprintln(os.Stderr, rootUsageText)
 }

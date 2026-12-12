@@ -16,7 +16,7 @@ make build-cross  # 交叉编译 5 平台 ahub 与 Linux ahub-hub
 
 ## 部署控制面 (`ahub-hub`)
 
-参见 `deploy/nuc/` 中的 systemd 单元与环境变量示例：
+参见 [deploy/nuc/](deploy/nuc/) 中的 systemd 单元（含旁路由资源让位与 `VACUUM INTO` 热备份）与环境变量示例：
 
 ```bash
 # 1. 启动服务（仅监听 127.0.0.1:8787）
@@ -33,9 +33,9 @@ tailscale serve --bg http://127.0.0.1:8787
 ## 常用 CLI
 
 ```bash
-ahub auth login --url https://hub.example.ts.net --token-stdin
-ahub nodes
-ahub run --node workstation --dir ~/workspace/demo --agent agy-desktop --prompt "检查构建状态"
+ahub auth login --url https://hub.example.com --token-stdin
+ahub nodes --online
+printf '%s\n' "检查构建状态" | ahub run --node workstation --dir ~/workspace/demo --agent agy-desktop -
 ahub runs --limit 20
 ahub wait <run_id>
 ahub result <run_id>

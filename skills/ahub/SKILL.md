@@ -1,15 +1,18 @@
 ---
 name: ahub
-description: Dispatch and continue coding tasks across machines, handle approvals and callbacks, or coordinate handoffs via ahub.
+description: Dispatch and continue coding tasks across machines, handle approvals, or inspect run outcomes via ahub CLI.
 ---
 
-Use ahub only. Never include secrets in prompts. If the target is unclear, run `ahub nodes --online --json`. At `AHUB_DEPTH >= 1` work locally unless further delegation is authorized.
+Use `ahub` only and never put secrets in prompts. Discover online targets with `ahub nodes --online --json`. At `AHUB_DEPTH >= 1`, execute locally unless deeper delegation is explicitly authorized.
 
-Pass prompts on stdin. Use `ahub run -n <node> -d <project> -a <agent> --wait 45s --json -` or `ahub run --thread <id> --wait 45s --json -`. Add `--notify grok` only with a callback. Show the masked prompt and IDs on dispatch. Mask tokens, passwords, keys, and webhook secrets and never call `ahub result` post-run for raw `prompt`.
+Pass prompts via stdin (`-`):
+- New run: `ahub run -n <node> -d <project> -a <agent> --wait 45s --json -`
+- Continue thread: `ahub run --thread <id> --wait 45s --json -`
+- Optional metadata: `--label k=v` (repeatable, `ahub.*` reserved), `--idempotency-key <key>`.
 
-- Armed webhook or queued without waiting: stop. On exit 24 use `ahub wait <id> --timeout 15m --json`, never poll.
-- Exit 20: share the approval link if available. Only after human approval use `ahub resolve <id> --json`. Never disable sandboxing.
-- Exit 64: check candidates and arguments. Exit 75: check for an existing run before retrying. Exit 78: stop on permission, depth or cycle errors.
-- Report summary, IDs and failures. Use `ahub result <id> --json` before requesting full output. Discover IDs with `ahub runs` or `ahub threads`. Confirm scope before `ahub cancel` with `--cascade`.
+Handle exit codes deterministically:
+- `24` (wait timeout): call `ahub wait <id> --timeout 15m --json` (WebSocket stream; never poll in a loop).
+- `20` (`needs_approval`): surface `remote_control_url` if present; run `ahub resolve <id> --json` only after human confirmation; never add `--no-sandbox`.
+- `64` / `75` / `78`: fix invalid flags (`64`), check existing runs via `ahub runs --json` before retrying (`75`), or stop on policy denial (`78`).
 
-For board, plans, retry, scheduling, labels or structured results read [the reference](references/coordination-and-dag.md). Native activity is admin-only. Use `ahub activity` to inspect and `ahub native-emit` for hooks, never on every tool call.
+Fetch summaries with `ahub result <id> --json` (or `--full` when needed). Admin-only native hook activity uses `ahub activity --json`; emit hook notifications via `ahub native-emit` only at turn boundaries.

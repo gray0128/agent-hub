@@ -975,12 +975,8 @@ func TestSkillInstallWritesCoreAndReferenceFiles(t *testing.T) {
 		t.Fatalf("invalid skill install JSON: %v (out=%s)", err, out)
 	}
 	wantSkillPath := filepath.Join(targetDir, "SKILL.md")
-	wantRefPath := filepath.Join(targetDir, "references", "coordination-and-dag.md")
 	if !resp.OK || resp.Path != wantSkillPath {
 		t.Fatalf("unexpected skill install response: %+v", resp)
-	}
-	if len(resp.References) != 1 || resp.References[0] != wantRefPath {
-		t.Fatalf("unexpected references list: %+v (want [%s])", resp.References, wantRefPath)
 	}
 
 	gotSkill, err := os.ReadFile(wantSkillPath)
@@ -995,14 +991,20 @@ func TestSkillInstallWritesCoreAndReferenceFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("skills.ReferenceFiles: %v", err)
 	}
-	if len(refs) != 1 || refs[0].Name != "coordination-and-dag.md" {
-		t.Fatalf("unexpected embedded references: %+v", refs)
+	if len(resp.References) != len(refs) {
+		t.Fatalf("unexpected references count: got %v, want %d", resp.References, len(refs))
 	}
-	gotRef, err := os.ReadFile(wantRefPath)
-	if err != nil {
-		t.Fatalf("read installed coordination-and-dag.md: %v", err)
-	}
-	if string(gotRef) != refs[0].Content {
-		t.Fatalf("installed coordination-and-dag.md mismatch")
+	for i, ref := range refs {
+		wantRefPath := filepath.Join(targetDir, "references", ref.Name)
+		if resp.References[i] != wantRefPath {
+			t.Fatalf("reference[%d] path = %q, want %q", i, resp.References[i], wantRefPath)
+		}
+		gotRef, err := os.ReadFile(wantRefPath)
+		if err != nil {
+			t.Fatalf("read installed %s: %v", ref.Name, err)
+		}
+		if string(gotRef) != ref.Content {
+			t.Fatalf("installed %s mismatch", ref.Name)
+		}
 	}
 }

@@ -10,9 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check AEL boundaries and locked verifiers
+        run: |
+          npm install --global @0xff-ai/ael@0.2.0
+          make ael-check
       - name: Verify cmd/ahub stays SQLite-free
         run: |
           if go list -deps ./cmd/ahub | grep -qi sqlite; then
