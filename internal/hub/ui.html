@@ -205,6 +205,11 @@
 
   async function selectRun(id) {
     state.selectedRunId = id;
+    const url = new URL(location.href);
+    if (url.searchParams.get("run") !== id) {
+      url.searchParams.set("run", id);
+      history.replaceState(null, "", url.pathname + url.search);
+    }
     renderRuns();
     try {
       const data = await api("GET", `/api/v1/runs/${encodeURIComponent(id)}?view=full`);
@@ -313,6 +318,10 @@
       state.runs = rRes.runs || [];
       renderNodes();
       renderRuns();
+      const initialRun = new URLSearchParams(location.search).get("run");
+      if (initialRun) {
+        void selectRun(initialRun);
+      }
       connectWS();
     } catch (e) {
       sessionStorage.removeItem("ahub_token");
