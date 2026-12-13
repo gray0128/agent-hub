@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/gray0128/agent-hub/internal/api"
 )
@@ -175,6 +177,11 @@ func OpenStore(dbPath string, leaseTTL time.Duration) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	if _, err := db.Exec(`PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`); err != nil {
 		_ = db.Close()
+		// database/sql connects lazily. The first PRAGMA can fail during open.
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_CANTOPEN {
+			return nil, fmt.Errorf("cannot open SQLite database (SQLITE_CANTOPEN, %d): check --db, file and parent directory permissions for WAL/SHM; run as the Hub service user", sqliteErr.Code())
+		}
 		return nil, fmt.Errorf("configure pragmas: %w", err)
 	}
 	if _, err := db.Exec(schemaSQL); err != nil {
@@ -213,47 +220,63 @@ func (s *Store) SetClock(fn func() time.Time) {
 
 // --- API Keys & Auth ---
 
-func (s *Store) CreateAPIKey(ctx context.Context, name, scope, boundNodeID string, allowUnsandboxed bool) (APIKeyRecord, string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return APIKeyRecord{}, "", &Error{Status: 400, Code: "BAD_REQUEST", Message: "key name is required"}
-	}
-	if scope != "admin" && scope != "client" && scope != "node" {
-		return APIKeyRecord{}, "", &Error{Status: 400, Code: "BAD_REQUEST", Message: "scope must be admin, client, or node"}
-	}
-	if scope == "node" && strings.TrimSpace(boundNodeID) == "" {
-		return APIKeyRecord{}, "", &Error{Status: 400, Code: "BAD_REQUEST", Message: "node-scoped key requires --node"}
-	}
-	token, err := GenerateToken(scope)
+// CreateAPIKeyInDB validates CLI input before opening or initializing a database.
+func CreateAPIKeyInDB(ctx context.Context, dbPath, name, scope, boundNodeID string, allowUnsandboxed bool) (APIKeyRecord, string, error) {
+	key, err := parseKey(name, scope, boundNodeID, allowUnsandboxed)
 	if err != nil {
 		return APIKeyRecord{}, "", err
 	}
-	id := NewID("key_")
-	ts := formatUTC(s.now())
-	var boundPtr *string
-	if strings.TrimSpace(boundNodeID) != "" {
-		v := strings.TrimSpace(boundNodeID)
-		boundPtr = &v
+	store, err := OpenStore(dbPath, 0)
+	if err != nil {
+		return APIKeyRecord{}, "", err
 	}
-	allowInt := 0
-	if allowUnsandboxed {
-		allowInt = 1
+	defer store.Close()
+	return store.issueKey(ctx, key)
+}
+
+func (s *Store) CreateAPIKey(ctx context.Context, name, scope, boundNodeID string, allowUnsandboxed bool) (APIKeyRecord, string, error) {
+	key, err := parseKey(name, scope, boundNodeID, allowUnsandboxed)
+	if err != nil {
+		return APIKeyRecord{}, "", err
 	}
+	return s.issueKey(ctx, key)
+}
+
+func parseKey(name, scope, boundNodeID string, allowUnsandboxed bool) (APIKeyRecord, error) {
+	boundNodeID = strings.TrimSpace(boundNodeID)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return APIKeyRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "key name is required"}
+	}
+	if scope != "admin" && scope != "client" && scope != "node" {
+		return APIKeyRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: fmt.Sprintf("invalid --scope %q: expected admin, client, or node", scope)}
+	}
+	if scope == "node" && boundNodeID == "" {
+		return APIKeyRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "node-scoped key requires --node"}
+	}
+
+	key := APIKeyRecord{Name: name, Scope: scope, AllowUnsandboxed: allowUnsandboxed}
+	if boundNodeID != "" {
+		key.BoundNodeID = &boundNodeID
+	}
+	return key, nil
+}
+
+func (s *Store) issueKey(ctx context.Context, key APIKeyRecord) (APIKeyRecord, string, error) {
+	token, err := GenerateToken(key.Scope)
+	if err != nil {
+		return APIKeyRecord{}, "", err
+	}
+	key.ID = NewID("key_")
+	key.CreatedAt = formatUTC(s.now())
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO api_keys (id, name, token_hash, scope, bound_node_id, allow_unsandboxed, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, id, name, HashToken(token), scope, boundPtr, allowInt, ts)
+	`, key.ID, key.Name, HashToken(token), key.Scope, key.BoundNodeID, key.AllowUnsandboxed, key.CreatedAt)
 	if err != nil {
 		return APIKeyRecord{}, "", err
 	}
-	return APIKeyRecord{
-		ID:               id,
-		Name:             name,
-		Scope:            scope,
-		BoundNodeID:      boundPtr,
-		AllowUnsandboxed: allowUnsandboxed,
-		CreatedAt:        ts,
-	}, token, nil
+	return key, token, nil
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]APIKeyRecord, error) {
@@ -637,6 +660,73 @@ type CreateRunInput struct {
 	Labels         map[string]string
 }
 
+// Resolve against the target node's catalog, never the Hub's filesystem.
+func resolveWorkspace(node api.NodeRecord, dir string) (api.WorkspaceEntry, error) {
+	windows := node.OS == "windows"
+	normalize := func(v string) string {
+		if windows {
+			v = strings.ReplaceAll(v, `\`, "/")
+		}
+		return v
+	}
+	dir = normalize(dir)
+	absolute := path.IsAbs(dir)
+	if windows {
+		absolute = (len(dir) >= 3 && dir[1:3] == ":/") || strings.HasPrefix(dir, "//")
+	}
+	if absolute {
+		clean := path.Clean(dir)
+		if windows {
+			if strings.HasPrefix(dir, "//") {
+				clean = "/" + clean
+			} else {
+				clean = dir[:2] + path.Clean(dir[2:])
+			}
+		}
+		for _, w := range node.Workspaces {
+			if normalize(w.Path) == clean {
+				return w, nil
+			}
+		}
+		if windows {
+			clean = strings.ReplaceAll(clean, "/", `\`)
+		}
+		return api.WorkspaceEntry{Key: path.Base(dir), Path: clean}, nil
+	}
+	var exact, suffix []api.WorkspaceEntry
+	for _, w := range node.Workspaces {
+		key := normalize(w.Key)
+		if key == dir {
+			exact = append(exact, w)
+		} else if strings.HasSuffix(key, "/"+dir) || strings.HasSuffix(normalize(w.Path), "/"+dir) {
+			suffix = append(suffix, w)
+		}
+	}
+	matches := exact
+	if len(matches) == 0 {
+		matches = suffix
+	}
+	switch len(matches) {
+	case 0:
+		return api.WorkspaceEntry{}, &Error{
+			Status: 400, Code: "WORKDIR_NOT_FOUND",
+			Message: fmt.Sprintf("No workspace matched %q on node %q. Select a registered project or use an absolute path.", dir, node.ID),
+		}
+	case 1:
+		return matches[0], nil
+	default:
+		candidates := make([]string, len(matches))
+		for i, w := range matches {
+			candidates[i] = w.Path
+		}
+		return api.WorkspaceEntry{}, &Error{
+			Status: 400, Code: "WORKDIR_AMBIGUOUS",
+			Message: fmt.Sprintf("Multiple workspaces matched %q on node %q. Select an absolute path.", dir, node.ID),
+			Details: map[string]interface{}{"candidates": candidates},
+		}
+	}
+}
+
 func (s *Store) CreateRun(ctx context.Context, in CreateRunInput, principal *Principal) (api.RunRecord, error) {
 	if strings.TrimSpace(in.Prompt) == "" {
 		return api.RunRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "prompt is required"}
@@ -697,9 +787,6 @@ func (s *Store) CreateRun(ctx context.Context, in CreateRunInput, principal *Pri
 		if in.NodeID != "" && in.NodeID != nodeID {
 			return api.RunRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "node_id cannot change on an existing thread; use fork instead"}
 		}
-		if in.Workdir != "" && in.Workdir != workdir {
-			return api.RunRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "workdir cannot change on an existing thread; use fork instead"}
-		}
 		if in.Agent != "" {
 			agent = strings.TrimSpace(in.Agent)
 		}
@@ -717,9 +804,24 @@ func (s *Store) CreateRun(ctx context.Context, in CreateRunInput, principal *Pri
 	if !isValidAgent(agent) {
 		return api.RunRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: fmt.Sprintf("invalid agent %q", agent)}
 	}
-	if _, err := s.GetNode(ctx, nodeID); err != nil {
+	node, err := s.GetNode(ctx, nodeID)
+	if err != nil {
 		return api.RunRecord{}, err
 	}
+	workspace, err := resolveWorkspace(node, workdir)
+	if err != nil {
+		return api.RunRecord{}, err
+	}
+	if !createThread && in.Workdir != "" && in.Workdir != workdir {
+		requested, err := resolveWorkspace(node, strings.TrimSpace(in.Workdir))
+		if err != nil {
+			return api.RunRecord{}, err
+		}
+		if requested.Path != workspace.Path {
+			return api.RunRecord{}, &Error{Status: 400, Code: "BAD_REQUEST", Message: "workdir cannot change on an existing thread; use fork instead"}
+		}
+	}
+	workdir = workspace.Path
 
 	ts := formatUTC(s.now())
 	runID := NewID("run_")
@@ -748,7 +850,7 @@ func (s *Store) CreateRun(ctx context.Context, in CreateRunInput, principal *Pri
 		if title == "" {
 			title = truncateText(strings.TrimSpace(in.Prompt), 72)
 		}
-		projectKey := filepath.Base(workdir)
+		projectKey := workspace.Key
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO threads (id, title, node_id, workdir, project_key, agent, status, last_run_id, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
@@ -756,7 +858,7 @@ func (s *Store) CreateRun(ctx context.Context, in CreateRunInput, principal *Pri
 			return api.RunRecord{}, err
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `UPDATE threads SET last_run_id = ?, updated_at = ? WHERE id = ?`, runID, ts, threadID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE threads SET last_run_id = ?, updated_at = ?, workdir = ?, project_key = ? WHERE id = ?`, runID, ts, workdir, workspace.Key, threadID); err != nil {
 			return api.RunRecord{}, err
 		}
 	}

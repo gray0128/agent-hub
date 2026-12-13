@@ -168,13 +168,7 @@ func runKey(args []string) error {
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		store, err := hub.OpenStore(*dbPath, 90*time.Second)
-		if err != nil {
-			return err
-		}
-		defer store.Close()
-
-		rec, token, err := store.CreateAPIKey(context.Background(), *name, *scope, *nodeID, *allowUnsandboxed)
+		rec, token, err := hub.CreateAPIKeyInDB(context.Background(), *dbPath, *name, *scope, *nodeID, *allowUnsandboxed)
 		if err != nil {
 			return err
 		}

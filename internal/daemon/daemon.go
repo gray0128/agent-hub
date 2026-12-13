@@ -599,6 +599,10 @@ func (d *Daemon) executeClaimedRun(runCtx, parentCtx context.Context, run api.Ru
 		return
 	}
 
+	if failure := checkRunDirectory(run.Workdir); failure != nil {
+		d.finishRun(parentCtx, run.ID, leaseOwner, *failure)
+		return
+	}
 	driver := runner.DriverFor(run.Agent, agentCfg)
 	res := driver.Execute(runCtx, runner.RunSpec{
 		Run:             run,
@@ -884,4 +888,23 @@ func randomInt(max int64) int64 {
 		return 0
 	}
 	return n.Int64()
+}
+
+// A failed chdir and a missing executable both surface as fork/exec ENOENT.
+func checkRunDirectory(dir string) *runner.Result {
+	if !filepath.IsAbs(dir) {
+		return &runner.Result{Status: "failed", ErrorCode: "WORKDIR_INVALID", ErrorMessage: fmt.Sprintf("Expected an absolute workdir, got %q", dir)}
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		code := "WORKDIR_UNAVAILABLE"
+		if errors.Is(err, os.ErrNotExist) {
+			code = "WORKDIR_NOT_FOUND"
+		}
+		return &runner.Result{Status: "failed", ErrorCode: code, ErrorMessage: err.Error()}
+	}
+	if !info.IsDir() {
+		return &runner.Result{Status: "failed", ErrorCode: "WORKDIR_INVALID", ErrorMessage: fmt.Sprintf("%q is not a directory", dir)}
+	}
+	return nil
 }

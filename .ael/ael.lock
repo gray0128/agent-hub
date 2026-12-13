@@ -74,6 +74,25 @@
         }
       }
     },
+    "invariant.workspace_dispatch": {
+      "verifier_symbols": {
+        "internal::hub::hub_test::TestTargetNodeWorkspace": {
+          "file": "internal/hub/hub_test.go",
+          "signature_hash": "27a6b017cea891e059de488167e442fb71c11843608dfa64ea43505b76b02ef2",
+          "body_hash": "199bcd5ba75bb0b82e989ab449cf595fa34b970abf645e4e2a150329a7cae546"
+        },
+        "internal::hub::hub_test::TestWorkspaceDispatch": {
+          "file": "internal/hub/hub_test.go",
+          "signature_hash": "8b4d75be808ba2bac47be86589b3be9c41d3d19dee5fc280d735fe2440d33476",
+          "body_hash": "0c18dcbb408985138b84eb3d1a27ee3f12de39f11d23caeadfbcdc541ba4fae9"
+        },
+        "internal::hub::hub_test::TestWorkspaceExecution": {
+          "file": "internal/hub/hub_test.go",
+          "signature_hash": "02e29c66a125299ce1948ea94c7390786100ae0ca19dfea7dfe4457cae79b8f3",
+          "body_hash": "bcc5c5a2dccc45902ec4ea49320519618a15774b4c3547926753dd6a8f63739b"
+        }
+      }
+    },
     "interface.node_frames": {
       "signatures": {
         "internal::daemon::daemon::Daemon::connectAndServeSession": {
@@ -223,6 +242,21 @@
         }
       }
     },
+    "operation.hub::resolve_workspace": {
+      "signatures": {
+        "internal::hub::store::resolveWorkspace": {
+          "file": "internal/hub/store.go",
+          "signature_hash": "8270a4e1caba63aa38059e1354c23c5675d7513584197c77d74e33d00f42abde"
+        }
+      },
+      "verifier_symbols": {
+        "internal::hub::hub_test::TestWorkspaceDispatch": {
+          "file": "internal/hub/hub_test.go",
+          "signature_hash": "8b4d75be808ba2bac47be86589b3be9c41d3d19dee5fc280d735fe2440d33476",
+          "body_hash": "0c18dcbb408985138b84eb3d1a27ee3f12de39f11d23caeadfbcdc541ba4fae9"
+        }
+      }
+    },
     "operation.node::admit": {
       "signatures": {
         "internal::daemon::daemon::Daemon::claimAndSpawn": {
@@ -239,6 +273,21 @@
           "file": "internal/hub/hub_test.go",
           "signature_hash": "7612c717eb0826aa22513c23fb864657f1c24900e0b4db8c326393a41b120884",
           "body_hash": "f141d232687004e3a484a3314f916d6aa16d8501df9fa9d19576b383f152a998"
+        }
+      }
+    },
+    "operation.node::check_directory": {
+      "signatures": {
+        "internal::daemon::daemon::checkRunDirectory": {
+          "file": "internal/daemon/daemon.go",
+          "signature_hash": "228253e10e82be8cc1bf180351e5352ad54628972345ac21ceec8e621759d9e5"
+        }
+      },
+      "verifier_symbols": {
+        "internal::hub::hub_test::TestWorkspaceExecution": {
+          "file": "internal/hub/hub_test.go",
+          "signature_hash": "02e29c66a125299ce1948ea94c7390786100ae0ca19dfea7dfe4457cae79b8f3",
+          "body_hash": "bcc5c5a2dccc45902ec4ea49320519618a15774b4c3547926753dd6a8f63739b"
         }
       }
     },

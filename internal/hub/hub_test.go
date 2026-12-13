@@ -563,3 +563,129 @@ func TestEndToEnd_RealDaemonDisconnectAndCancel(t *testing.T) {
 	}
 	t.Fatalf("follow-up run %s did not finish after cancel (workdir lock may not have been released)", followID)
 }
+
+// TestWorkspaceDispatch replays short-key dispatch through the real API and SQLite.
+func TestWorkspaceDispatch(t *testing.T) {
+	e := startTestHub(t, time.Minute)
+	ctx := context.Background()
+	_, err := e.store.UpsertNodeHello(ctx, hub.NodeHelloInput{NodeID: e.nodeID, OS: "darwin", MaxConcurrency: 2, Workspaces: []api.WorkspaceEntry{
+		{Key: "github/agent-hub", Path: "/projects/github/agent-hub"},
+		{Key: "a/demo", Path: "/a/demo"}, {Key: "b/demo", Path: "/b/demo"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(dir string, thread string, status int) map[string]interface{} {
+		t.Helper()
+		resp, out := e.doJSON("POST", "/api/v1/runs", e.adminToken, map[string]interface{}{"node_id": e.nodeID, "workdir": dir, "thread_id": thread, "agent": "pi", "prompt": "test"})
+		if resp.StatusCode != status {
+			t.Fatalf("%q: got %d %v", dir, resp.StatusCode, out)
+		}
+		if status == 400 {
+			return out["error"].(map[string]interface{})
+		}
+		return out["run"].(map[string]interface{})
+	}
+	for dir, code := range map[string]string{"missing": "WORKDIR_NOT_FOUND", "demo": "WORKDIR_AMBIGUOUS", "../agent-hub": "WORKDIR_NOT_FOUND"} {
+		fail := create(dir, "", 400)
+		if fail["code"] != code {
+			t.Fatal(fail)
+		}
+		if code == "WORKDIR_AMBIGUOUS" && len(fail["details"].(map[string]interface{})["candidates"].([]interface{})) != 2 {
+			t.Fatal(fail)
+		}
+	}
+	if runs, err := e.store.ListRuns(ctx, hub.ListRunsFilter{}); err != nil || len(runs) != 0 {
+		t.Fatalf("rejected runs persisted: %v %v", runs, err)
+	}
+	first := create("agent-hub", "", 201)
+	tid := first["thread_id"].(string)
+	thr, err := e.store.GetThread(ctx, tid)
+	if err != nil || thr.Workdir != "/projects/github/agent-hub" || thr.ProjectKey != "github/agent-hub" {
+		t.Fatal(thr, err)
+	}
+	for _, r := range []map[string]interface{}{first, create("github/agent-hub", tid, 201), create("/projects/github/agent-hub", "", 201)} {
+		if r["workdir"] != thr.Workdir {
+			t.Fatal(r)
+		}
+	}
+	if create("a/demo", tid, 400)["code"] != "BAD_REQUEST" {
+		t.Fatal("changed thread directory")
+	}
+	claimed, err := e.store.ClaimRunsForNode(ctx, e.nodeID, "conn", nil)
+	if err != nil || len(claimed) != 1 {
+		t.Fatal(claimed, err)
+	}
+}
+
+func TestTargetNodeWorkspace(t *testing.T) {
+	e := startTestHub(t, time.Minute)
+	ctx := context.Background()
+	_, err := e.store.UpsertNodeHello(ctx, hub.NodeHelloInput{NodeID: "win", OS: "windows", Workspaces: []api.WorkspaceEntry{
+		{Key: "demo", Path: `D:\projects\demo`},
+		{Key: "fork/demo", Path: `D:\fork\demo`},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dir, want := range map[string]string{
+		"demo": `D:\projects\demo`, "D:/projects/demo/": `D:\projects\demo`, "D:/": `D:\`, "//server/share/proj": `\\server\share\proj`,
+	} {
+		r, err := e.store.CreateRun(ctx, hub.CreateRunInput{NodeID: "win", Workdir: dir, Agent: "pi", Prompt: "eval"}, nil)
+		if err != nil || r.Workdir != want {
+			t.Fatalf("%q: got %q, %v", dir, r.Workdir, err)
+		}
+	}
+}
+
+func TestWorkspaceExecution(t *testing.T) {
+	e := startTestHub(t, time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "agent")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\necho WORKSPACE_OK\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.store.UpsertNodeHello(ctx, hub.NodeHelloInput{NodeID: e.nodeID, Workspaces: []api.WorkspaceEntry{{Key: "agent-hub", Path: dir}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ workdir, agent, code string }{
+		{"agent-hub", "echo-sh", ""},
+		{file, "echo-sh", "WORKDIR_INVALID"},
+		{filepath.Join(dir, "missing"), "echo-sh", "WORKDIR_NOT_FOUND"},
+		{dir, "absent-sh", "SPAWN_FAILED"},
+	}
+	ids := make([]string, len(cases))
+	for i, c := range cases {
+		r, err := e.store.CreateRun(ctx, hub.CreateRunInput{NodeID: e.nodeID, Workdir: c.workdir, Agent: c.agent, Prompt: "check"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = r.ID
+	}
+	cfg := &config.NodeConfig{NodeID: e.nodeID, HubURL: e.httpSrv.URL, MaxConcurrency: 2, HeartbeatIntervalSec: 5, Agents: map[string]config.AgentConfig{
+		"echo-sh":   {Enabled: true, Command: file},
+		"absent-sh": {Enabled: true, Command: filepath.Join(dir, "missing-binary")},
+	}}
+	d := daemon.New(cfg, e.nodeToken, "test")
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	for i, id := range ids {
+		for {
+			r, err := e.store.GetRun(ctx, id, "full", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Status == "failed" || r.Status == "done" {
+				if r.ErrorCode != cases[i].code || cases[i].code == "" && (r.Status != "done" || !strings.Contains(r.OutputMD, "WORKSPACE_OK")) {
+					t.Fatalf("%s: %s %s %s", cases[i].workdir, r.Status, r.ErrorCode, r.ErrorMessage)
+				}
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}

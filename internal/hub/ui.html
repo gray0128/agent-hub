@@ -71,6 +71,14 @@
   .meta-bar { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
   .auth-box { max-width: 420px; margin: 12vh auto; padding: 20px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
   .hidden { display: none; }
+  .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+  .filters select, .grid-form > *, .detail { min-width: 0; }
+  .filters input { grid-column: span 2; min-width: 0; }
+  .meta-bar, summary { overflow-wrap: anywhere; }
+  summary { cursor: pointer; padding: 5px 0; }
+  details { border-top: 1px solid var(--border); }
+  details .num { color: var(--muted); margin-right: 10px; font-size: 12px; }
+  button:disabled { opacity: .5; cursor: wait; }
 </style>
 </head>
 <body>
@@ -101,6 +109,22 @@
     </div>
     <div class="block">
       <h2>近期任务 (<span id="runCount" class="num">0</span>)</h2>
+      <div class="filters">
+        <select id="byNode" aria-label="筛选节点"></select>
+        <select id="byStatus" aria-label="筛选状态">
+          <option value="">全部状态</option>
+          <option value="queued">排队中</option><option value="claimed">已领取</option>
+          <option value="running">运行中</option><option value="needs_approval">等待审批</option>
+          <option value="done">已完成</option><option value="failed">失败</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <select id="bySource" aria-label="筛选来源">
+          <option value="">全部来源</option><option value="assistant">Discord 助手</option>
+          <option value="routine">定时任务</option><option value="web">Web</option><option value="other">其他</option>
+        </select>
+        <select id="byAgent" aria-label="筛选 Agent"></select>
+        <input type="search" id="search" placeholder="搜索指令、目录、任务或 Discord 线程 ID">
+      </div>
       <div id="runList"></div>
     </div>
   </aside>
@@ -111,7 +135,8 @@
       <form id="runForm">
         <div class="grid-form">
           <select id="fNode" required></select>
-          <input id="fWorkdir" placeholder="工作目录 (/path/to/repo)" required>
+          <select id="project" aria-label="选择项目"></select>
+          <input id="fWorkdir" placeholder="项目短名或绝对路径" required>
           <input id="fAgent" placeholder="Agent (如 agy-desktop / agy / pi)" value="agy-desktop" required>
           <input id="fModel" placeholder="模型 (可选)">
         </div>
@@ -164,7 +189,11 @@
       body: body ? JSON.stringify(body) : undefined
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const error = data.error;
+      const candidates = error?.details?.candidates || [];
+      throw new Error([error?.message || `HTTP ${res.status}`, ...candidates].join(" · "));
+    }
     return data;
   }
 
@@ -183,12 +212,53 @@
     const sel = $("fNode");
     const prev = sel.value;
     sel.innerHTML = state.nodes.map((n) => `<option value="${esc(n.id)}">${esc(n.id)} (${esc(n.status)})</option>`).join("");
-    if (prev) sel.value = prev;
+    if (prev && state.nodes.some(n => n.id === prev)) sel.value = prev;
+    renderProjects();
+  }
+
+  function renderProjects() {
+    const projects = state.nodes.find(n => n.id === $("fNode").value)?.workspaces || [];
+    const picker = $("project");
+    picker.innerHTML = '<option value="">手动输入目录</option>' +
+      projects.map(w => `<option value="${esc(w.path)}">${esc(w.key)} · ${esc(w.path)}</option>`).join("");
+    const dir = $("fWorkdir");
+    picker.value = projects.some(w => w.path === dir.value) ? dir.value : "";
+    dir.hidden = Boolean(picker.value);
+  }
+
+  $("fNode").onchange = () => {
+    $("fWorkdir").value = "";
+    renderProjects();
+  };
+  $("project").onchange = () => {
+    $("fWorkdir").value = $("project").value;
+    $("fWorkdir").hidden = Boolean($("project").value);
+  };
+
+  function source(r) {
+    const value = r.labels?.["dispatch.source"] || r.labels?.["discord.source"];
+    return ["web", "assistant", "routine"].includes(value) ? value : "other";
+  }
+
+  function filterOptions(id, title, values) {
+    const sel = $(id);
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">${title}</option>` + [...new Set(values)].sort()
+      .map(v => `<option>${esc(v)}</option>`).join("");
+    if (values.includes(prev)) sel.value = prev;
   }
 
   function renderRuns() {
-    $("runCount").textContent = String(state.runs.length);
-    $("runList").innerHTML = state.runs.map((r) => `
+    filterOptions("byNode", "全部节点", state.runs.map(r => r.node_id));
+    filterOptions("byAgent", "全部 Agent", state.runs.map(r => r.agent));
+    const query = $("search").value.trim().toLowerCase();
+    const matches = (id, value) => !$(id).value || $(id).value === value;
+    const runs = state.runs.filter(r => matches("byNode", r.node_id) && matches("byStatus", r.status)
+      && matches("byAgent", r.agent) && matches("bySource", source(r))
+      && [r.id, r.thread_id, r.workdir, r.prompt, r.error_code, r.labels?.["discord.thread_id"]]
+        .some(v => v?.toLowerCase().includes(query)));
+    $("runCount").textContent = runs.length + " / " + state.runs.length;
+    $("runList").innerHTML = runs.map((r) => `
       <div class="row-item ${r.id === state.selectedRunId ? "active" : ""}" data-run-id="${esc(r.id)}">
         <div class="row-top">
           <span class="row-title">${esc((r.prompt || r.id).slice(0, 48))}</span>
@@ -196,14 +266,18 @@
         </div>
         <div class="row-meta num">${esc(r.node_id)} · ${esc(r.agent)} · ${esc(fmtTime(r.created_at))}</div>
       </div>
-    `).join("") || `<div class="row-meta">暂无任务</div>`;
+    `).join("") || `<div class="row-meta">没有匹配的任务</div>`;
 
     for (const el of $("runList").querySelectorAll("[data-run-id]")) {
       el.addEventListener("click", () => selectRun(el.getAttribute("data-run-id")));
     }
   }
 
+  for (const id of ["byNode", "byAgent", "byStatus", "bySource", "search"]) $(id).oninput = renderRuns;
+
+  let selection = 0;
   async function selectRun(id) {
+    const request = ++selection;
     state.selectedRunId = id;
     const url = new URL(location.href);
     if (url.searchParams.get("run") !== id) {
@@ -213,10 +287,52 @@
     renderRuns();
     try {
       const data = await api("GET", `/api/v1/runs/${encodeURIComponent(id)}?view=full`);
+      if (request !== selection) return;
       renderRunDetail(data.run);
+      loadEvents(id, $("events"), 0);
     } catch (e) {
+      if (request !== selection) return;
       $("runDetail").innerHTML = `<p style="color:var(--err);">${esc(e.message)}</p>`;
     }
+  }
+
+  async function loadEvents(id, container, seq) {
+    const more = document.createElement("button");
+    more.textContent = "读取中…";
+    more.disabled = true;
+    container.append(more);
+    try {
+      const page = await api("GET", `/api/v1/runs/${encodeURIComponent(id)}/events?after_seq=${seq}&limit=100`);
+      more.remove();
+      if (page.events.length && !container.querySelector("details")) container.textContent = "";
+      for (const ev of page.events) {
+        const item = document.createElement("details");
+        item.innerHTML = `<summary><span class="num">#${esc(ev.seq)} · ${esc(fmtTime(ev.ts))}</span>${esc(ev.kind)}</summary>`;
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(ev.payload, null, 2);
+        item.append(pre);
+        container.append(item);
+        container.dataset.seq = ev.seq;
+      }
+      if (!seq && !page.events.length) container.textContent = "暂无保留的执行事件";
+      if (page.events.length < 100) {
+        if (Number(container.dataset.latest) > Number(container.dataset.seq || 0)) {
+          delete container.dataset.latest;
+          loadEvents(id, container, page.next_seq);
+        }
+        return;
+      }
+      seq = page.next_seq;
+      more.textContent = "加载更多事件";
+    } catch (err) {
+      more.textContent = "重新读取事件 · " + err.message;
+    }
+    more.disabled = false;
+    more.onclick = () => {
+      more.remove();
+      loadEvents(id, container, seq);
+    };
+    container.append(more);
   }
 
   function renderRunDetail(r) {
@@ -225,14 +341,18 @@
       <div class="toolbar">
         <span class="badge ${esc(r.status)}">${esc(r.status)}</span>
         <span class="num" style="font-weight:600;">${esc(r.id)}</span>
+        ${["failed", "cancelled"].includes(r.status) ? '<button id="retry" class="primary">重试</button>' : ""}
         ${active ? `<button id="btnCancelRun" class="danger" type="button">取消任务</button>` : ""}
       </div>
       <div class="meta-bar num">
         <span>node: ${esc(r.node_id)}</span>
         <span>agent: ${esc(r.agent)}</span>
         <span>model: ${esc(r.resolved_model || r.model || "-")}</span>
+        <span>来源 · ${esc(source(r))}</span>
+        ${r.labels?.["discord.thread_id"] ? `<span>Discord 线程 · ${esc(r.labels["discord.thread_id"])}</span>` : ""}
+        ${r.labels?.["retry_of"] ? `<a href="?run=${encodeURIComponent(r.labels.retry_of)}">原任务</a>` : ""}
         <span>dir: ${esc(r.workdir)}</span>
-        <span>duration: ${esc(r.duration_ms ? (r.duration_ms / 1000).toFixed(1) + "s" : "-")}</span>
+        <span>duration: ${esc(r.duration_ms == null ? "-" : r.duration_ms + " ms")}</span>
         <span>created: ${esc(fmtTime(r.created_at))}</span>
       </div>
       <div class="block">
@@ -241,10 +361,31 @@
       </div>
       ${r.error_message ? `<div class="block"><h2>错误 (${esc(r.error_code)})</h2><pre style="border-color:rgba(239,68,68,0.4);">${esc(r.error_message)}</pre></div>` : ""}
       <div class="block">
+        <h2>执行事件</h2>
+        <div id="events" data-run="${esc(r.id)}"></div>
+      </div>
+      <div class="block">
         <h2>输出 (<span class="num">${esc(r.output_bytes || 0)}</span> B)</h2>
         <pre>${esc(r.output_md || r.summary || "(尚无输出)")}</pre>
       </div>
     `;
+    const retry = $("retry");
+    if (retry) retry.onclick = async () => {
+      if (!r.sandbox && !confirm("原任务关闭了沙箱。确认按原设置重试？")) return;
+      retry.disabled = true;
+      try {
+        const { run } = await api("POST", "/api/v1/runs", {
+          thread_id: r.thread_id, agent: r.agent, prompt: r.prompt, model: r.model, effort: r.effort,
+          timeout_sec: r.timeout_sec, sandbox: r.sandbox,
+          labels: { "dispatch.source": "web", retry_of: r.id, "discord.thread_id": r.labels?.["discord.thread_id"] }
+        });
+        upsertRun(run);
+        await selectRun(run.id);
+      } catch (err) {
+        retry.disabled = false;
+        alert(err.message);
+      }
+    };
     const btn = $("btnCancelRun");
     if (btn) {
       btn.addEventListener("click", async () => {
@@ -292,8 +433,17 @@
         state.runs = msg.runs || [];
         renderNodes();
         renderRuns();
+        if (state.reconnectTimer && state.selectedRunId) selectRun(state.selectedRunId);
       } else if (msg.type === "node.status" && msg.node) {
         upsertNode(msg.node);
+      } else if (msg.type === "run.events" && msg.run_id === state.selectedRunId) {
+        const container = $("events");
+        if (container && container.dataset.run === msg.run_id) {
+          const latest = msg.events.at(-1).seq;
+          container.dataset.latest = latest;
+          const seq = Number(container.dataset.seq || 0);
+          if (latest > seq && !container.querySelector("button")) loadEvents(msg.run_id, container, seq);
+        }
       } else if (msg.type === "run.updated" && msg.run) {
         upsertRun(msg.run);
       }
@@ -355,6 +505,7 @@
         workdir: $("fWorkdir").value.trim(),
         agent: $("fAgent").value.trim(),
         prompt: $("fPrompt").value,
+        labels: { "dispatch.source": "web" },
         sandbox: $("fSandbox").checked
       };
       const model = $("fModel").value.trim();

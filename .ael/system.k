@@ -421,3 +421,42 @@ impl.Bind(ref.flow("disconnect")) {
         impl.symbol("TestEndToEnd_RealDaemonDisconnectAndCancel")
     ]
 }
+
+ael.Invariant("workspace_dispatch") {
+    title = "Resolve workspace identity before queueing"
+    statement = "CreateRun maps short keys to one target-node path before persisting the thread and run, rejects absent or ambiguous keys, and preserves directory exclusion across aliases. Nodes reject unusable directories before invoking a driver."
+    scope = [ref.component("hub"), ref.component("node")]
+    category = "safety"
+}
+impl.Bind(ref.invariant("workspace_dispatch")) {
+    verified_by = [
+        impl.symbol("TestWorkspaceDispatch")
+        impl.symbol("TestTargetNodeWorkspace")
+        impl.symbol("TestWorkspaceExecution")
+    ]
+}
+ael.Operation(ref.component("hub"), "resolve_workspace") {
+    title = "Select target directory"
+    statement = "Resolve project keys from the target node catalog while accepting explicit absolute paths in the target OS syntax."
+    effects = ["allocates"]
+    preserves = [ref.invariant("workspace_dispatch"), ref.invariant("exclusive")]
+    errors = {
+        "WORKDIR_NOT_FOUND" = "Unknown project key (HTTP 400)."
+        "WORKDIR_AMBIGUOUS" = "Multiple matches with candidate paths (HTTP 400)."
+    }
+}
+impl.Bind(ref.component("hub").operation("resolve_workspace")) {
+    code = [impl.symbol("resolveWorkspace", file="internal/hub/store.go")]
+    verified_by = [impl.symbol("TestWorkspaceDispatch")]
+}
+
+ael.Operation(ref.component("node"), "check_directory") {
+    title = "Check the local directory before driver execution"
+    statement = "The daemon distinguishes missing, invalid or inaccessible working directories from failures to start an agent."
+    effects = ["io"]
+    preserves = [ref.invariant("workspace_dispatch")]
+}
+impl.Bind(ref.component("node").operation("check_directory")) {
+    code = [impl.symbol("checkRunDirectory", file="internal/daemon/daemon.go")]
+    verified_by = [impl.symbol("TestWorkspaceExecution")]
+}
