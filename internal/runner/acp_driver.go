@@ -22,6 +22,8 @@ const (
 	acpProtocolVersion       = 1
 	acpDefaultClientName     = "ahub"
 	acpCancelGraceTimeout    = 500 * time.Millisecond
+	acpProbeExitGraceTimeout = 3 * time.Second
+	acpCleanExitGraceTimeout = 3 * time.Second
 	acpChunkCoalesceInterval = 350 * time.Millisecond
 	acpChunkCoalesceMaxBytes = 512
 )
@@ -39,8 +41,10 @@ type ACPInitializeInfo struct {
 
 // ACPDriver implements Driver using Agent Client Protocol (JSON-RPC 2.0 over stdio).
 type ACPDriver struct {
-	agentName     string
-	clientVersion string
+	agentName      string
+	clientVersion  string
+	probeExitGrace time.Duration
+	cleanExitGrace time.Duration
 }
 
 // NewACPDriver returns an ACPDriver for agentName.
@@ -85,7 +89,13 @@ type acpAgentInfo struct {
 }
 
 type acpSessionCaps struct {
-	Close json.RawMessage `json:"close,omitempty"`
+	Close  json.RawMessage `json:"close,omitempty"`
+	Delete json.RawMessage `json:"delete,omitempty"`
+}
+
+func acpCapabilityEnabled(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null" && trimmed != "false"
 }
 
 type acpAgentCaps struct {
@@ -574,23 +584,6 @@ func isACPAuthRPCError(rpcErr *acpRPCError) bool {
 		strings.Contains(lower, "unauthorized")
 }
 
-func probeKnownCLICatalogFallback(ctx context.Context, agentName, bin string, env []string, cfg config.AgentConfig) ([]api.ModelCapability, string, string) {
-	switch strings.TrimSpace(agentName) {
-	case "agy", "omp", "codebuddy":
-		adapter := cliAdapterFor(agentName)
-		if adapter == nil {
-			return nil, "", ""
-		}
-		models, defModel, defEffort, ok := adapter.ProbeCatalog(ctx, bin, env, cfg)
-		if !ok {
-			return nil, "", ""
-		}
-		return models, defModel, defEffort
-	default:
-		return nil, "", ""
-	}
-}
-
 func optionEntryContains(entries []acpConfigOptionEntry, target string) bool {
 	for _, entry := range entries {
 		if strings.TrimSpace(entry.Value) == target {
@@ -668,8 +661,9 @@ func (d *ACPDriver) ProbeWithInfo(ctx context.Context, cfg config.AgentConfig) (
 	defer cancel()
 
 	bin := resolveCLIBinary(d.agentName, cfg)
+	env := BuildBaseSanitizedEnv()
 	cmd := exec.Command(bin, cfg.Args...)
-	cmd.Env = BuildBaseSanitizedEnv()
+	cmd.Env = env
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -720,27 +714,55 @@ func (d *ACPDriver) ProbeWithInfo(ctx context.Context, cfg config.AgentConfig) (
 
 	cleanupChild := func() {
 		conn.closeStdin()
+		grace := d.probeExitGrace
+		if grace <= 0 {
+			grace = acpProbeExitGraceTimeout
+		}
+		if probeCtx.Err() != nil && grace > acpCancelGraceTimeout {
+			grace = acpCancelGraceTimeout
+		}
+		graceTimer := time.NewTimer(grace)
+		defer graceTimer.Stop()
 		select {
 		case <-waitDone:
-			proc.Kill(1 * time.Second)
-		case <-time.After(250 * time.Millisecond):
-			proc.Kill(1 * time.Second)
+			proc.Kill(2 * time.Second)
+		case <-ctx.Done():
+			proc.Kill(2 * time.Second)
+			waitTimer := time.NewTimer(2 * time.Second)
+			defer waitTimer.Stop()
 			select {
 			case <-waitDone:
-			case <-time.After(2 * time.Second):
+			case <-waitTimer.C:
+			}
+		case <-graceTimer.C:
+			proc.Kill(2 * time.Second)
+			waitTimer := time.NewTimer(2 * time.Second)
+			defer waitTimer.Stop()
+			select {
+			case <-waitDone:
+			case <-waitTimer.C:
 			}
 		}
 		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		readerTimer := time.NewTimer(500 * time.Millisecond)
+		defer readerTimer.Stop()
 		select {
 		case <-conn.readerDone:
-		case <-time.After(500 * time.Millisecond):
+		case <-readerTimer.C:
 		}
+		stderrTimer := time.NewTimer(500 * time.Millisecond)
+		defer stderrTimer.Stop()
 		select {
 		case <-stderrDone:
-		case <-time.After(500 * time.Millisecond):
+		case <-stderrTimer.C:
 		}
 	}
-	defer cleanupChild()
+	var cleanupOnce sync.Once
+	runCleanupChild := func() {
+		cleanupOnce.Do(cleanupChild)
+	}
+	defer runCleanupChild()
 
 	clientVer := d.clientVersion
 	if clientVer == "" {
@@ -773,54 +795,85 @@ func (d *ACPDriver) ProbeWithInfo(ctx context.Context, cfg config.AgentConfig) (
 	var rpcDefaultEffort string
 	canCloseSession := initRes.AgentCapabilities != nil &&
 		initRes.AgentCapabilities.SessionCapabilities != nil &&
-		len(initRes.AgentCapabilities.SessionCapabilities.Close) > 0
+		acpCapabilityEnabled(initRes.AgentCapabilities.SessionCapabilities.Close)
+	canDeleteSession := initRes.AgentCapabilities != nil &&
+		initRes.AgentCapabilities.SessionCapabilities != nil &&
+		acpCapabilityEnabled(initRes.AgentCapabilities.SessionCapabilities.Delete)
 
 	if len(models) == 0 {
-		probeWorkdir := strings.TrimSpace(os.TempDir())
-		if probeWorkdir == "" {
-			probeWorkdir = "."
-		}
-		sessRaw, sessRPCErr, sessCallErr := conn.call(probeCtx, "session/new", map[string]interface{}{
-			"cwd":        probeWorkdir,
-			"mcpServers": []interface{}{},
-		})
-		if sessRPCErr != nil && isACPAuthRPCError(sessRPCErr) {
-			return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp session/new auth required (%d): %s", sessRPCErr.Code, sessRPCErr.Message)
-		}
-		if sessCallErr == nil && sessRPCErr == nil && len(sessRaw) > 0 && string(sessRaw) != "null" {
-			var sessRes acpSessionResult
-			if json.Unmarshal(sessRaw, &sessRes) == nil {
-				sessModels, sessDefModel, sessDefEffort := extractACPSessionCatalog(sessRes)
-				if len(sessModels) > 0 {
-					models = sessModels
+		if catalogKind := knownACPCatalogKind(d.agentName, bin); catalogKind != "" {
+			// Shut down the ACP probe process before running a CLI catalog query so
+			// two binaries for the same provider (e.g. `agy acp` and `agy models`)
+			// never overlap, and never call session/new during read-only probes.
+			runCleanupChild()
+			if err := probeCtx.Err(); err != nil {
+				return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp %s catalog probe aborted: %w", catalogKind, err)
+			}
+			cliModels, cliDefModel, cliDefEffort, cliErr := probeNonPersistentACPCatalog(probeCtx, catalogKind, bin, env)
+			if cliErr != nil {
+				return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp %s catalog probe failed: %w", catalogKind, cliErr)
+			}
+			if len(cliModels) > 0 {
+				models = cliModels
+			}
+			if rpcDefaultModel == "" {
+				rpcDefaultModel = cliDefModel
+			}
+			if rpcDefaultEffort == "" {
+				rpcDefaultEffort = cliDefEffort
+			}
+		} else if canDeleteSession {
+			// Only use session/new for generic ACP catalog discovery when the server
+			// explicitly advertises session/delete so read-only probes never leak
+			// persistent empty conversations on disk.
+			probeWorkdir := strings.TrimSpace(os.TempDir())
+			if probeWorkdir == "" {
+				probeWorkdir = "."
+			}
+			sessRaw, sessRPCErr, sessCallErr := conn.call(probeCtx, "session/new", map[string]interface{}{
+				"cwd":        probeWorkdir,
+				"mcpServers": []interface{}{},
+			})
+			if sessCallErr != nil {
+				return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp session/new failed: %w", sessCallErr)
+			}
+			if sessRPCErr != nil {
+				if isACPAuthRPCError(sessRPCErr) {
+					return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp session/new auth required (%d): %s", sessRPCErr.Code, sessRPCErr.Message)
 				}
-				if rpcDefaultModel == "" {
-					rpcDefaultModel = sessDefModel
-				}
-				if rpcDefaultEffort == "" {
-					rpcDefaultEffort = sessDefEffort
-				}
-				if canCloseSession && strings.TrimSpace(sessRes.SessionID) != "" {
-					closeCtx, cancelClose := context.WithTimeout(probeCtx, 1500*time.Millisecond)
-					_, _, _ = conn.call(closeCtx, "session/close", map[string]interface{}{
-						"sessionId": strings.TrimSpace(sessRes.SessionID),
-					})
-					cancelClose()
+				if sessRPCErr.Code != -32601 {
+					return fallbackCap, ACPInitializeInfo{}, fmt.Errorf("acp session/new rpc error (%d): %s", sessRPCErr.Code, sessRPCErr.Message)
 				}
 			}
-		}
-	}
-
-	if len(models) == 0 {
-		cliModels, cliDefModel, cliDefEffort := probeKnownCLICatalogFallback(probeCtx, d.agentName, bin, cmd.Env, cfg)
-		if len(cliModels) > 0 {
-			models = cliModels
-		}
-		if rpcDefaultModel == "" {
-			rpcDefaultModel = cliDefModel
-		}
-		if rpcDefaultEffort == "" {
-			rpcDefaultEffort = cliDefEffort
+			if sessRPCErr == nil && len(sessRaw) > 0 && string(sessRaw) != "null" {
+				var sessRes acpSessionResult
+				if json.Unmarshal(sessRaw, &sessRes) == nil {
+					sessModels, sessDefModel, sessDefEffort := extractACPSessionCatalog(sessRes)
+					if len(sessModels) > 0 {
+						models = sessModels
+					}
+					if rpcDefaultModel == "" {
+						rpcDefaultModel = sessDefModel
+					}
+					if rpcDefaultEffort == "" {
+						rpcDefaultEffort = sessDefEffort
+					}
+					if sid := strings.TrimSpace(sessRes.SessionID); sid != "" {
+						delCtx, cancelDel := context.WithTimeout(probeCtx, 3*time.Second)
+						_, _, _ = conn.call(delCtx, "session/delete", map[string]interface{}{
+							"sessionId": sid,
+						})
+						cancelDel()
+						if canCloseSession {
+							closeCtx, cancelClose := context.WithTimeout(probeCtx, 3*time.Second)
+							_, _, _ = conn.call(closeCtx, "session/close", map[string]interface{}{
+								"sessionId": sid,
+							})
+							cancelClose()
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -1037,26 +1090,41 @@ func (d *ACPDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 			}
 		}
 		conn.closeStdin()
+		grace := acpCancelGraceTimeout
+		if !sendCancel {
+			grace = d.cleanExitGrace
+			if grace <= 0 {
+				grace = acpCleanExitGraceTimeout
+			}
+		}
+		graceTimer := time.NewTimer(grace)
+		defer graceTimer.Stop()
 		select {
 		case <-waitDone:
 			// Sweep any lingering grandchildren in the child's process group / Job Object.
 			proc.Kill(killGrace)
-		case <-time.After(acpCancelGraceTimeout):
+		case <-graceTimer.C:
 			proc.Kill(killGrace)
+			waitTimer := time.NewTimer(3 * time.Second)
+			defer waitTimer.Stop()
 			select {
 			case <-waitDone:
-			case <-time.After(3 * time.Second):
+			case <-waitTimer.C:
 			}
 		}
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
+		readerTimer := time.NewTimer(1 * time.Second)
+		defer readerTimer.Stop()
 		select {
 		case <-conn.readerDone:
-		case <-time.After(1 * time.Second):
+		case <-readerTimer.C:
 		}
+		stderrTimer := time.NewTimer(1 * time.Second)
+		defer stderrTimer.Stop()
 		select {
 		case <-stderrDone:
-		case <-time.After(1 * time.Second):
+		case <-stderrTimer.C:
 		}
 	}
 

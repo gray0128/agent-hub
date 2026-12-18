@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,14 +48,14 @@ func (piCLIAdapter) BuildCommand(run api.RunRecord, agentCfg config.AgentConfig)
 	}, nil
 }
 
-func (piCLIAdapter) ProbeCatalog(ctx context.Context, bin string, env []string, _ config.AgentConfig) ([]api.ModelCapability, string, string, bool) {
+func (piCLIAdapter) ProbeCatalog(ctx context.Context, bin string, env []string, _ config.AgentConfig) ([]api.ModelCapability, string, string, bool, error) {
 	out, err := RunCommandOutputBounded(ctx, probeTimeoutFromContext(ctx), env, bin, "--list-models")
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", "", false, err
 	}
 	parsed := ParsePiListModelsOutput(string(out))
 	if len(parsed) == 0 {
-		return parsed, "", "", false
+		return parsed, "", "", false, errors.New("pi --list-models returned no models")
 	}
 	settingsModel, settingsEffort, perModelEfforts := LoadPiSettingsDefaults()
 	cfgModel := matchPiCatalogModel(parsed, settingsModel)
@@ -70,7 +71,7 @@ func (piCLIAdapter) ProbeCatalog(ctx context.Context, bin string, env []string, 
 			}
 		}
 	}
-	return parsed, cfgModel, cfgEffort, true
+	return parsed, cfgModel, cfgEffort, true, nil
 }
 
 func matchPiCatalogModel(models []api.ModelCapability, candidate string) string {

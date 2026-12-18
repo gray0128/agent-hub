@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -228,17 +227,7 @@ func NewACPServer(opts ACPServerOptions) *ACPServer {
 	}
 }
 
-func defaultProbeAgyDesktopModels(ctx context.Context) []api.ModelCapability {
-	if bin, err := exec.LookPath("agy"); err == nil && strings.TrimSpace(bin) != "" {
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		out, cmdErr := runner.RunCommandOutputBounded(probeCtx, 3*time.Second, runner.BuildBaseSanitizedEnv(), bin, "models")
-		cancel()
-		if cmdErr == nil {
-			if parsed := runner.ParseAgyModelsOutput(string(out)); len(parsed) > 0 {
-				return parsed
-			}
-		}
-	}
+func defaultProbeAgyDesktopModels(_ context.Context) []api.ModelCapability {
 	return runner.FallbackModelsForAgent("agy", config.DefaultAgyModel)
 }
 

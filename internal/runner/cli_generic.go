@@ -30,9 +30,9 @@ func (a genericCLIAdapter) BuildCommand(run api.RunRecord, agentCfg config.Agent
 	}, nil
 }
 
-func (a genericCLIAdapter) ProbeCatalog(_ context.Context, _ string, _ []string, cfg config.AgentConfig) ([]api.ModelCapability, string, string, bool) {
+func (a genericCLIAdapter) ProbeCatalog(_ context.Context, _ string, _ []string, cfg config.AgentConfig) ([]api.ModelCapability, string, string, bool, error) {
 	defModel, defEffort := ResolveConfiguredDefaults(a.name, cfg)
-	return nil, defModel, defEffort, len(cfg.Models) > 0 || defModel != ""
+	return nil, defModel, defEffort, len(cfg.Models) > 0 || defModel != "", nil
 }
 
 type genericCLIParser struct{}

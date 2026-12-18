@@ -208,12 +208,28 @@ func MergeConfiguredModels(agent string, base []api.ModelCapability, cfg config.
 
 func FallbackModelsForAgent(agent, defaultModel string) []api.ModelCapability {
 	candidates := []string{}
-	if defaultModel != "" {
-		candidates = append(candidates, defaultModel)
+	if trimmed := strings.TrimSpace(defaultModel); trimmed != "" {
+		model, _ := SplitModelAndEffort(trimmed, "")
+		if agent == "agy" && model != "" {
+			model, _ = normalizeAgyDefaultModel(model, "")
+		}
+		if model != "" {
+			candidates = append(candidates, model)
+		}
 	}
 	switch agent {
 	case "agy":
-		for _, id := range []string{"gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.8-flash", "gemini-pro-orchestrator"} {
+		for _, id := range []string{
+			"gemini-4-hydrogen",
+			"gemini-4-carbon",
+			"gemini-4-argon",
+			"gemini-4-neon",
+			"gemini-3.8-flash",
+			"claude-opus-5-5",
+			"claude-sonnet-5-5",
+			"gemini-pro-orchestrator-neon",
+			"gemini-pro-orchestrator",
+		} {
 			if !sliceContains(candidates, id) {
 				candidates = append(candidates, id)
 			}

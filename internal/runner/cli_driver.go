@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultProbeCommandTimeout = 15 * time.Second
+	defaultProbeCommandTimeout = 20 * time.Second
 	maxRawStdoutCaptureBytes   = 64 * 1024
 	maxRawStderrCaptureBytes   = maxRawStdoutCaptureBytes
 )
@@ -63,7 +63,7 @@ type cliAdapter interface {
 	Name() string
 	BuildCommand(run api.RunRecord, cfg config.AgentConfig) (cliCommandSpec, error)
 	NewParser() cliOutputParser
-	ProbeCatalog(ctx context.Context, bin string, env []string, cfg config.AgentConfig) (models []api.ModelCapability, cfgModel, cfgEffort string, ok bool)
+	ProbeCatalog(ctx context.Context, bin string, env []string, cfg config.AgentConfig) (models []api.ModelCapability, cfgModel, cfgEffort string, ok bool, err error)
 	SupportsRemoteControlProbe() bool
 }
 
@@ -213,7 +213,7 @@ func (d *CLIDriver) Probe(ctx context.Context, cfg config.AgentConfig) (api.Agen
 
 	bin := resolveCLIBinary(d.agentName, cfg)
 	env := BuildBaseSanitizedEnv()
-	models, cfgModel, cfgEffort, probeOK := d.adapter.ProbeCatalog(ctx, bin, env, cfg)
+	models, cfgModel, cfgEffort, probeOK, probeErr := d.adapter.ProbeCatalog(ctx, bin, env, cfg)
 	if defModel == "" && cfgModel != "" {
 		defModel = cfgModel
 	}
@@ -256,7 +256,7 @@ func (d *CLIDriver) Probe(ctx context.Context, cfg config.AgentConfig) (api.Agen
 		DefaultEffort: defEffort,
 		CatalogStatus: status,
 		Models:        models,
-	}), nil
+	}), probeErr
 }
 
 // Execute runs a single CLI agent invocation with sanitized env, 0700 result sandbox,
@@ -575,11 +575,17 @@ func (d *CLIDriver) Execute(ctx context.Context, spec RunSpec, sink EventSink) R
 
 // RunCommandOutputBounded executes bin in an isolated process group / Job Object and returns stdout within timeout.
 func RunCommandOutputBounded(ctx context.Context, timeout time.Duration, env []string, bin string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if timeout <= 0 {
 		timeout = defaultProbeCommandTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := runCtx.Err(); err != nil {
+		return nil, err
+	}
 
 	cmd := exec.Command(bin, args...)
 	if len(env) > 0 {

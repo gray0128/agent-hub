@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,6 +46,62 @@ func TestACPHelperProcess(t *testing.T) {
 	writeLine := func(v interface{}) {
 		b, _ := json.Marshal(v)
 		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+
+	arg1 := os.Getenv("ACP_MOCK_ARG1")
+	arg2 := os.Getenv("ACP_MOCK_ARG2")
+	if arg1 == "models" || arg1 == "--help" {
+		logEvent(map[string]interface{}{
+			"event": "cli_catalog_exec",
+			"arg1":  arg1,
+			"arg2":  arg2,
+		})
+		switch mode {
+		case "agy":
+			_, _ = os.Stderr.WriteString("Fetching available models...\n")
+			_, _ = os.Stdout.WriteString(strings.Join([]string{
+				"gemini-4-neon-high\tGemini 4 Neon (High)",
+				"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+				"gemini-4-neon-low\tGemini 4 Neon (Low)",
+				"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+				"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+				"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+				"gemini-pro-orchestrator\tOrchestrator (Carbon)",
+			}, "\n") + "\n")
+			os.Exit(0)
+		case "agy_models_error":
+			_, _ = os.Stderr.WriteString("error getting token source: You are not logged into Antigravity.\n")
+			os.Exit(1)
+		case "agy_models_empty":
+			_, _ = os.Stderr.WriteString("Fetching available models...\n")
+			os.Exit(0)
+		case "codebuddy":
+			_, _ = os.Stdout.WriteString(strings.Join([]string{
+				"Usage: codebuddy [options]",
+				"  --model <model>   Model for the current session. Currently supported: (deepseek-v4.1-flash, glm-5.4, hy4std)",
+				"  --effort <level>  Reasoning effort level (low, high, max)",
+			}, "\n") + "\n")
+			os.Exit(0)
+		case "opencode_cli_models":
+			_, _ = os.Stdout.WriteString("opencode-go/deepseek-v4.1-flash\nopencode-go/claude-haiku-5-5\n")
+			os.Exit(0)
+		case "opencode_models_error":
+			_, _ = os.Stderr.WriteString("opencode models unavailable\n")
+			os.Exit(1)
+		case "omp_cli_models":
+			_, _ = os.Stdout.WriteString(`{"models":[{"provider":"cliproxyapi","id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","thinking":["low","high","max"]}]}` + "\n")
+			os.Exit(0)
+		}
+	}
+
+	if mode == "slow_eof_exit" || mode == "stubborn_eof" {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			logEvent(map[string]interface{}{"event": "sigterm_received"})
+			os.Exit(143)
+		}()
 	}
 
 	if mode == "env_dump" {
@@ -129,13 +187,13 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
-			if mode == "agy" {
+			if mode == "agy" || mode == "agy_models_error" || mode == "agy_models_empty" || mode == "agy_slow_exit_before_models" {
 				writeLine(map[string]interface{}{
 					"jsonrpc": "2.0",
 					"id":      msg.ID,
 					"result": map[string]interface{}{
 						"protocolVersion": 1,
-						"agentInfo":       map[string]interface{}{"name": "Antigravity ACP Server", "version": "1.5.24"},
+						"agentInfo":       map[string]interface{}{"name": "Antigravity ACP Server", "version": "1.6.0"},
 						"agentCapabilities": map[string]interface{}{
 							"loadSession":         true,
 							"sessionCapabilities": map[string]interface{}{"close": map[string]interface{}{}},
@@ -144,13 +202,37 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
-			if mode == "auth_required" {
+			if mode == "opencode_cli_models" || mode == "opencode_models_error" || mode == "omp_cli_models" || mode == "generic_no_delete" {
 				writeLine(map[string]interface{}{
 					"jsonrpc": "2.0",
 					"id":      msg.ID,
 					"result": map[string]interface{}{
 						"protocolVersion": 1,
-						"agentInfo":       map[string]interface{}{"name": "AuthRequiredACP", "version": "1.0.0"},
+						"agentInfo":       map[string]interface{}{"name": "NoInitModelsACP", "version": "1.0.0"},
+						"agentCapabilities": map[string]interface{}{
+							"loadSession": true,
+							"sessionCapabilities": map[string]interface{}{
+								"delete": false,
+							},
+						},
+					},
+				})
+				continue
+			}
+			if mode == "generic_with_delete" || mode == "auth_required" || mode == "session_new_eof" || mode == "session_new_timeout" || mode == "session_new_rpc_error" || mode == "session_new_method_not_found" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result": map[string]interface{}{
+						"protocolVersion": 1,
+						"agentInfo":       map[string]interface{}{"name": "DeletableSessionACP", "version": "1.0.0"},
+						"agentCapabilities": map[string]interface{}{
+							"loadSession": true,
+							"sessionCapabilities": map[string]interface{}{
+								"delete": map[string]interface{}{},
+								"close":  map[string]interface{}{},
+							},
+						},
 					},
 				})
 				continue
@@ -184,6 +266,29 @@ func TestACPHelperProcess(t *testing.T) {
 					"jsonrpc": "2.0",
 					"id":      msg.ID,
 					"error":   map[string]interface{}{"code": -32000, "message": "Authentication required"},
+				})
+				continue
+			}
+			if mode == "session_new_eof" {
+				os.Exit(1)
+			}
+			if mode == "session_new_timeout" {
+				time.Sleep(10 * time.Second)
+				continue
+			}
+			if mode == "session_new_rpc_error" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error":   map[string]interface{}{"code": -32603, "message": "internal server error during oauth refresh"},
+				})
+				continue
+			}
+			if mode == "session_new_method_not_found" {
+				writeLine(map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error":   map[string]interface{}{"code": -32601, "message": "Method not found"},
 				})
 				continue
 			}
@@ -228,35 +333,17 @@ func TestACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
-			if mode == "agy" {
+			if mode == "generic_with_delete" {
 				writeLine(map[string]interface{}{
 					"jsonrpc": "2.0",
 					"id":      msg.ID,
 					"result": map[string]interface{}{
 						"sessionId": activeSessionID,
 						"models": map[string]interface{}{
-							"currentModelId": "gemini-4-neon-high",
+							"currentModelId": "custom/model-1",
 							"availableModels": []map[string]interface{}{
-								{"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
-								{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
-								{"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
-								{"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"},
-								{"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
-								{"modelId": "gemini-pro-orchestrator", "name": "Orchestrator"},
+								{"modelId": "custom/model-1", "name": "Custom Model 1"},
 							},
-						},
-						"configOptions": []map[string]interface{}{
-							{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon", "options": []map[string]interface{}{
-								{"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
-								{"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
-								{"value": "gemini-pro-orchestrator", "name": "Orchestrator"},
-							}},
-							{"id": "thought_level", "name": "Thinking Level", "category": "thought_level", "type": "select", "currentValue": "high", "options": []map[string]interface{}{
-								{"value": "low", "name": "Low"},
-								{"value": "medium", "name": "Medium"},
-								{"value": "high", "name": "High"},
-								{"value": "xhigh", "name": "Extra"},
-							}},
 						},
 					},
 				})
@@ -328,6 +415,14 @@ func TestACPHelperProcess(t *testing.T) {
 					continue
 				}
 			}
+			writeLine(map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]interface{}{},
+			})
+
+		case "session/delete":
+			logEvent(map[string]interface{}{"event": "session_delete_received"})
 			writeLine(map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -555,6 +650,17 @@ func TestACPHelperProcess(t *testing.T) {
 			})
 		}
 	}
+	if mode == "slow_eof_exit" {
+		time.Sleep(650 * time.Millisecond)
+		logEvent(map[string]interface{}{"event": "clean_eof_exit"})
+	} else if mode == "stubborn_eof" {
+		time.Sleep(10 * time.Second)
+	} else if mode == "agy_slow_exit_before_models" {
+		logEvent(map[string]interface{}{"event": "acp_eof_waiting"})
+		time.Sleep(10 * time.Second)
+	} else if mode == "agy" {
+		logEvent(map[string]interface{}{"event": "acp_process_exiting"})
+	}
 	os.Exit(0)
 }
 
@@ -573,6 +679,8 @@ export GO_WANT_ACP_MOCK_SERVER=1
 export ACP_MOCK_MODE=%q
 export ACP_MOCK_LOG=%q
 export ACP_MOCK_GRANDCHILD_PID=%q
+export ACP_MOCK_ARG1="${1:-}"
+export ACP_MOCK_ARG2="${2:-}"
 exec %q -test.run=^TestACPHelperProcess$
 `, mode, logPath, gcPIDPath, testBin)
 	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
@@ -922,7 +1030,7 @@ func TestACPDriverLiveProbeFromEnv(t *testing.T) {
 	if rawArgs := strings.TrimSpace(os.Getenv("AHUB_LIVE_ACP_ARGS")); rawArgs != "" {
 		args = strings.Fields(rawArgs)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	drv := NewACPDriver("acp_live")
@@ -1013,10 +1121,19 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("wrapper test skipped on windows")
 	}
-	t.Parallel()
 	tmpDir := t.TempDir()
 
-	// 1. CodeBuddy ACP: bool multitask currentValue, session/new catalog + efforts, and sandbox/thought/mode set_config_option
+	// 1. CodeBuddy ACP: Probe uses initialize + non-persistent --help (NEVER session/new),
+	// while Execute still uses session/new + set_config_option.
+	cbCfgDir := filepath.Join(tmpDir, "cb-config")
+	if err := os.MkdirAll(cbCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cbCfgDir, "settings.json"), []byte(`{"model":"deepseek-v4.1-flash"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEBUDDY_CONFIG_DIR", cbCfgDir)
+
 	cbLog := filepath.Join(tmpDir, "cb.log")
 	cbWrapper := writeACPMockWrapper(t, tmpDir, "codebuddy", cbLog, "")
 	cbDrv := NewACPDriver("codebuddy")
@@ -1031,8 +1148,15 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	if !cbCap.Available || cbCap.DefaultModel != "deepseek-v4.1-flash" || len(cbCap.Models) != 3 {
 		t.Fatalf("unexpected codebuddy ACP cap: %+v", cbCap)
 	}
-	if len(cbCap.Models[0].Efforts) != 3 || cbCap.Models[2].ID != "no-reason" || len(cbCap.Models[2].Efforts) != 0 {
-		t.Fatalf("unexpected codebuddy per-model efforts: %+v", cbCap.Models)
+	if len(cbCap.Models[0].Efforts) != 3 {
+		t.Fatalf("unexpected codebuddy efforts from --help: %+v", cbCap.Models)
+	}
+	cbProbeLog, _ := os.ReadFile(cbLog)
+	if strings.Contains(string(cbProbeLog), `"method":"session/new"`) {
+		t.Fatalf("codebuddy probe must NEVER invoke session/new (leaks persistent empty .jsonl files), log=%s", string(cbProbeLog))
+	}
+	if !strings.Contains(string(cbProbeLog), `"arg1":"--help","arg2":"","event":"cli_catalog_exec"`) {
+		t.Fatalf("expected codebuddy probe to query --help catalog, log=%s", string(cbProbeLog))
 	}
 
 	cbRes := cbDrv.Execute(context.Background(), RunSpec{
@@ -1068,7 +1192,8 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 		t.Fatalf("did not expect sandbox mode to downgrade to interactive default, log=%s", string(cbLogText))
 	}
 
-	// 2. Agy ACP: expanded stem-effort derivation, session/close during probe, compound default split on execute
+	// 2. Agy ACP: Probe uses initialize (0 persistent sessions) -> exits ACP child -> runs `agy models`
+	// sequentially, NEVER invoking session/new.
 	agyLog := filepath.Join(tmpDir, "agy.log")
 	agyWrapper := writeACPMockWrapper(t, tmpDir, "agy", agyLog, "")
 	agyDrv := NewACPDriver("agy")
@@ -1081,18 +1206,156 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agy ACP probe failed: %v", err)
 	}
-	if !agyCap.Available || agyCap.DefaultModel != "gemini-4-neon" || agyCap.DefaultEffort != "high" || len(agyCap.Models) != 3 {
+	if !agyCap.Available || agyCap.DefaultModel != "gemini-4-neon" || agyCap.DefaultEffort != "high" || len(agyCap.Models) != 4 {
 		t.Fatalf("unexpected agy ACP cap: %+v", agyCap)
 	}
-	if len(agyCap.Models[0].Efforts) != 3 || len(agyCap.Models[1].Efforts) != 2 || len(agyCap.Models[2].Efforts) != 0 {
-		t.Fatalf("expected per-model efforts [neon=3, carbon=2, orchestrator=0], got %+v", agyCap.Models)
+	if len(agyCap.Models[0].Efforts) != 3 || len(agyCap.Models[1].Efforts) != 2 || len(agyCap.Models[2].Efforts) != 0 || agyCap.Models[2].ID != "gemini-pro-orchestrator-neon" || len(agyCap.Models[3].Efforts) != 0 {
+		t.Fatalf("expected per-model efforts [neon=3, carbon=2, orchestrator-neon=0, orchestrator=0], got %+v", agyCap.Models)
 	}
-	agyLogText, _ := os.ReadFile(agyLog)
-	if !strings.Contains(string(agyLogText), `"event":"session_close_received"`) {
-		t.Fatalf("expected session/close invoked during agy probe, log=%s", string(agyLogText))
+	agyLogText := string(mustReadFile(t, agyLog))
+	if strings.Contains(agyLogText, `"method":"session/new"`) {
+		t.Fatalf("agy probe must NEVER invoke session/new (leaks persistent empty conversations), log=%s", agyLogText)
+	}
+	exitIdx := strings.Index(agyLogText, `"event":"acp_process_exiting"`)
+	modelsIdx := strings.Index(agyLogText, `"arg1":"models","arg2":"","event":"cli_catalog_exec"`)
+	if exitIdx < 0 || modelsIdx < 0 || exitIdx > modelsIdx {
+		t.Fatalf("expected agy acp process to exit BEFORE agy models executes, log=%s", agyLogText)
 	}
 
-	// 3. Unauthenticated ACP server (-32000 on session/new) surfaces Available=false fallback
+	// 2b. Agy models error or empty output fails probe (triggers daemon backoff instead of poisoning 30m cache).
+	agyErrWrapper := writeACPMockWrapper(t, tmpDir, "agy_models_error", "", "")
+	agyErrCap, _, err := NewACPDriver("agy").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  agyErrWrapper,
+	})
+	if err == nil || agyErrCap.Available || agyErrCap.CatalogStatus != "fallback" {
+		t.Fatalf("expected agy models error to fail probe with fallback, got cap=%+v err=%v", agyErrCap, err)
+	}
+
+	agyEmptyWrapper := writeACPMockWrapper(t, tmpDir, "agy_models_empty", "", "")
+	agyEmptyCap, _, err := NewACPDriver("agy").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  agyEmptyWrapper,
+	})
+	if err == nil || agyEmptyCap.Available || agyEmptyCap.CatalogStatus != "fallback" {
+		t.Fatalf("expected empty agy models output to fail probe with fallback, got cap=%+v err=%v", agyEmptyCap, err)
+	}
+
+	// 3. OpenCode & OMP ACP probes use non-persistent CLI model listing (NEVER session/new).
+	ocLog := filepath.Join(tmpDir, "oc.log")
+	ocWrapper := writeACPMockWrapper(t, tmpDir, "opencode_cli_models", ocLog, "")
+	ocCap, _, err := NewACPDriver("opencode").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  ocWrapper,
+	})
+	if err != nil || !ocCap.Available || len(ocCap.Models) != 2 || ocCap.Models[0].ID != "opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("unexpected opencode ACP cap: cap=%+v err=%v", ocCap, err)
+	}
+	if strings.Contains(string(mustReadFile(t, ocLog)), `"method":"session/new"`) {
+		t.Fatalf("opencode probe must NEVER invoke session/new, log=%s", string(mustReadFile(t, ocLog)))
+	}
+
+	ocErrWrapper := writeACPMockWrapper(t, tmpDir, "opencode_models_error", "", "")
+	ocErrCap, _, err := NewACPDriver("opencode").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  ocErrWrapper,
+	})
+	if err == nil || ocErrCap.Available || ocErrCap.CatalogStatus != "fallback" {
+		t.Fatalf("expected opencode models failure to return fallback+error, got cap=%+v err=%v", ocErrCap, err)
+	}
+
+	// 3b. Cancelled context during ACP teardown must abort cleanly and NEVER spawn `agy models`.
+	abortedLog := filepath.Join(tmpDir, "agy-aborted.log")
+	abortedWrapper := writeACPMockWrapper(t, tmpDir, "agy_slow_exit_before_models", abortedLog, "")
+	abortedDrv := NewACPDriver("agy")
+	abortedDrv.probeExitGrace = 2 * time.Second
+	abortedCtx, cancelAborted := context.WithCancel(context.Background())
+	defer cancelAborted()
+
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, readErr := os.ReadFile(abortedLog); readErr == nil && strings.Contains(string(raw), `"event":"acp_eof_waiting"`) {
+				cancelAborted()
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cancelAborted()
+	}()
+
+	abortedCap, _, err := abortedDrv.ProbeWithInfo(abortedCtx, config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  abortedWrapper,
+	})
+	<-cancelDone
+	if err == nil || !strings.Contains(err.Error(), "catalog probe aborted") {
+		t.Fatalf("expected post-cleanup catalog probe aborted error, got cap=%+v err=%v", abortedCap, err)
+	}
+	if abortedCap.Available || abortedCap.CatalogStatus != "fallback" {
+		t.Fatalf("expected cancelled probe context to return fallback, got cap=%+v", abortedCap)
+	}
+	abortedLogText := string(mustReadFile(t, abortedLog))
+	if !strings.Contains(abortedLogText, `"event":"acp_eof_waiting"`) {
+		t.Fatalf("expected probe to finish initialize and enter stdin-EOF teardown before cancel, log=%s", abortedLogText)
+	}
+	if strings.Contains(abortedLogText, `"event":"cli_catalog_exec"`) {
+		t.Fatalf("cancelled probe context must NEVER spawn CLI catalog binary (`agy models`), log=%s", abortedLogText)
+	}
+
+	ompLog := filepath.Join(tmpDir, "omp.log")
+	ompWrapper := writeACPMockWrapper(t, tmpDir, "omp_cli_models", ompLog, "")
+	ompCap, _, err := NewACPDriver("omp").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  ompWrapper,
+	})
+	if err != nil || !ompCap.Available || len(ompCap.Models) != 1 || ompCap.Models[0].ID != "cliproxyapi/deepseek-v4.1-flash" {
+		t.Fatalf("unexpected omp ACP cap: cap=%+v err=%v", ompCap, err)
+	}
+	if strings.Contains(string(mustReadFile(t, ompLog)), `"method":"session/new"`) {
+		t.Fatalf("omp probe must NEVER invoke session/new, log=%s", string(mustReadFile(t, ompLog)))
+	}
+
+	// 4. Generic ACP server WITHOUT sessionCapabilities.delete must NEVER call session/new during Probe.
+	noDelLog := filepath.Join(tmpDir, "nodel.log")
+	noDelWrapper := writeACPMockWrapper(t, tmpDir, "generic_no_delete", noDelLog, "")
+	noDelCap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  noDelWrapper,
+		Models:   []string{"custom/static-1"},
+	})
+	if err != nil || !noDelCap.Available || noDelCap.CatalogStatus != "ready" || len(noDelCap.Models) != 1 {
+		t.Fatalf("unexpected generic non-deletable ACP cap: cap=%+v err=%v", noDelCap, err)
+	}
+	if strings.Contains(string(mustReadFile(t, noDelLog)), `"method":"session/new"`) {
+		t.Fatalf("generic ACP without sessionCapabilities.delete must NEVER call session/new, log=%s", string(mustReadFile(t, noDelLog)))
+	}
+
+	// 5. Generic ACP server WITH sessionCapabilities.delete calls session/new and cleans up with session/delete.
+	delLog := filepath.Join(tmpDir, "del.log")
+	delWrapper := writeACPMockWrapper(t, tmpDir, "generic_with_delete", delLog, "")
+	delCap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(context.Background(), config.AgentConfig{
+		Enabled:  true,
+		Protocol: config.AgentProtocolACP,
+		Command:  delWrapper,
+	})
+	if err != nil || !delCap.Available || len(delCap.Models) != 1 || delCap.Models[0].ID != "custom/model-1" {
+		t.Fatalf("unexpected generic deletable ACP cap: cap=%+v err=%v", delCap, err)
+	}
+	if !strings.Contains(string(mustReadFile(t, delLog)), `"event":"session_delete_received"`) {
+		t.Fatalf("expected session/delete cleanup for deletable generic ACP probe, log=%s", string(mustReadFile(t, delLog)))
+	}
+
+	// 6. Unauthenticated deletable generic ACP server (-32000 on session/new) surfaces Available=false fallback.
 	authWrapper := writeACPMockWrapper(t, tmpDir, "auth_required", "", "")
 	authCap, _, err := NewACPDriver("qwen").ProbeWithInfo(context.Background(), config.AgentConfig{
 		Enabled:  true,
@@ -1102,6 +1365,15 @@ func TestACPDriverSessionCatalogCodeBuddyAgyAndAuthFailure(t *testing.T) {
 	if err == nil || authCap.Available || authCap.CatalogStatus != "fallback" {
 		t.Fatalf("expected -32000 auth error to mark probe unavailable/fallback, got cap=%+v err=%v", authCap, err)
 	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return b
 }
 
 func TestACPDriverSelectSandboxMode(t *testing.T) {
@@ -1283,5 +1555,305 @@ func TestACPDriverSandboxRejectionFailsClosedWithoutNativeSessionID(t *testing.T
 	logText, _ := os.ReadFile(logPath)
 	if strings.Contains(string(logText), "unexpected_prompt_after_sandbox_reject") {
 		t.Fatalf("session/prompt should not be called after sandbox rejection, log=%s", string(logText))
+	}
+}
+
+func TestACPDriverProbeCleanEOFExitDoesNotSendSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGTERM probe test skipped on windows")
+	}
+	t.Parallel()
+
+	t.Run("clean_eof_exit_within_grace_avoids_sigterm", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		logPath := filepath.Join(tmpDir, "slow-eof.log")
+		wrapper := writeACPMockWrapper(t, tmpDir, "slow_eof_exit", logPath, "")
+
+		drv := NewACPDriver("agy")
+		cap, _, err := drv.ProbeWithInfo(context.Background(), config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		if err != nil {
+			t.Fatalf("ProbeWithInfo failed: %v", err)
+		}
+		if !cap.Available || cap.CatalogStatus != "ready" {
+			t.Fatalf("unexpected capability: %+v", cap)
+		}
+
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read helper log: %v", err)
+		}
+		logText := string(raw)
+		if strings.Contains(logText, `"event":"sigterm_received"`) {
+			t.Fatalf("expected clean EOF exit without SIGTERM, got log:\n%s", logText)
+		}
+		if !strings.Contains(logText, `"event":"clean_eof_exit"`) {
+			t.Fatalf("expected child to finish clean EOF teardown, got log:\n%s", logText)
+		}
+	})
+
+	t.Run("stubborn_eof_escalates_to_sigterm_within_bound", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		logPath := filepath.Join(tmpDir, "stubborn-eof.log")
+		wrapper := writeACPMockWrapper(t, tmpDir, "stubborn_eof", logPath, "")
+
+		drv := NewACPDriver("agy")
+		drv.probeExitGrace = 100 * time.Millisecond
+		start := time.Now()
+		cap, _, err := drv.ProbeWithInfo(context.Background(), config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ProbeWithInfo failed: %v", err)
+		}
+		if !cap.Available || cap.CatalogStatus != "ready" {
+			t.Fatalf("unexpected capability: %+v", cap)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("expected stubborn child to be terminated promptly after probeExitGrace, took %s", elapsed)
+		}
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read helper log: %v", err)
+		}
+		if !strings.Contains(string(raw), `"event":"sigterm_received"`) {
+			t.Fatalf("expected SIGTERM escalation for stubborn child, got log:\n%s", string(raw))
+		}
+	})
+}
+
+func TestACPDriverProbeSessionNewErrorsAndMethodNotFound(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("wrapper test skipped on windows")
+	}
+	t.Parallel()
+
+	t.Run("session_new_eof_returns_fallback_and_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		wrapper := writeACPMockWrapper(t, tmpDir, "session_new_eof", "", "")
+
+		cap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(context.Background(), config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		if err == nil {
+			t.Fatalf("expected error on session/new EOF, got cap=%+v", cap)
+		}
+		if cap.Available || cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected Available=false and CatalogStatus=fallback on session/new EOF, got %+v", cap)
+		}
+	})
+
+	t.Run("session_new_timeout_returns_fallback_and_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		wrapper := writeACPMockWrapper(t, tmpDir, "session_new_timeout", "", "")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		cap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(ctx, config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		if err == nil {
+			t.Fatalf("expected timeout error on hung session/new, got cap=%+v", cap)
+		}
+		if cap.Available || cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected Available=false and CatalogStatus=fallback on session/new timeout, got %+v", cap)
+		}
+	})
+
+	t.Run("session_new_internal_rpc_error_returns_fallback_and_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		wrapper := writeACPMockWrapper(t, tmpDir, "session_new_rpc_error", "", "")
+
+		cap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(context.Background(), config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		if err == nil || !strings.Contains(err.Error(), "-32603") {
+			t.Fatalf("expected -32603 RPC error from session/new, got cap=%+v err=%v", cap, err)
+		}
+		if cap.Available || cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected Available=false and CatalogStatus=fallback on -32603 RPC error, got %+v", cap)
+		}
+	})
+
+	t.Run("session_new_method_not_found_is_tolerated", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		wrapper := writeACPMockWrapper(t, tmpDir, "session_new_method_not_found", "", "")
+
+		cap, _, err := NewACPDriver("custom-acp").ProbeWithInfo(context.Background(), config.AgentConfig{
+			Enabled:  true,
+			Protocol: config.AgentProtocolACP,
+			Command:  wrapper,
+		})
+		if err != nil {
+			t.Fatalf("expected -32601 Method not found to be tolerated, got err=%v", err)
+		}
+		if !cap.Available || cap.CatalogStatus != "ready" {
+			t.Fatalf("expected Available=true and CatalogStatus=ready when server returns -32601, got %+v", cap)
+		}
+	})
+}
+
+func TestACPDriverExecuteCleanEOFExitDoesNotSendSIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGTERM execute test skipped on windows")
+	}
+	t.Parallel()
+
+	t.Run("clean_eof_exit_within_grace_avoids_sigterm", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		logPath := filepath.Join(tmpDir, "exec-slow-eof.log")
+		wrapper := writeACPMockWrapper(t, tmpDir, "slow_eof_exit", logPath, "")
+
+		res := NewACPDriver("agy").Execute(context.Background(), RunSpec{
+			Run: api.RunRecord{
+				ID:         "run_exec_slow_eof",
+				Agent:      "agy",
+				Workdir:    tmpDir,
+				Sandbox:    false,
+				Prompt:     "Finish cleanly",
+				TimeoutSec: 15,
+			},
+			AgentName:   "agy",
+			AgentConfig: config.AgentConfig{Enabled: true, Protocol: config.AgentProtocolACP, Command: wrapper},
+			Workdir:     tmpDir,
+		}, nil)
+		if res.Status != "done" {
+			t.Fatalf("expected done, got %+v", res)
+		}
+
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read helper log: %v", err)
+		}
+		logText := string(raw)
+		if strings.Contains(logText, `"event":"sigterm_received"`) {
+			t.Fatalf("expected Execute clean EOF exit without SIGTERM, got log:\n%s", logText)
+		}
+		if !strings.Contains(logText, `"event":"clean_eof_exit"`) {
+			t.Fatalf("expected Execute child to finish clean EOF teardown, got log:\n%s", logText)
+		}
+	})
+
+	t.Run("stubborn_eof_escalates_to_sigterm_within_bound", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		logPath := filepath.Join(tmpDir, "exec-stubborn-eof.log")
+		wrapper := writeACPMockWrapper(t, tmpDir, "stubborn_eof", logPath, "")
+
+		drv := NewACPDriver("agy")
+		drv.cleanExitGrace = 100 * time.Millisecond
+		start := time.Now()
+		res := drv.Execute(context.Background(), RunSpec{
+			Run: api.RunRecord{
+				ID:         "run_exec_stubborn_eof",
+				Agent:      "agy",
+				Workdir:    tmpDir,
+				Sandbox:    false,
+				Prompt:     "Finish stubbornly",
+				TimeoutSec: 15,
+			},
+			AgentName:   "agy",
+			AgentConfig: config.AgentConfig{Enabled: true, Protocol: config.AgentProtocolACP, Command: wrapper},
+			Workdir:     tmpDir,
+		}, nil)
+		elapsed := time.Since(start)
+		if res.Status != "done" {
+			t.Fatalf("expected done, got %+v", res)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("expected stubborn Execute child terminated promptly after cleanExitGrace, took %s", elapsed)
+		}
+
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read helper log: %v", err)
+		}
+		if !strings.Contains(string(raw), `"event":"sigterm_received"`) {
+			t.Fatalf("expected SIGTERM escalation for stubborn Execute child, got log:\n%s", string(raw))
+		}
+	})
+}
+
+func TestNonPersistentACPCatalogHelpers(t *testing.T) {
+	t.Parallel()
+
+	// 1. RunCommandOutputBounded with cancelled context must never spawn child.
+	tmpDir := t.TempDir()
+	marker := filepath.Join(tmpDir, "spawned.txt")
+	if runtime.GOOS != "windows" {
+		script := filepath.Join(tmpDir, "touch-marker.sh")
+		if err := os.WriteFile(script, []byte("#!/usr/bin/env bash\necho ran > "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := RunCommandOutputBounded(cancelledCtx, time.Second, BuildBaseSanitizedEnv(), script); err == nil {
+			t.Fatal("expected error for already-cancelled context")
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("expected cancelled context to skip spawning command, but marker exists: %v", err)
+		}
+	}
+
+	// 2. knownACPCatalogKind resolves agentName and binary basename (including Windows extensions).
+	if got := knownACPCatalogKind("custom-agent", "/usr/local/bin/agy.exe"); got != "agy" {
+		t.Fatalf("expected basename agy.exe -> agy, got %q", got)
+	}
+	if got := knownACPCatalogKind("agy-desktop", "/Users/demo/.local/bin/ahub"); got != "" {
+		t.Fatalf("expected agy-desktop -> empty kind, got %q", got)
+	}
+
+	// 3. acpCapabilityEnabled rejects empty/null/false and accepts object/true.
+	for _, falsy := range []string{"", " ", "null", "false"} {
+		if acpCapabilityEnabled(json.RawMessage(falsy)) {
+			t.Fatalf("expected acpCapabilityEnabled(%q) == false", falsy)
+		}
+	}
+	for _, truthy := range []string{"{}", "true"} {
+		if !acpCapabilityEnabled(json.RawMessage(truthy)) {
+			t.Fatalf("expected acpCapabilityEnabled(%q) == true", truthy)
+		}
+	}
+
+	// 4. loadCodeBuddySettingsDefaults supports reasoningEffort and last-wins env lookup.
+	cbFirst := filepath.Join(tmpDir, "cb-first")
+	cbLast := filepath.Join(tmpDir, "cb-last")
+	if err := os.MkdirAll(cbFirst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cbLast, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cbFirst, "settings.json"), []byte(`{"model":"old-model","effort":"low"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cbLast, "settings.json"), []byte(`{"model":"custom-unlisted-model","reasoningEffort":"xhigh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defModel, defEffort := loadCodeBuddySettingsDefaults([]string{
+		"CODEBUDDY_CONFIG_DIR=" + cbFirst,
+		"codebuddy_config_dir=" + cbLast,
+	})
+	if defModel != "custom-unlisted-model" || defEffort != "xhigh" {
+		t.Fatalf("expected last-wins settings (custom-unlisted-model, xhigh), got (%q, %q)", defModel, defEffort)
 	}
 }

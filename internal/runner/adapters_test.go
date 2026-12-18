@@ -699,3 +699,88 @@ func TestTruncateStrLinkAndBacktickSafe(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIDriverProbeDistinguishesStaticFallbackFromDynamicFailure(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("codex_generic_static_fallback_returns_nil_error", func(t *testing.T) {
+		t.Parallel()
+		cap, probeErr := NewCLIDriver("codex").Probe(context.Background(), config.AgentConfig{
+			Enabled: true,
+			Command: exe,
+		})
+		if probeErr != nil {
+			t.Fatalf("expected nil error for static genericCLIAdapter fallback, got %v", probeErr)
+		}
+		if !cap.Available || cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected available=true catalog_status=fallback, got %+v", cap)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	t.Run("pi_command_failure_returns_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		failPi := filepath.Join(tmpDir, "fail-pi.sh")
+		if err := os.WriteFile(failPi, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cap, probeErr := NewCLIDriver("pi").Probe(context.Background(), config.AgentConfig{
+			Enabled: true,
+			Command: failPi,
+		})
+		if probeErr == nil {
+			t.Fatalf("expected non-nil error for failing pi --list-models probe, got cap=%+v", cap)
+		}
+		if !cap.Available || cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected available=true catalog_status=fallback on failing pi probe, got %+v", cap)
+		}
+	})
+
+	t.Run("pi_empty_output_returns_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		emptyPi := filepath.Join(tmpDir, "empty-pi.sh")
+		if err := os.WriteFile(emptyPi, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cap, probeErr := NewCLIDriver("pi").Probe(context.Background(), config.AgentConfig{
+			Enabled: true,
+			Command: emptyPi,
+		})
+		if probeErr == nil {
+			t.Fatalf("expected non-nil error for empty pi --list-models output, got cap=%+v", cap)
+		}
+		if cap.CatalogStatus != "fallback" {
+			t.Fatalf("expected catalog_status=fallback on empty pi output, got %+v", cap)
+		}
+	})
+
+	t.Run("pi_valid_output_returns_ready_nil_error", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		okPi := filepath.Join(tmpDir, "ok-pi.sh")
+		script := "#!/bin/sh\nprintf 'provider model context max-out thinking\\nopenai gpt-5 128k 16k yes\\n'\n"
+		if err := os.WriteFile(okPi, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cap, probeErr := NewCLIDriver("pi").Probe(context.Background(), config.AgentConfig{
+			Enabled: true,
+			Command: okPi,
+		})
+		if probeErr != nil {
+			t.Fatalf("expected nil error for valid pi probe, got %v", probeErr)
+		}
+		if !cap.Available || cap.CatalogStatus != "ready" || len(cap.Models) != 1 || cap.Models[0].ID != "openai/gpt-5" {
+			t.Fatalf("unexpected valid pi capability: %+v", cap)
+		}
+	})
+}

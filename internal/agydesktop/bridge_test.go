@@ -37,16 +37,17 @@ func TestAgyDesktopACPHelperProcess(t *testing.T) {
 	fs := flag.NewFlagSet("helper-acp", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var socketPath, projectsDir string
-	var allowSandbox bool
+	var allowSandbox, useDefaultProbe bool
 	fs.StringVar(&socketPath, "socket", "", "uds path")
 	fs.StringVar(&projectsDir, "projects-dir", "", "projects dir")
 	fs.BoolVar(&allowSandbox, "allow-desktop-policy-on-sandbox", false, "allow sandbox")
+	fs.BoolVar(&useDefaultProbe, "default-probe", false, "use default ProbeModels")
 	if err := fs.Parse(os.Args[helperIdx+1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "helper flag parse error: %v\n", err)
 		os.Exit(2)
 	}
 
-	srv := NewACPServer(ACPServerOptions{
+	opts := ACPServerOptions{
 		Bridge:                      NewUDSBridgeClient(socketPath),
 		Version:                     "test-v1",
 		AllowDesktopPolicyOnSandbox: allowSandbox,
@@ -56,12 +57,15 @@ func TestAgyDesktopACPHelperProcess(t *testing.T) {
 		ResolveProject: func(cwd string) (runner.AgyProjectMatch, bool) {
 			return runner.ResolveAgyProjectFromDir(cwd, projectsDir)
 		},
-		ProbeModels: func(_ context.Context) []api.ModelCapability {
-			return runner.FallbackModelsForAgent("agy", config.DefaultAgyModel)
-		},
 		RunIDFunc: func() string { return strings.TrimSpace(os.Getenv("AHUB_RUN_ID")) },
 		Stderr:    os.Stderr,
-	})
+	}
+	if !useDefaultProbe {
+		opts.ProbeModels = func(_ context.Context) []api.ModelCapability {
+			return runner.FallbackModelsForAgent("agy", config.DefaultAgyModel)
+		}
+	}
+	srv := NewACPServer(opts)
 	if err := srv.Serve(context.Background(), os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "helper serve error: %v\n", err)
 		os.Exit(1)
@@ -671,5 +675,122 @@ func TestUnusedExecHelperGuard(t *testing.T) {
 	// Sanity check that helper binary path exists cleanly.
 	if _, err := exec.LookPath("sh"); err != nil && runtime.GOOS != "windows" {
 		t.Fatalf("sh missing: %v", err)
+	}
+}
+
+func TestAgyDesktopDefaultInitializeNeverSpawnsAgyCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix UDS and shell PATH test skipped on windows")
+	}
+
+	tmpDir := t.TempDir()
+	fakeBinDir := filepath.Join(tmpDir, "bin")
+	appDataDir := filepath.Join(tmpDir, "appdata")
+	projectsDir := filepath.Join(tmpDir, "projects")
+	wsExact := filepath.Join(tmpDir, "repo-main")
+	for _, d := range []string{fakeBinDir, appDataDir, wsExact} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	markerFile := filepath.Join(tmpDir, "agy-spawned.log")
+	fakeAgy := filepath.Join(fakeBinDir, "agy")
+	fakeScript := "#!/bin/sh\necho \"spawned $*\" >> \"" + markerFile + "\"\nprintf 'gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n'\n"
+	if err := os.WriteFile(fakeAgy, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const projectUUID = "22222222-3333-4444-5555-666666666666"
+	writeTestAgyProject(t, projectsDir, projectUUID, wsExact)
+
+	backend := newMockDesktopBackend(appDataDir)
+	backend.onSend = func(b *mockDesktopBackend, convID, _, model, prompt string) {
+		go func() {
+			b.appendTranscriptRow(convID, map[string]interface{}{
+				"type":    "USER_INPUT",
+				"status":  "DONE",
+				"content": prompt,
+			})
+			b.appendTranscriptRow(convID, map[string]interface{}{
+				"type":    "PLANNER_RESPONSE",
+				"status":  "DONE",
+				"model":   model,
+				"content": "OK:" + model,
+			})
+			b.setRunState(convID, "RUN_STATE_IDLE")
+		}()
+	}
+
+	sockPath, _, _ := startTestSidecar(t, backend)
+
+	wrapper := writeACPHelperWrapper(t, tmpDir)
+	drv := runner.NewACPDriver(AgentName)
+	agentCfg := config.AgentConfig{
+		Enabled:      true,
+		Protocol:     config.AgentProtocolACP,
+		Command:      wrapper,
+		Args:         []string{"--helper-acp", "--default-probe", "--socket", sockPath, "--projects-dir", projectsDir},
+		DefaultModel: DefaultModelSpec,
+	}
+
+	// 1. Probe (initialize) must not spawn agy CLI and must still expose the Antigravity model family.
+	cap, _, err := drv.ProbeWithInfo(context.Background(), agentCfg)
+	if err != nil {
+		t.Fatalf("ProbeWithInfo failed: %v", err)
+	}
+	if raw, readErr := os.ReadFile(markerFile); readErr == nil {
+		t.Fatalf("expected zero agy CLI executions during agy-desktop Probe, got:\n%s", string(raw))
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatalf("unexpected error checking agy marker file: %v", readErr)
+	}
+	if !cap.Available || cap.CatalogStatus != "ready" || len(cap.Models) == 0 {
+		t.Fatalf("unexpected capability from default agy-desktop probe: %+v", cap)
+	}
+	if cap.Models[0].ID != "gemini-4-hydrogen" {
+		t.Fatalf("expected first fallback model gemini-4-hydrogen, got %q", cap.Models[0].ID)
+	}
+	gotIDs := make(map[string]bool, len(cap.Models))
+	for _, m := range cap.Models {
+		gotIDs[m.ID] = true
+	}
+	for _, wantID := range []string{
+		"gemini-4-hydrogen",
+		"gemini-4-carbon",
+		"gemini-4-argon",
+		"gemini-4-neon",
+		"gemini-3.8-flash",
+		"claude-opus-5-5",
+		"claude-sonnet-5-5",
+		"gemini-pro-orchestrator",
+	} {
+		if !gotIDs[wantID] {
+			t.Fatalf("expected default agy-desktop catalog to include %q, got %+v", wantID, cap.Models)
+		}
+	}
+
+	// 2. Execute (initialize + session/new + session/prompt) must also not spawn agy CLI.
+	res := drv.Execute(context.Background(), runner.RunSpec{
+		Run: api.RunRecord{
+			ID:         "run_no_agy_spawn",
+			Agent:      AgentName,
+			Workdir:    wsExact,
+			Sandbox:    false,
+			Prompt:     "hello",
+			TimeoutSec: 15,
+		},
+		AgentName:   AgentName,
+		AgentConfig: agentCfg,
+		Workdir:     wsExact,
+	}, nil)
+	if res.Status != "done" {
+		t.Fatalf("expected Execute done, got %+v", res)
+	}
+
+	if raw, err := os.ReadFile(markerFile); err == nil {
+		t.Fatalf("expected zero agy CLI executions during agy-desktop Probe and Execute, got:\n%s", string(raw))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected error checking agy marker file: %v", err)
 	}
 }

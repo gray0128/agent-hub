@@ -39,13 +39,15 @@ type Daemon struct {
 	handshakeTimeout     time.Duration
 	pingIntervalOverride time.Duration
 	pingTimeout          time.Duration
-	workspaceScanTimeout time.Duration
-	workspaceScanFn      func(roots, skipDirs []string) []api.WorkspaceEntry
-	catalogProbeTimeout  time.Duration
-	catalogCacheTTL      time.Duration
-	catalogFallbackRetry time.Duration
-	orphanResultTempDir  string
-	orphanResultMaxAge   time.Duration
+	workspaceScanTimeout   time.Duration
+	workspaceScanFn        func(roots, skipDirs []string) []api.WorkspaceEntry
+	catalogProbeTimeout    time.Duration
+	catalogCacheTTL        time.Duration
+	catalogFallbackRetry   time.Duration
+	probeAgentFn           func(ctx context.Context, name string, cfg config.AgentConfig) (api.AgentCapability, error)
+	lookupAgentAvailableFn func(name string, cfg config.AgentConfig) bool
+	orphanResultTempDir    string
+	orphanResultMaxAge     time.Duration
 
 	reconnectBaseBackoff    time.Duration
 	reconnectMaxBackoff     time.Duration
@@ -63,8 +65,18 @@ type Daemon struct {
 	cachedWorkspacesSeq uint64
 	scanInFlight        bool
 	cachedAgentCaps     map[string]api.AgentCapability
+	cachedAgentMeta     map[string]agentCatalogMeta
 	cachedCapsAt        time.Time
+	cachedCapsSeq       uint64
+	capCacheEpoch       uint64
 	capRefreshInFlight  bool
+	activeRunGroups     map[string]int
+	inFlightProbeGroups map[string]chan struct{}
+	capLoopRunning      bool
+	capLoopCtx          context.Context
+	capLoopDone         chan struct{}
+	capWakeCh           chan struct{}
+	capLoopWg           sync.WaitGroup
 	draining            bool
 	reloadCh            chan struct{}
 	claimMu             sync.Mutex
@@ -89,7 +101,11 @@ func New(cfg *config.NodeConfig, token, version string) *Daemon {
 		catalogFallbackRetry: defaultCatalogFallbackRetry,
 		activeDirs:           make(map[string]struct{}),
 		activeRuns:           make(map[string]context.CancelFunc),
+		activeRunGroups:      make(map[string]int),
+		inFlightProbeGroups:  make(map[string]chan struct{}),
 		cachedAgentCaps:      make(map[string]api.AgentCapability),
+		cachedAgentMeta:      make(map[string]agentCatalogMeta),
+		capWakeCh:            make(chan struct{}, 1),
 		reloadCh:             make(chan struct{}),
 	}
 	d.batcher = NewEventBatcher(250*time.Millisecond, 100, d.sendEventBatch)
@@ -134,6 +150,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	backoff := baseBackoff
 	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer d.capLoopWg.Wait()
 	defer cancelServe()
 
 	go func() {
@@ -314,7 +331,9 @@ func (d *Daemon) scanWorkspacesBounded(ctx context.Context) ([]api.WorkspaceEntr
 func (d *Daemon) invalidateCachedCapabilities() {
 	d.mu.Lock()
 	d.cachedAgentCaps = make(map[string]api.AgentCapability)
+	d.cachedAgentMeta = make(map[string]agentCatalogMeta)
 	d.cachedCapsAt = time.Time{}
+	d.capCacheEpoch++
 	d.mu.Unlock()
 }
 
@@ -328,7 +347,7 @@ func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	caps := d.probeCapabilities()
+	caps, capsSeq := d.probeCapabilitiesWithSeq()
 
 	conn, err := d.client.DialWebSocket(ctx, "/ws/node")
 	if err != nil {
@@ -373,12 +392,17 @@ func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("unexpected handshake frame type %q", welcome.Type)
 	}
 
-	var lateWs []api.WorkspaceEntry
+	var lateRefresh bool
+	var refreshWs []api.WorkspaceEntry
 	d.mu.Lock()
 	d.conn = conn
 	d.connNonce = nonce
 	if !freshScan && d.cachedWorkspacesSeq != scanSeq {
-		lateWs = cloneWorkspaces(d.cachedWorkspaces)
+		lateRefresh = true
+		refreshWs = cloneWorkspaces(d.cachedWorkspaces)
+	} else if d.cachedCapsSeq != capsSeq {
+		lateRefresh = true
+		refreshWs = cloneWorkspaces(workspaces)
 	}
 	d.mu.Unlock()
 
@@ -391,9 +415,9 @@ func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 		d.mu.Unlock()
 	}()
 
-	if lateWs != nil {
-		d.sendHelloRefresh(conn, nonce, lateWs)
-		workspaces = lateWs
+	if lateRefresh {
+		d.sendHelloRefresh(conn, nonce, refreshWs)
+		workspaces = refreshWs
 	}
 
 	fmt.Fprintf(os.Stderr, "[ahub node] connected as %s (workspaces=%d, pending=%v)\n", d.cfg.NodeID, len(workspaces), welcome.HasPendingRuns)
@@ -415,7 +439,7 @@ func (d *Daemon) connectAndServeSession(ctx context.Context) (bool, error) {
 
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
-	go d.runCatalogRefreshLoop(sessionCtx)
+	d.ensureCatalogRefreshLoop(ctx)
 	pingErrCh := make(chan error, 1)
 
 	go func() {
@@ -509,6 +533,8 @@ func (d *Daemon) claimAndSpawn(ctx context.Context, nonce string) {
 
 func (d *Daemon) trySpawnRun(parentCtx context.Context, run api.RunRecord) {
 	cleanDir := filepath.Clean(run.Workdir)
+	agentCfg := d.cfg.Agents[run.Agent]
+	runGroup := probeGroupKey(run.Agent, agentCfg)
 
 	d.mu.Lock()
 	if d.draining {
@@ -522,6 +548,12 @@ func (d *Daemon) trySpawnRun(parentCtx context.Context, run api.RunRecord) {
 	runCtx, cancel := context.WithCancel(parentCtx)
 	d.activeDirs[cleanDir] = struct{}{}
 	d.activeRuns[run.ID] = cancel
+	if runGroup != "" {
+		if d.activeRunGroups == nil {
+			d.activeRunGroups = make(map[string]int)
+		}
+		d.activeRunGroups[runGroup]++
+	}
 	d.runWaitGroup.Add(1)
 	d.mu.Unlock()
 
@@ -529,10 +561,21 @@ func (d *Daemon) trySpawnRun(parentCtx context.Context, run api.RunRecord) {
 		defer d.runWaitGroup.Done()
 		defer func() {
 			cancel()
+			wakeCatalog := false
 			d.mu.Lock()
 			delete(d.activeDirs, cleanDir)
 			delete(d.activeRuns, run.ID)
+			if runGroup != "" && d.activeRunGroups[runGroup] > 0 {
+				d.activeRunGroups[runGroup]--
+				if d.activeRunGroups[runGroup] == 0 {
+					delete(d.activeRunGroups, runGroup)
+					wakeCatalog = true
+				}
+			}
 			d.mu.Unlock()
+			if wakeCatalog {
+				d.wakeCatalogRefreshLoop()
+			}
 			d.batcher.FlushRun(run.ID)
 			// After freeing a directory lock / concurrency slot, immediately probe for queued runs
 			d.mu.Lock()
@@ -601,6 +644,16 @@ func (d *Daemon) executeClaimedRun(runCtx, parentCtx context.Context, run api.Ru
 
 	if failure := checkRunDirectory(run.Workdir); failure != nil {
 		d.finishRun(parentCtx, run.ID, leaseOwner, *failure)
+		return
+	}
+	if !d.waitForGroupProbe(runCtx, probeGroupKey(run.Agent, agentCfg)) {
+		d.finishRun(parentCtx, run.ID, leaseOwner, runner.Result{
+			Status:       "cancelled",
+			DurationMs:   time.Since(runStartedAt).Milliseconds(),
+			Summary:      "Cancelled by user",
+			ErrorCode:    "CANCELLED",
+			ErrorMessage: "Cancelled by hub.abort",
+		})
 		return
 	}
 	driver := runner.DriverFor(run.Agent, agentCfg)
